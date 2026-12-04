@@ -36,7 +36,7 @@ import { isPageChrome, ownsKeys } from "./focus.ts";
 import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts";
 import { KW } from "./kw.ts";
 import { showcaseFromUrl, waitPort } from "./launcher.ts";
-import { browserNet, browserNetSpec, resolveGuestMac } from "./net.ts";
+import { browserNet, browserNetSpec, resolveGuestMac, resolveWebTransportConfig } from "./net.ts";
 import { openCommand } from "./open.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
@@ -677,8 +677,8 @@ export function start(): void {
 	KW.ready = () => guestReady;
 	// ?showcase: the scripted tour of the demos (launcher.ts).
 	void guestReady.then(showcaseFromUrl, () => {});
-	// Fresh apk indexes, fetched by the page over Wisp and pushed in once user space runs (apk.ts).
-	if (cfg.net && alpine) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
+	// Fresh apk indexes, fetched by the page over Wisp (only when legacy ?wisp= is active).
+	if (cfg.net && cfg.wisp && alpine) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
 	// What the base booted (/run/kw-base: the image id, the upper layer), for the
 	// Environment rows, About and diagnostics.
 	void guestReady.then(showBase, () => {});
@@ -1918,6 +1918,12 @@ export function start(): void {
 				else setLive(" .... ", "Starting Linux");
 			}
 		};
+		// The network: raw L2 Ethernet over HTTP/3 WebTransport datagrams (net.ts),
+		// or legacy Wisp if ?wisp= is explicitly given.
+		const wtConfig = cfg.net && !cfg.wisp ? await resolveWebTransportConfig({ wt: cfg.wt, wtHash: cfg.wtHash, log }) : null;
+		cfg.wtResolved = wtConfig?.url ?? null;
+		const guestMac = cfg.net ? resolveGuestMac(cfg.macParam, log) : null;
+		cfg.mac = guestMac;
 		const common = {
 			cmdline: cfg.cmdline, memoryMiB: cfg.memMiB, memoryFallbackMiB: cfg.memFallbackMiB, jit: cfg.jit,
 			consoleSize: { cols: term.cols, rows: term.rows },
@@ -1938,12 +1944,8 @@ export function start(): void {
 			// A USB root hub, for WebUSB devices attached later (usb.ts); nothing until one is.
 			usb: true,
 		};
-		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
-		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
-		const guestMac = cfg.net ? resolveGuestMac(cfg.macParam, log) : null;
-		cfg.mac = guestMac;
-		const tailscale = cfg.net ? await tailscaleLoading : null;
-		const netSpec = () => browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, tailscale: tailscale ?? undefined });
+		const tailscale = cfg.net && cfg.wisp ? await tailscaleLoading : null;
+		const netSpec = () => browserNetSpec({ enabled: cfg.net, wt: wtConfig, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, tailscale: tailscale ?? undefined });
 		// Guest GL on this thread's WebGL2 (Debian, on by default; showGl()), read when the kernel is
 		// made: a resumed session keeps its own (adoptSessionGl()). The renderer loads on the guest's
 		// first GL use (?glload=eager: before the boot); with it virtio-gpu, the guest's /dev/dri, 3D on
@@ -1992,7 +1994,7 @@ export function start(): void {
 					})
 					: createKernel({
 						...common, ...glDevices(), kernel: module, disks: dataDisks as BlockDevice[], restore, distro: distroDisk ?? undefined,
-						net: tailscale ? netSpec() : browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, log }), // Wisp (net.ts)
+						net: tailscale ? netSpec() : browserNet({ enabled: cfg.net, wt: wtConfig, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, log }),
 					});
 			};
 			if (resume) {

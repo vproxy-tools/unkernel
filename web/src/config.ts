@@ -346,8 +346,14 @@ export interface Config {
 	cmdlineGiven: boolean;
 	/** The guest network device (?net=0 or ?wisp=0 removes it). */
 	net: boolean;
-	/** ?wisp= servers, or null for net.ts DEFAULT_WISP_SERVERS. */
+	/** ?wisp= servers (legacy WebSocket proxy), or null to use WebTransport L2 datagrams. */
 	wisp: string[] | null;
+	/** ?wt= WebTransport HTTP/3 endpoint URL override, or null to read /wt-config.json. */
+	wt: string | null;
+	/** ?wthash= temporary self-signed certificate SHA-256 digest override (base64 or hex). */
+	wtHash: string | null;
+	/** Resolved WebTransport URL for the active boot (populated in boot.ts). */
+	wtResolved: string | null;
 	/** ?mac= URL override for the guest's eth0 MAC address (validated & persisted in boot.ts). */
 	macParam: string | null;
 	/** Resolved persistent guest MAC address for the active boot (populated in boot.ts). */
@@ -753,6 +759,9 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		cmdlineGiven: !!append || !!root,
 		net: wispParam !== "0",
 		wisp: wisp?.length ? wisp : null,
+		wt: url.get("wt")?.trim() || null,
+		wtHash: url.get("wthash")?.trim() || null,
+		wtResolved: null,
 		macParam: url.get("mac")?.trim() || null,
 		mac: null,
 		routes: url.get("routes") === "1" ? { ...DEFAULT_ROUTES } : null,

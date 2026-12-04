@@ -402,8 +402,10 @@ function NetworkCard({ st }: { st: StatsState }) {
 			<Facts items={[
 				["received", raw ? fmtBytes(tot.rx) : "–"],
 				["sent", raw ? fmtBytes(tot.tx) : "–"],
-				netStats && ["TCP · DNS", `${fmtCount(netStats.tcpOpened)} · ${fmtCount(netStats.dns)}`],
-				["Wisp", <span title={servers.join(", ")}>{servers.map(host).join(", ")}</span>],
+				netStats && cfg.wisp && ["TCP · DNS", `${fmtCount(netStats.tcpOpened)} · ${fmtCount(netStats.dns)}`],
+				cfg.wtResolved
+					? ["WebTransport", <span title={cfg.wtResolved}>{host(cfg.wtResolved)}</span>]
+					: ["Wisp", <span title={servers.join(", ")}>{servers.map(host).join(", ")}</span>],
 				cfg.mac ? ["MAC", cfg.mac] : null,
 			]} />
 		</Card>

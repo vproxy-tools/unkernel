@@ -38,7 +38,9 @@ import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
+import { WebTransportNetDevice } from "./net-webtransport.ts";
 import { wispBackend } from "./net-wisp.ts";
+import type { NetDevice } from "./kernel.ts";
 
 /** The spec format. A spec may carry `v`; a factory refuses other versions. */
 export const DEVICE_SPEC_VERSION = 1;
@@ -103,6 +105,12 @@ export interface NetSpec extends SpecCommon {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+		}
+		| {
+			kind: "webtransport";
+			url: string;
+			/** SHA-256 digest (base64 or hex) of a temporary self-signed ECDSA server certificate (<= 14 days). */
+			certHash?: string;
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -248,10 +256,13 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 }
 
 /** Build the network device of a spec; `tunnel` is the spec's `tailscale` (or a worker's RemoteTunnel), built by the caller. */
-export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetStack | undefined {
+export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetDevice | undefined {
 	checkVersion(spec, "net");
-	const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 	try {
+		if (spec.backend.kind === "webtransport") {
+			return new WebTransportNetDevice({ url: spec.backend.url, certHash: spec.backend.certHash, mac: spec.mac, log: ctx.log });
+		}
+		const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
 		const inner = make(spec.backend, { ...ctx, index: 0 });
