@@ -749,7 +749,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		cmdlineGiven: !!append || !!root,
 		net: wispParam !== "0",
 		wisp: wisp?.length ? wisp : null,
-		routes: url.get("routes") === "0" ? null : { ...DEFAULT_ROUTES },
+		routes: url.get("routes") === "1" ? { ...DEFAULT_ROUTES } : null,
 		tailscaleParam,
 		// Not started at all while the URL's settings wait for the user (not even on the saved ones).
 		tailscale: tailscaleParam && !tailscaleWhy && !tailscaleAsk ? {

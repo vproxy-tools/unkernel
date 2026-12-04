@@ -58,6 +58,7 @@ import { defineConfig, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
+import { wispPlugin } from "./scripts/wisp-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
 
 const require = createRequire(import.meta.url);
@@ -189,13 +190,15 @@ export default defineConfig({
 			// fetched) first, before the build resolves anything.
 			name: "unkernel:build-info",
 			async config(_, { command }) {
-				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				const envWisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+				const wisp = envWisp.length ? envWisp : command === "serve" ? ["/wisp/"] : [];
 				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
 			},
 		},
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and
 		// src/config.ts's distros; the dev server's /distros/, /_gl/ and /_vk/.
 		kernelPlugin(),
+		wispPlugin(),
 		{
 			// Files in public/ are answered by Nitro's dev handler, with neither
 			// server.headers above nor the route rules below. Set the isolation

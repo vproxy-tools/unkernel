@@ -96,8 +96,9 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 				if (wantSmp && s.remote.kernelSmp) smp = abs(s.remote.kernelSmp);
 			} else if (dev) {
 				const files = await splitBase(s.base);
-				up = `new URL(${JSON.stringify(`/@fs${files.up}`)}, import.meta.url)`;
-				if (wantSmp && files.smp) smp = `new URL(${JSON.stringify(`/@fs${files.smp}`)}, import.meta.url)`;
+				const fsUrl = (f: string) => { const p = f.replace(/\\/g, "/"); return `/@fs${p.startsWith("/") ? p : `/${p}`}`; };
+				up = `new URL(${JSON.stringify(fsUrl(files.up))}, globalThis.location.href)`;
+				if (wantSmp && files.smp) smp = `new URL(${JSON.stringify(fsUrl(files.smp))}, globalThis.location.href)`;
 			} else {
 				const split = await baseSplit(s.base);
 				const asset = (name: string, source: Uint8Array) =>

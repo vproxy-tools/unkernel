@@ -122,7 +122,7 @@ export const PHOTOS: Photo[] = [
 	{ id: "16", author: "Paul Jarvis", w: 2500, h: 1667, src: "gkT4FfgHO5o" },
 ];
 
-export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "random" }, dim: DIM_DEFAULT, blur: false, last: null };
+export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "default" }, dim: DIM_DEFAULT, blur: false, last: null };
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length < 200;
@@ -140,8 +140,9 @@ export function parsePrefs(raw: string | null): Prefs {
 	let v: Partial<Record<keyof Prefs, unknown>>;
 	try { v = JSON.parse(raw ?? "{}") ?? {}; } catch { return { ...DEFAULT_PREFS }; }
 	const w = v.wallpaper as { kind?: unknown; id?: unknown; photo?: unknown } | undefined;
-	let wallpaper: Wallpaper = { kind: "random" };
-	if (w?.kind === "default") wallpaper = { kind: "default" };
+	let wallpaper: Wallpaper = { kind: "default" };
+	if (w?.kind === "random") wallpaper = { kind: "random" };
+	else if (w?.kind === "default") wallpaper = { kind: "default" };
 	else if (w?.kind === "preset" && PRESETS.some((p) => p.id === w.id)) wallpaper = { kind: "preset", id: w.id as string };
 	else if (w?.kind === "photo") { const photo = parsePhoto(w.photo); if (photo) wallpaper = { kind: "photo", photo }; }
 	return {
