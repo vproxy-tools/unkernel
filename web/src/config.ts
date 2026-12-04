@@ -348,6 +348,10 @@ export interface Config {
 	net: boolean;
 	/** ?wisp= servers, or null for net.ts DEFAULT_WISP_SERVERS. */
 	wisp: string[] | null;
+	/** ?mac= URL override for the guest's eth0 MAC address (validated & persisted in boot.ts). */
+	macParam: string | null;
+	/** Resolved persistent guest MAC address for the active boot (populated in boot.ts). */
+	mac: string | null;
 	/** Plain-HTTP hosts answered with fetch(): DEFAULT_ROUTES, or null with ?routes=0. */
 	routes: Record<string, string> | null;
 	/** The Tailscale option (?tailscale=1; off by default). */
@@ -749,6 +753,8 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		cmdlineGiven: !!append || !!root,
 		net: wispParam !== "0",
 		wisp: wisp?.length ? wisp : null,
+		macParam: url.get("mac")?.trim() || null,
+		mac: null,
 		routes: url.get("routes") === "1" ? { ...DEFAULT_ROUTES } : null,
 		tailscaleParam,
 		// Not started at all while the URL's settings wait for the user (not even on the saved ones).

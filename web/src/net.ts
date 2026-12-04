@@ -3,7 +3,39 @@
 // The page's guest network: the SDK's NetStack over Wisp servers, with the
 // plain-HTTP hosts of the route table (config.ts DEFAULT_ROUTES) answered by
 // fetch() (the SDK's fetchRoutes()).
-import { NetStack, fetchRoutes, wispBackend, type NetSpec, type TailscaleSpec } from "./sdk.ts";
+import { NetStack, fetchRoutes, formatMac, normalizeMac, randomMac, wispBackend, type NetSpec, type TailscaleSpec } from "./sdk.ts";
+
+/** localStorage key holding this browser's persistent guest eth0 MAC address. */
+export const NET_MAC_KEY = "kw.net.mac";
+
+/**
+ * Determine the guest's persistent eth0 MAC address:
+ * 1. Valid `?mac=` in the URL -> normalize, persist to localStorage (overwriting
+ *    any previous value), and use it. Invalid `?mac=` logs a warning and is ignored.
+ * 2. Previously saved valid MAC in localStorage -> reuse it.
+ * 3. First boot -> generate a random locally-administered unicast MAC
+ *    (`52:54:00:xx:xx:xx`), persist to localStorage, and return it.
+ */
+export function resolveGuestMac(macParam: string | null, log?: (m: string) => void): string {
+	if (macParam) {
+		const norm = normalizeMac(macParam);
+		if (norm) {
+			try { localStorage.setItem(NET_MAC_KEY, norm); } catch {}
+			return norm;
+		}
+		log?.(`[net] ignoring invalid ?mac=${macParam} (must be a non-zero unicast MAC like 52:54:00:12:34:56)`);
+	}
+	try {
+		const saved = localStorage.getItem(NET_MAC_KEY);
+		if (saved) {
+			const norm = normalizeMac(saved);
+			if (norm) return norm;
+		}
+	} catch {}
+	const generated = formatMac(randomMac());
+	try { localStorage.setItem(NET_MAC_KEY, generated); } catch {}
+	return generated;
+}
 
 /** The project's Wisp server. It accepts only the page's origins (unkernel.dev, and localhost for the dev server). */
 const PROJECT_WISP_SERVERS = ["wss://wisp.unkernel.dev:6680/"];
@@ -32,11 +64,11 @@ type Routes = Record<string, string> | null;
  * false (config.ts: `?net=0`, `?wisp=0`; `?wisp=URL[,URL...]` sets `servers`;
  * `routes` is config.ts DEFAULT_ROUTES unless `?routes=0`).
  */
-export function browserNet(opts: { enabled: boolean; servers: string[] | null; routes: Routes; log?: (m: string) => void }): NetStack | undefined {
+export function browserNet(opts: { enabled: boolean; servers: string[] | null; routes: Routes; mac?: string; log?: (m: string) => void }): NetStack | undefined {
 	if (!opts.enabled) return undefined;
 	const wisp = wispBackend(opts.servers ?? [...DEFAULT_WISP_SERVERS], { log: opts.log });
 	const backend = opts.routes && Object.keys(opts.routes).length ? fetchRoutes(wisp, opts.routes, { log: opts.log }) : wisp;
-	return new NetStack({ backend, log: opts.log });
+	return new NetStack({ backend, mac: opts.mac, log: opts.log });
 }
 
 /**
@@ -44,7 +76,7 @@ export function browserNet(opts: { enabled: boolean; servers: string[] | null; r
  * the NetStack and opens the WebSocket), and in both modes with `tailscale`
  * (tailscale.ts; the SDK runs the node on this thread).
  */
-export function browserNetSpec(opts: { enabled: boolean; servers: string[] | null; routes: Routes; tailscale?: TailscaleSpec }): NetSpec | undefined {
+export function browserNetSpec(opts: { enabled: boolean; servers: string[] | null; routes: Routes; mac?: string; tailscale?: TailscaleSpec }): NetSpec | undefined {
 	if (!opts.enabled) return undefined;
-	return { kind: "net", backend: { kind: "wisp", servers: opts.servers ?? [...DEFAULT_WISP_SERVERS], routes: opts.routes ?? undefined }, ...(opts.tailscale ? { tailscale: opts.tailscale } : {}) };
+	return { kind: "net", ...(opts.mac ? { mac: opts.mac } : {}), backend: { kind: "wisp", servers: opts.servers ?? [...DEFAULT_WISP_SERVERS], routes: opts.routes ?? undefined }, ...(opts.tailscale ? { tailscale: opts.tailscale } : {}) };
 }

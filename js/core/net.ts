@@ -204,8 +204,41 @@ const FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16;
 export const ip4 = (s: string): number => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
 export const ip4str = (n: number): string => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
 
-function parseMac(s: string): Uint8Array {
-	return Uint8Array.from(s.split(":").map((h) => parseInt(h, 16)));
+/** Format a 6-byte MAC address as lowercase colon-separated hex. */
+export function formatMac(mac: Uint8Array): string {
+	return [...mac.subarray(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join(":");
+}
+
+/**
+ * Validate and normalize a unicast non-zero Ethernet MAC address
+ * (`xx:xx:xx:xx:xx:xx` or `xx-xx-xx-xx-xx-xx`, matching Linux
+ * `is_valid_ether_addr`). Returns canonical lowercase `xx:xx:xx:xx:xx:xx`,
+ * or null if invalid, multicast/broadcast, or all-zero.
+ */
+export function normalizeMac(s: string): string | null {
+	const m = /^([0-9a-f]{2})([:-])([0-9a-f]{2})\2([0-9a-f]{2})\2([0-9a-f]{2})\2([0-9a-f]{2})\2([0-9a-f]{2})$/i.exec(s.trim());
+	if (!m) return null;
+	const bytes = [m[1]!, m[3]!, m[4]!, m[5]!, m[6]!, m[7]!].map((h) => parseInt(h, 16));
+	if ((bytes[0]! & 0x01) !== 0) return null; // multicast or broadcast
+	if (bytes.every((b) => b === 0)) return null; // all-zero
+	return bytes.map((b) => b.toString(16).padStart(2, "0")).join(":");
+}
+
+export function parseMac(s: string): Uint8Array {
+	const norm = normalizeMac(s);
+	if (!norm) throw new Error(`invalid unicast MAC address: ${s}`);
+	return Uint8Array.from(norm.split(":").map((h) => parseInt(h, 16)));
+}
+
+/** Random locally-administered unicast MAC (52:54:00:xx:xx:xx) so multiple browsers can share an L2 bridge. */
+export function randomMac(): Uint8Array {
+	const suffix = new Uint8Array(3);
+	if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+		crypto.getRandomValues(suffix);
+	} else {
+		for (let i = 0; i < 3; i++) suffix[i] = Math.floor(Math.random() * 256);
+	}
+	return Uint8Array.from([0x52, 0x54, 0x00, suffix[0]!, suffix[1]!, suffix[2]!]);
 }
 
 // Internet checksum helpers.

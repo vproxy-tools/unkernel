@@ -36,7 +36,7 @@ import { isPageChrome, ownsKeys } from "./focus.ts";
 import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts";
 import { KW } from "./kw.ts";
 import { showcaseFromUrl, waitPort } from "./launcher.ts";
-import { browserNet, browserNetSpec } from "./net.ts";
+import { browserNet, browserNetSpec, resolveGuestMac } from "./net.ts";
 import { openCommand } from "./open.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
@@ -1940,8 +1940,10 @@ export function start(): void {
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
 		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
+		const guestMac = cfg.net ? resolveGuestMac(cfg.macParam, log) : null;
+		cfg.mac = guestMac;
 		const tailscale = cfg.net ? await tailscaleLoading : null;
-		const netSpec = () => browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, tailscale: tailscale ?? undefined });
+		const netSpec = () => browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, tailscale: tailscale ?? undefined });
 		// Guest GL on this thread's WebGL2 (Debian, on by default; showGl()), read when the kernel is
 		// made: a resumed session keeps its own (adoptSessionGl()). The renderer loads on the guest's
 		// first GL use (?glload=eager: before the boot); with it virtio-gpu, the guest's /dev/dri, 3D on
@@ -1990,7 +1992,7 @@ export function start(): void {
 					})
 					: createKernel({
 						...common, ...glDevices(), kernel: module, disks: dataDisks as BlockDevice[], restore, distro: distroDisk ?? undefined,
-						net: tailscale ? netSpec() : browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, log }), // Wisp (net.ts)
+						net: tailscale ? netSpec() : browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, mac: guestMac ?? undefined, log }), // Wisp (net.ts)
 					});
 			};
 			if (resume) {

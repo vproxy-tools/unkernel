@@ -404,6 +404,7 @@ function NetworkCard({ st }: { st: StatsState }) {
 				["sent", raw ? fmtBytes(tot.tx) : "–"],
 				netStats && ["TCP · DNS", `${fmtCount(netStats.tcpOpened)} · ${fmtCount(netStats.dns)}`],
 				["Wisp", <span title={servers.join(", ")}>{servers.map(host).join(", ")}</span>],
+				cfg.mac ? ["MAC", cfg.mac] : null,
 			]} />
 		</Card>
 	);
