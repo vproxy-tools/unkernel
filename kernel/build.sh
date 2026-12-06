@@ -466,7 +466,7 @@ bundle_base() {
 		[ -z "$args" ] || mapfile -t smp <<< "$args"
 	fi
 	node "$root/kernel/tools/bundle.mjs" "$kout/vmlinux32.wasm" "$cpio" -o "$out/$name" \
-		--cmdline "console=hvc0 rdinit=/init" --no-gzip "${dd[@]}" "${smp[@]}"
+		--cmdline "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none" --no-gzip "${dd[@]}" "${smp[@]}"
 	# The page's dev server runs web/kernel/'s copy (web/scripts/kernel.ts).
 	if [ -n "$web" ] && [ "$name" = unkernel.wasm ]; then
 		mkdir -p "$root/web/kernel"
