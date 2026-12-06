@@ -12,6 +12,7 @@
 ::sysinit:/usr/lib/kw/welcome
 ::sysinit:/usr/lib/kw/net
 ::sysinit:/etc/kw-binfmt.sh
+::sysinit:/etc/kw-sshd-init.sh
 hvc0::respawn:/usr/bin/kwbox tty login
 ::respawn:/usr/bin/kwbox tty serve
 ::ctrlaltdel:/sbin/reboot
