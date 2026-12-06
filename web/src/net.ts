@@ -91,7 +91,7 @@ type Routes = Record<string, string> | null;
 export function browserNet(opts: { enabled: boolean; wt?: WebTransportConfig | null; servers: string[] | null; routes: Routes; mac?: string; log?: (m: string) => void }): NetDevice | undefined {
 	if (!opts.enabled) return undefined;
 	if (opts.wt && !opts.servers) {
-		return new WebTransportNetDevice({ url: opts.wt.url, certHash: opts.wt.certHash, mac: opts.mac, log: opts.log });
+		return new WebTransportNetDevice({ url: opts.wt.url, certHash: opts.wt.certHash, mac: opts.mac, mtu: opts.wt.mtu, log: opts.log });
 	}
 	if (!opts.servers) return undefined;
 	const wisp = wispBackend(opts.servers, { log: opts.log });
@@ -106,7 +106,12 @@ export function browserNet(opts: { enabled: boolean; wt?: WebTransportConfig | n
 export function browserNetSpec(opts: { enabled: boolean; wt?: WebTransportConfig | null; servers: string[] | null; routes: Routes; mac?: string; tailscale?: TailscaleSpec }): NetSpec | undefined {
 	if (!opts.enabled) return undefined;
 	if (opts.wt && !opts.servers) {
-		return { kind: "net", ...(opts.mac ? { mac: opts.mac } : {}), backend: { kind: "webtransport", url: opts.wt.url, ...(opts.wt.certHash ? { certHash: opts.wt.certHash } : {}) } };
+		return {
+			kind: "net",
+			...(opts.mac ? { mac: opts.mac } : {}),
+			...(opts.wt.mtu && opts.wt.mtu > 0 ? { mtu: opts.wt.mtu } : {}),
+			backend: { kind: "webtransport", url: opts.wt.url, ...(opts.wt.certHash ? { certHash: opts.wt.certHash } : {}) },
+		};
 	}
 	if (!opts.servers) return undefined;
 	return { kind: "net", ...(opts.mac ? { mac: opts.mac } : {}), backend: { kind: "wisp", servers: opts.servers, routes: opts.routes ?? undefined }, ...(opts.tailscale ? { tailscale: opts.tailscale } : {}) };

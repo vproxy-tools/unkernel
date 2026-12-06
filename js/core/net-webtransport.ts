@@ -8,13 +8,14 @@
 // and every datagram received from the server is delivered verbatim into
 // Kernel.receiveFrame().
 //
-// Opaque transport framing (handles frames larger than QUIC's ~1200B datagram
-// limit, such as 1514B Ethernet frames or kwnet TSO frames, without inspecting
-// any L2/L3/L4 headers or adding retransmission):
+// Opaque transport framing (handles standard 1500-MTU Ethernet frames that
+// exceed a single QUIC datagram via a private 2-chunk header without touching
+// IP fragmentation, while MSS-clamped TCP and small frames fit in a single
+// [0x00] datagram with zero chunking):
 //   [0x00][raw L2 frame...]
 //   [0x01][frameId u16 BE][chunkIdx u8][totalChunks u8][slice...]
 
-import type { Kernel, NetDevice } from "./kernel.ts";
+import type { Kernel, NetCapabilities, NetDevice } from "./kernel.ts";
 import { parseMac, randomMac } from "./net.ts";
 import { errorText } from "./output.ts";
 
@@ -43,6 +44,9 @@ interface WebTransportSession {
 
 type WebTransportConstructor = new (url: string, options?: WebTransportOptions) => WebTransportSession;
 
+/** Default guest Ethernet MTU over HTTP/3 WebTransport datagrams (large frames use opaque 2-chunk framing). */
+export const DEFAULT_WEBTRANSPORT_MTU = 1500;
+
 export interface WebTransportNetOptions {
 	/** HTTP/3 WebTransport endpoint URL, e.g. "https://127.0.0.1:4433/net". */
 	url: string;
@@ -53,6 +57,10 @@ export interface WebTransportNetOptions {
 	certHash?: string | Uint8Array;
 	/** Guest MAC address, default random locally-administered unicast 52:54:00:xx:xx:xx. */
 	mac?: string;
+	/** Guest Ethernet MTU advertised to kwnet; default 1500. */
+	mtu?: number;
+	/** Offload capabilities advertised to kwnet; defaults to disabling TSO ({ tso: false }). */
+	capabilities?: NetCapabilities;
 	log?: (msg: string) => void;
 	/** Optional WebTransport constructor override for tests. */
 	WebTransport?: WebTransportConstructor;
@@ -120,6 +128,8 @@ export function parseCertHash(input: string | Uint8Array): Uint8Array<ArrayBuffe
  */
 export class WebTransportNetDevice implements NetDevice {
 	readonly mac: Uint8Array;
+	readonly mtu: number;
+	readonly capabilities: NetCapabilities;
 	readonly url: string;
 	readonly stats: WebTransportNetStats = { rx: 0, tx: 0, dropped: 0, connected: false, maxDatagramSize: 0 };
 
@@ -142,6 +152,8 @@ export class WebTransportNetDevice implements NetDevice {
 	constructor(opts: WebTransportNetOptions) {
 		this.url = opts.url;
 		this.mac = opts.mac ? parseMac(opts.mac) : randomMac();
+		this.mtu = opts.mtu !== undefined && Number.isFinite(opts.mtu) && opts.mtu > 0 ? Math.trunc(opts.mtu) : DEFAULT_WEBTRANSPORT_MTU;
+		this.capabilities = { tso: false, ...opts.capabilities };
 		this.#certHash = opts.certHash ? parseCertHash(opts.certHash) : undefined;
 		this.#log = opts.log ?? (() => {});
 		this.#ctor = opts.WebTransport;
@@ -189,12 +201,14 @@ export class WebTransportNetDevice implements NetDevice {
 			this.#writeDatagram(dg);
 			return;
 		}
-		const step = maxPayload - CHUNK_HDR_LEN;
-		const total = Math.ceil(frame.byteLength / step);
+		const maxStep = maxPayload - CHUNK_HDR_LEN;
+		const total = Math.ceil(frame.byteLength / maxStep);
 		if (total > MAX_CHUNKS || this.#inFlight + total > MAX_INFLIGHT_WRITES) {
 			this.stats.dropped++;
 			return;
 		}
+		// Balanced split for 2-chunk frames (e.g. 1514B Ethernet -> 757B + 757B)
+		const step = total === 2 ? Math.ceil(frame.byteLength / 2) : maxStep;
 		const id = (this.#nextFrameId = (this.#nextFrameId + 1) & 0xffff);
 		for (let i = 0; i < total; i++) {
 			const start = i * step;

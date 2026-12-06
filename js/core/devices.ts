@@ -260,7 +260,7 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 	checkVersion(spec, "net");
 	try {
 		if (spec.backend.kind === "webtransport") {
-			return new WebTransportNetDevice({ url: spec.backend.url, certHash: spec.backend.certHash, mac: spec.mac, log: ctx.log });
+			return new WebTransportNetDevice({ url: spec.backend.url, certHash: spec.backend.certHash, mac: spec.mac, mtu: spec.mtu, log: ctx.log });
 		}
 		const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);

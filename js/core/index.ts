@@ -21,7 +21,7 @@ export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
 export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
 export { wispBackend } from "./net-wisp.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
-export { WebTransportNetDevice, parseCertHash } from "./net-webtransport.ts";
+export { DEFAULT_WEBTRANSPORT_MTU, WebTransportNetDevice, parseCertHash } from "./net-webtransport.ts";
 export type { WebTransportNetOptions, WebTransportNetStats } from "./net-webtransport.ts";
 export { fetchRoutes } from "./net-fetch.ts";
 export type { FetchRoute, FetchRoutesBackend, FetchRoutesOptions } from "./net-fetch.ts";

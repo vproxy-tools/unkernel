@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildNet, coreDevices } from "../js/core/devices.ts";
-import { WebTransportNetDevice, parseCertHash } from "../js/core/net-webtransport.ts";
-import type { Kernel } from "../js/core/kernel.ts";
+import { DEFAULT_WEBTRANSPORT_MTU, WebTransportNetDevice, parseCertHash } from "../js/core/net-webtransport.ts";
+import { KWNET_INIT_CAPS, KWNET_INIT_F_HW_CSUM, KWNET_INIT_F_RXCSUM, KWNET_INIT_F_SG, KWNET_INIT_F_TSO, netInitBits, type Kernel } from "../js/core/kernel.ts";
 
 class FakeWebTransport {
 	static instances: FakeWebTransport[] = [];
@@ -179,5 +179,65 @@ describe("WebTransportNetDevice", () => {
 		assert.equal(dev1.mac[2], 0x00);
 		assert.equal(dev1.mac[0]! & 0x01, 0);
 		assert.notDeepEqual(dev1.mac, dev2.mac);
+		assert.equal(dev1.mtu, DEFAULT_WEBTRANSPORT_MTU);
+		assert.equal(dev1.capabilities.tso, false);
+
+		const dev3 = buildNet(
+			{ kind: "net", mtu: 1400, backend: { kind: "webtransport", url: "https://127.0.0.1:4433/net" } },
+			coreDevices,
+			{ module: {} as WebAssembly.Module, log: () => {}, onDiskError: () => {} },
+		);
+		assert.ok(dev3 instanceof WebTransportNetDevice);
+		assert.equal(dev3.mtu, 1400);
+		const bits = netInitBits(dev3);
+		assert.equal(bits, BigInt(KWNET_INIT_CAPS | KWNET_INIT_F_SG | KWNET_INIT_F_HW_CSUM | KWNET_INIT_F_RXCSUM | 1400));
+		assert.equal(bits & BigInt(KWNET_INIT_F_TSO), 0n);
+	});
+
+	it("sends MSS-clamped frames in a single 0x00 datagram and splits 1500-MTU frames (1514B) into 2 balanced 0x01 chunks", async () => {
+		FakeWebTransport.instances = [];
+		const dev = new WebTransportNetDevice({
+			url: "https://127.0.0.1:4433/net",
+			WebTransport: FakeWebTransport,
+		});
+		const rxFrames: Uint8Array[] = [];
+		dev.attach({ receiveFrame: (f: Uint8Array) => { rxFrames.push(f.slice()); } } as unknown as Kernel);
+		const wt = FakeWebTransport.instances[0]!;
+		wt.resolveReady();
+		await new Promise((r) => setTimeout(r, 10));
+
+		// MSS-clamped TCP segment (14 + 20 + 32 + 1080 = 1146B) fits in a single 0x00 datagram
+		const tcpFrame = Uint8Array.from({ length: 1146 }, (_, i) => (i * 7) & 0xff);
+		dev.send(tcpFrame);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(wt.sent.length, 1);
+		assert.equal(wt.sent[0]![0], 0x00);
+		assert.deepEqual(wt.sent[0]!.subarray(1), tcpFrame);
+
+		// Full 1500-MTU Ethernet frame (1514B) splits into 2 balanced 0x01 chunks (757B + 757B)
+		const fullFrame = Uint8Array.from({ length: 14 + 1500 }, (_, i) => (i * 13 + 3) & 0xff);
+		dev.send(fullFrame);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(wt.sent.length, 3);
+		const c0 = wt.sent[1]!;
+		const c1 = wt.sent[2]!;
+		assert.equal(c0[0], 0x01);
+		assert.equal(c1[0], 0x01);
+		assert.equal(c0[1], c1[1]);
+		assert.equal(c0[2], c1[2]);
+		assert.equal(c0[3], 0);
+		assert.equal(c1[3], 1);
+		assert.equal(c0[4], 2);
+		assert.equal(c1[4], 2);
+		assert.equal(c0.byteLength, 5 + 757);
+		assert.equal(c1.byteLength, 5 + 757);
+
+		// Out-of-order 2-chunk delivery reassembles to the exact original 1514B frame
+		wt.enqueueRx(c1);
+		wt.enqueueRx(c0);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(rxFrames.length, 1);
+		assert.deepEqual(rxFrames[0], fullFrame);
+		dev.close();
 	});
 });
