@@ -63,18 +63,21 @@ chmod 400 "$stage/etc/doas.d/kw-user.conf"
 install_common "$stage"
 echo 'hvc0' >> "$stage/etc/securetty"
 
-# --- doas and sudo ---------------------------------------------------------------
+# --- doas, sudo, and pre-installed packages --------------------------------------
 # The image's apk installs the pinned packages (signed: it checks them
-# with the image's keys) in a boot of the tree as it is (an uncompressed
-# erofs image of it, on the base bundle), and what that changed in the
-# root overlay's upper layer (ctime after a stamp: the files, the
-# directories they are in, apk's database; deletions as whiteouts) comes
-# out as a tar and goes into the tree. apk records a package added from a
+# with the image's keys) and any ALPINE_EXTRA_PACKAGES in a boot of the tree
+# as it is (an uncompressed erofs image of it, on the base bundle), and what
+# that changed in the root overlay's upper layer (ctime after a stamp: the
+# files, the directories they are in, apk's database; deletions as whiteouts)
+# comes out as a tar and goes into the tree. apk records a package added from a
 # file as pinned to it in /etc/apk/world ("doas><Q1..."): the names stay,
 # so that apk upgrade upgrades them. busybox's find has no -cnewer, hence
-# stat. mktree.py then gives the new files root:root and the upstream
-# epoch, so a rebuild is identical.
+# stat. Non-root owners from kw-pkgs.tar are forwarded to mktree.py via --owner
+# so daemon directories (e.g. nginx) keep their permissions.
+# Override with ALPINE_EXTRA_PACKAGES="" for a minimal upstream-only build.
+ALPINE_EXTRA_PACKAGES="${ALPINE_EXTRA_PACKAGES-iproute2 iproute2-tc bridge-utils net-tools ethtool tcpdump iptables iptables-legacy nftables ipset conntrack-tools ipvsadm wireguard-tools-wg ndisc6 bind-tools iputils-ping iputils-arping netcat-openbsd socat busybox-extras curl wget openssl ca-certificates lsof strace vim python3 git zip tar procps-ng nginx openssh}"
 gen=alpine-apkgen
+pkg_owners=()
 if [ ! -f "$base_bundle" ] || ! command -v node >/dev/null; then
 	echo "alpine: WARNING: no $base_bundle (kernel/build.sh base) or no node: no doas, no sudo," \
 		"so no user: every session is root's" >&2
@@ -88,26 +91,65 @@ else
 	(KW_DISTRO_FORMATS=erofs KW_EROFS_COMPRESS=none KW_DISTRO_HINT=0 \
 		distro_images "$gen" "$stage" "$ALPINE_TARBALL" "alpine-$ALPINE_VERSION") >/dev/null
 	u=/run/kw-lower/kw/tmp/upper
-	node "$guest/tools/vm-run.ts" "$base_bundle" "$distro_out/$gen.erofs" --timeout 300 \
+	vm_args=(--timeout 300)
+	vm_net_wait=""
+	vm_apk_cmd="apk add -q --no-network --no-cache /kw-apks/*.apk"
+	if [ -n "$ALPINE_EXTRA_PACKAGES" ]; then
+		vm_args=(--net --mem 1024 --timeout 900)
+		vm_net_wait="
+		for i in \$(seq 1 60); do
+			awk '\$2 == \"00000000\" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null && [ -s /etc/resolv.conf ] && break
+			sleep 0.5
+		done"
+		vm_apk_cmd="/etc/kw-apk-enable
+		apk add --no-cache /kw-apks/*.apk $ALPINE_EXTRA_PACKAGES
+		rm -rf /var/cache/apk/* /tmp/apk-*"
+	fi
+	node "$guest/tools/vm-run.ts" "$base_bundle" "$distro_out/$gen.erofs" "${vm_args[@]}" \
 		--get /tmp/kw-pkgs.tar="$distro_out/$gen.pkgs.tar" --get /tmp/kw-gone="$distro_out/$gen.gone" "
 		set -e
-		[ -d $u ]
-		t=\$(date +%s)
-		sleep 1
-		apk add -q --no-network --no-cache /kw-apks/*.apk
-		sed -i 's/><.*//' /etc/apk/world
+		BB=/run/kw-lower/bin/busybox
+		[ -d $u ]$vm_net_wait
+		t=\$(\$BB date +%s)
+		\$BB sleep 1
+		$vm_apk_cmd
+		\$BB sed -i 's/><.*//' /etc/apk/world
 		cd $u
 		: > /tmp/kw-list
 		: > /tmp/kw-gone
-		find . -mindepth 1 ! -path './kw-apks*' | sort | while IFS= read -r p; do
-			[ \$(stat -c %Z \"\$p\") -ge \$t ] || continue
+		\$BB find . -mindepth 1 ! -path './kw-apks*' ! -path './etc/resolv.conf' ! -path './var/cache/apk*' ! -path './tmp*' | \$BB sort | while IFS= read -r p; do
+			[ \$(\$BB stat -c %Z \"\$p\") -ge \$t ] || continue
 			if [ -c \"\$p\" ]; then echo \"\$p\" >> /tmp/kw-gone; else echo \"\$p\" >> /tmp/kw-list; fi
 		done
-		tar -cf /tmp/kw-pkgs.tar --no-recursion --numeric-owner -T /tmp/kw-list" ||
-		{ echo "alpine: installing doas in the image failed" >&2; exit 1; }
+		\$BB tar -cf /tmp/kw-pkgs.tar --no-recursion --numeric-owner -T /tmp/kw-list" ||
+		{ echo "alpine: installing packages in the image failed" >&2; exit 1; }
 	rm -rf "$stage/kw-apks"
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
 	tar -xpf "$distro_out/$gen.pkgs.tar" -C "$stage" --no-same-owner
+	while IFS= read -r o; do
+		[ -n "$o" ] && pkg_owners+=(--owner "$o")
+	done < <(python3 -I - "$distro_out/$gen.pkgs.tar" "$ALPINE_TARBALL" <<'PY'
+import sys, tarfile
+def norm(n):
+    while n.startswith("./"):
+        n = n[2:]
+    return n.strip("/")
+with tarfile.open(sys.argv[2]) as u:
+    up = {norm(m.name) for m in u.getmembers()}
+owners = {}
+with tarfile.open(sys.argv[1]) as t:
+    members = sorted(t.getmembers(), key=lambda m: norm(m.name))
+for m in members:
+    p = norm(m.name)
+    if not p or p in up:
+        continue
+    parent = max((k for k in owners if p == k or p.startswith(k + "/")), key=len, default=None)
+    inherited = owners[parent] if parent is not None else (0, 0)
+    if (m.uid, m.gid) != inherited:
+        owners[p] = (m.uid, m.gid)
+        print(f"{p}={m.uid}:{m.gid}")
+PY
+	)
 	rm -f "$distro_out/$gen".{erofs,tar,id,pkgs.tar,gone}
 fi
 
@@ -118,4 +160,4 @@ if [ -x "$stage/usr/bin/doas" ] && [ -x "$stage/usr/bin/sudo" ]; then
 		MIRROR="Alpine's" AUTO=KW_AUTO_APK DISTRO=alpine REPO=https://github.com/pithings/unkernel
 fi
 
-distro_images alpine "$stage" "$ALPINE_TARBALL" "alpine-$ALPINE_VERSION" "${user_owner[@]}"
+distro_images alpine "$stage" "$ALPINE_TARBALL" "alpine-$ALPINE_VERSION" "${pkg_owners[@]}" "${user_owner[@]}"
