@@ -60,9 +60,14 @@ requests made before it runs coalesce. Host: `Kernel.requestSync()` (js.md).
 `drivers/net/kwnet.c`: an Ethernet device whose frames are copied to and
 from the host (`wasm_driver_net_init`/`send`/`rx_len`/`recv`; `net_init`
 < 0 means no device). Received frames raise IRQ 2 and are drained by NAPI
-into GRO. It claims checksum offload and TSO and marks RX
-`CHECKSUM_UNNECESSARY`, so the guest computes no checksums and sends 64 KiB
-TCP segments. The host stack (10.0.2.15/24, gateway 10.0.2.2, DNS
+into GRO. When `net_init` returns 0 (the default), it claims checksum
+offload, SG and TSO, marks RX `CHECKSUM_UNNECESSARY` and uses an MTU of
+1500, so the guest computes no checksums and sends 64 KiB TCP segments.
+A host can also pack an initial MTU (bits 0..15; overridden by
+`kwnet.mtu=`) and explicit offload capability flags (bit 30
+`KWNET_INIT_CAPS` + bits 16..19 for SG, TX HW_CSUM, TSO and RXCSUM) into
+`net_init`'s return value (`NetDevice.mtu` / `NetDevice.capabilities`).
+The host stack (10.0.2.15/24, gateway 10.0.2.2, DNS
 10.0.2.3) and its limits are in js.md, Network.
 
 ## kwfb (display)

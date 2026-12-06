@@ -103,6 +103,30 @@ export interface ExitResult {
 	error?: unknown;
 }
 
+/** Bit fields in wasm_driver_net_init()'s return value (kwnet.c KWNET_INIT_*). */
+export const KWNET_INIT_MTU_MASK = 0xffff;
+export const KWNET_INIT_F_SG = 1 << 16;
+export const KWNET_INIT_F_HW_CSUM = 1 << 17;
+export const KWNET_INIT_F_TSO = 1 << 18;
+export const KWNET_INIT_F_RXCSUM = 1 << 19;
+export const KWNET_INIT_CAPS = 1 << 30;
+
+/**
+ * Offload capabilities a NetDevice advertises to the guest's kwnet driver
+ * (encoded into wasm_driver_net_init()'s return value). Omitted fields keep
+ * their default (true), matching the historical kwnet defaults.
+ */
+export interface NetCapabilities {
+	/** Scatter-gather (NETIF_F_SG); default true. */
+	sg?: boolean;
+	/** TX L4 checksum offload (NETIF_F_HW_CSUM); default true. */
+	txChecksum?: boolean;
+	/** TCP segmentation offload (NETIF_F_TSO); default true. */
+	tso?: boolean;
+	/** RX checksum offload (NETIF_F_RXCSUM, marks RX CHECKSUM_UNNECESSARY); default true. */
+	rxChecksum?: boolean;
+}
+
 /**
  * The host side of the kwnet device, e.g. a NetStack (net.ts). Frames for
  * the guest go through Kernel.receiveFrame().
@@ -110,12 +134,32 @@ export interface ExitResult {
 export interface NetDevice {
 	/** The guest's MAC address (6 bytes). */
 	mac?: Uint8Array;
+	/** Initial Ethernet MTU (68..65517; omitted or 0 keeps the kernel default of 1500). */
+	mtu?: number;
+	/** Offload capabilities advertised to kwnet; omitted keeps all defaults enabled. */
+	capabilities?: NetCapabilities;
 	/** Called once when the guest's driver initialises. */
 	attach?(kernel: Kernel): void;
 	/** An Ethernet frame from the guest. */
 	send(frame: Uint8Array): void;
 	/** Release host resources (connections, sockets). */
 	close?(): void;
+}
+
+/** Encode a NetDevice's MTU and capabilities for wasm_driver_net_init(). */
+export function netInitBits(net: Pick<NetDevice, "mtu" | "capabilities">): bigint {
+	let bits = 0;
+	if (net.mtu !== undefined && Number.isFinite(net.mtu) && net.mtu > 0) {
+		bits |= Math.min(KWNET_INIT_MTU_MASK, Math.trunc(net.mtu));
+	}
+	if (net.capabilities !== undefined) {
+		bits |= KWNET_INIT_CAPS;
+		if (net.capabilities.sg !== false) bits |= KWNET_INIT_F_SG;
+		if (net.capabilities.txChecksum !== false) bits |= KWNET_INIT_F_HW_CSUM;
+		if (net.capabilities.tso !== false) bits |= KWNET_INIT_F_TSO;
+		if (net.capabilities.rxChecksum !== false) bits |= KWNET_INIT_F_RXCSUM;
+	}
+	return BigInt(bits);
 }
 
 /** Detail of the "memory" boot stage. */
@@ -790,7 +834,7 @@ export class Kernel {
 				k.netMac = (net.mac ?? new Uint8Array(6)).slice(0, 6);
 				k.u8().set(k.netMac, Number(mac));
 				net.attach?.(k);
-				return 0n;
+				return netInitBits(net);
 			},
 			wasm_driver_net_send(buf: bigint, len: bigint): bigint {
 				const p = Number(buf);

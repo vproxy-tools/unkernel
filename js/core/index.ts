@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The universal part of the SDK, re-exported by both entries (node.ts, web.ts).
 
-export { IRQ_SYNC, Kernel, bundledBoot, moduleIsMemory64 } from "./kernel.ts";
-export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetDevice } from "./kernel.ts";
+export { IRQ_SYNC, KWNET_INIT_CAPS, KWNET_INIT_F_HW_CSUM, KWNET_INIT_F_RXCSUM, KWNET_INIT_F_SG, KWNET_INIT_F_TSO, KWNET_INIT_MTU_MASK, Kernel, bundledBoot, moduleIsMemory64, netInitBits } from "./kernel.ts";
+export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetCapabilities, NetDevice } from "./kernel.ts";
 export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, decodeSnapshot, encodeSnapshot, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch } from "./snapshot.ts";
 export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotHoldDecision, SnapshotOptions } from "./snapshot.ts";
 export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";

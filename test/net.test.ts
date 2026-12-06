@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import dgram from "node:dgram";
+import { KWNET_INIT_CAPS, KWNET_INIT_F_HW_CSUM, KWNET_INIT_F_RXCSUM, KWNET_INIT_F_SG, KWNET_INIT_F_TSO, KWNET_INIT_MTU_MASK, Kernel, netInitBits, type NetDevice } from "../js/core/kernel.ts";
 import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
@@ -1069,4 +1070,69 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	rt.configure({ ...base, claims: ["100.64.0.0/10"], routes: ["100.64.0.7/32"] });
 	assert.equal(rt.routesIPv4(ip4("93.184.215.14")), false);
 	assert.equal(rt.exitDNS, null);
+});
+
+test("kwnet host config: netInitBits packs MTU and offload capabilities with 0n legacy default", () => {
+	assert.equal(netInitBits({}), 0n);
+	assert.equal(netInitBits({ mtu: 0 }), 0n);
+	assert.equal(netInitBits({ mtu: -10 }), 0n);
+	assert.equal(netInitBits({ mtu: Number.NaN }), 0n);
+
+	// MTU alone keeps KWNET_INIT_CAPS clear so kwnet keeps its default offloads.
+	assert.equal(netInitBits({ mtu: 1400 }), 1400n);
+	assert.equal(netInitBits({ mtu: 70000 }), BigInt(KWNET_INIT_MTU_MASK));
+
+	// Capabilities bitmask: omitted flags default to true.
+	const allOn = BigInt(KWNET_INIT_CAPS | KWNET_INIT_F_SG | KWNET_INIT_F_HW_CSUM | KWNET_INIT_F_TSO | KWNET_INIT_F_RXCSUM);
+	assert.equal(netInitBits({ capabilities: {} }), allOn);
+
+	// Disabling TSO while specifying MTU 1500.
+	const noTso = BigInt(KWNET_INIT_CAPS | KWNET_INIT_F_SG | KWNET_INIT_F_HW_CSUM | KWNET_INIT_F_RXCSUM | 1500);
+	assert.equal(netInitBits({ mtu: 1500, capabilities: { tso: false } }), noTso);
+
+	// Disabling every offload still sets KWNET_INIT_CAPS so kwnet does not fall back to defaults.
+	assert.equal(
+		netInitBits({ capabilities: { sg: false, txChecksum: false, tso: false, rxChecksum: false } }),
+		BigInt(KWNET_INIT_CAPS),
+	);
+
+	// Fits in non-negative 31-bit signed int (safe for both wasm32 and wasm64 long).
+	const maxPacked = netInitBits({ mtu: 0xffff, capabilities: { sg: true, txChecksum: true, tso: true, rxChecksum: true } });
+	assert.ok(maxPacked > 0n && maxPacked <= 0x7fff_ffffn);
+});
+
+test("kwnet host config: wasm_driver_net_init writes MAC, invokes attach, and returns netInitBits", () => {
+	const mem = new WebAssembly.Memory({ initial: 1 });
+	const makeKernel = (net?: NetDevice) => {
+		const k = Object.create(Kernel.prototype) as Kernel;
+		k.memory = mem;
+		k.opts = { module: null as unknown as WebAssembly.Module, write() {}, net };
+		k.netRx = [];
+		k.netMac = null;
+		return k;
+	};
+
+	// Without a net device: -1n.
+	const noNet = makeKernel(undefined).netImports().wasm_driver_net_init as (mac: bigint) => bigint;
+	assert.equal(noNet(64n), -1n);
+
+	// With a net device that configures mtu/capabilities inside attach().
+	const mac = Uint8Array.of(0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc);
+	let attached = false;
+	const dev: NetDevice = {
+		mac,
+		attach() {
+			attached = true;
+			this.mtu = 1420;
+			this.capabilities = { tso: false, rxChecksum: false };
+		},
+		send() {},
+	};
+	const k = makeKernel(dev);
+	const init = k.netImports().wasm_driver_net_init as (macPtr: bigint) => bigint;
+	const ret = init(128n);
+	assert.equal(attached, true);
+	assert.deepEqual(new Uint8Array(mem.buffer, 128, 6), mac);
+	assert.deepEqual(k.netMac, mac);
+	assert.equal(ret, BigInt(KWNET_INIT_CAPS | KWNET_INIT_F_SG | KWNET_INIT_F_HW_CSUM | 1420));
 });
