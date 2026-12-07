@@ -6,8 +6,12 @@
 
 import { coreDevices, extendDevices, type DeviceContext, type DeviceRegistry, type FileDiskSpec } from "../core/devices.ts";
 import { CowDisk } from "../core/block.ts";
+import { registerDefaultWebTransport } from "../core/net-webtransport.ts";
 import { FileBase, FileDisk } from "./disk.ts";
 import { directBackend } from "./net.ts";
+import { loadNodeWebTransport } from "./webtransport.ts";
+
+registerDefaultWebTransport(loadNodeWebTransport);
 
 export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {

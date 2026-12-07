@@ -31,6 +31,7 @@ export type { OpenDiskOptions } from "./node/disk.ts";
 export { nodeFs } from "./node/nodefs.ts";
 export { serveWasiPrograms } from "./node/wasi.ts";
 export { directBackend } from "./node/net.ts";
+export { loadNodeWebTransport } from "./node/webtransport.ts";
 
 /**
  * The bundled kernel: vmlinux32.wasm with the base initramfs, its command

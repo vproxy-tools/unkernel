@@ -2,3 +2,5 @@ packages:
   - web
 minimumReleaseAgeExclude:
   - wland
+allowBuilds:
+  '@fails-components/webtransport-transport-http3-quiche': true

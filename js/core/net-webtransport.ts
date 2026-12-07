@@ -19,30 +19,46 @@ import type { Kernel, NetCapabilities, NetDevice } from "./kernel.ts";
 import { parseMac, randomMac } from "./net.ts";
 import { errorText } from "./output.ts";
 
-/** Minimal structural types for the browser WebTransport API (Window and DedicatedWorker). */
-interface WebTransportHash {
+/** Minimal structural types for the browser WebTransport API (Window, DedicatedWorker, and Node). */
+export interface WebTransportHash {
 	algorithm: string;
 	value: BufferSource;
 }
 
-interface WebTransportOptions {
+export interface WebTransportOptions {
 	serverCertificateHashes?: WebTransportHash[];
+	requireUnreliable?: boolean;
+	/** Node only: skip TLS certificate verification for self-signed/dev servers (ignored by browsers). */
+	insecure?: boolean;
 }
 
-interface WebTransportDatagramDuplexStream {
+export interface WebTransportDatagramDuplexStream {
 	readonly readable: ReadableStream<Uint8Array>;
 	readonly writable: WritableStream<Uint8Array>;
+	createWritable?(): WritableStream<Uint8Array>;
 	readonly maxDatagramSize: number;
 }
 
-interface WebTransportSession {
+export interface WebTransportSession {
 	readonly ready: Promise<void>;
 	readonly closed: Promise<{ closeCode?: number; reason?: string }>;
 	readonly datagrams: WebTransportDatagramDuplexStream;
 	close(info?: { closeCode?: number; reason?: string }): void;
 }
 
-type WebTransportConstructor = new (url: string, options?: WebTransportOptions) => WebTransportSession;
+export type WebTransportConstructor = new (url: string, options?: WebTransportOptions) => WebTransportSession;
+
+type WebTransportLoader = () => Promise<WebTransportConstructor>;
+
+let defaultWebTransportLoader: WebTransportLoader | undefined;
+
+/**
+ * Register a platform fallback loader (e.g. Node's optional WebTransport package)
+ * used when neither `opts.WebTransport` nor `globalThis.WebTransport` is defined.
+ */
+export function registerDefaultWebTransport(loader: WebTransportLoader): void {
+	defaultWebTransportLoader = loader;
+}
 
 /** Default guest Ethernet MTU over HTTP/3 WebTransport datagrams (large frames use opaque 2-chunk framing). */
 export const DEFAULT_WEBTRANSPORT_MTU = 1500;
@@ -55,6 +71,8 @@ export interface WebTransportNetOptions {
 	 * (<= 14 days validity): base64, hex (with optional colons), or 32 bytes.
 	 */
 	certHash?: string | Uint8Array;
+	/** Node only: trust any TLS server certificate without verification (for dev/self-signed servers). */
+	insecure?: boolean;
 	/** Guest MAC address, default random locally-administered unicast 52:54:00:xx:xx:xx. */
 	mac?: string;
 	/** Guest Ethernet MTU advertised to kwnet; default 1500. */
@@ -134,6 +152,7 @@ export class WebTransportNetDevice implements NetDevice {
 	readonly stats: WebTransportNetStats = { rx: 0, tx: 0, dropped: 0, connected: false, maxDatagramSize: 0 };
 
 	#certHash: Uint8Array<ArrayBuffer> | undefined;
+	#insecure: boolean;
 	#log: (msg: string) => void;
 	#ctor: WebTransportConstructor | undefined;
 	#kernel: Kernel | null = null;
@@ -155,6 +174,7 @@ export class WebTransportNetDevice implements NetDevice {
 		this.mtu = opts.mtu !== undefined && Number.isFinite(opts.mtu) && opts.mtu > 0 ? Math.trunc(opts.mtu) : DEFAULT_WEBTRANSPORT_MTU;
 		this.capabilities = { tso: false, ...opts.capabilities };
 		this.#certHash = opts.certHash ? parseCertHash(opts.certHash) : undefined;
+		this.#insecure = !!opts.insecure;
 		this.#log = opts.log ?? (() => {});
 		this.#ctor = opts.WebTransport;
 	}
@@ -283,19 +303,40 @@ export class WebTransportNetDevice implements NetDevice {
 
 	#connect(): void {
 		if (this.#closed) return;
+		const gen = ++this.#connectGen;
 		const WT = this.#ctor ?? (globalThis as { WebTransport?: WebTransportConstructor }).WebTransport;
-		if (typeof WT !== "function") {
+		if (typeof WT === "function") {
+			this.#openWith(WT, gen);
+			return;
+		}
+		if (!defaultWebTransportLoader) {
 			this.#log("[net/wt] WebTransport API is not available in this runtime");
 			return;
 		}
-		const gen = ++this.#connectGen;
-		const options: WebTransportOptions | undefined = this.#certHash
-			? { serverCertificateHashes: [{ algorithm: "sha-256", value: this.#certHash }] }
-			: undefined;
+		defaultWebTransportLoader().then(
+			(LoadedWT) => {
+				if (this.#closed || gen !== this.#connectGen) return;
+				this.#ctor = LoadedWT;
+				this.#openWith(LoadedWT, gen);
+			},
+			(e) => {
+				if (this.#closed || gen !== this.#connectGen) return;
+				this.#log(`[net/wt] ${errorText(e)}`);
+			},
+		);
+	}
+
+	#openWith(WT: WebTransportConstructor, gen: number): void {
+		if (this.#closed || gen !== this.#connectGen) return;
+		const options: WebTransportOptions = this.#certHash
+			? { requireUnreliable: true, serverCertificateHashes: [{ algorithm: "sha-256", value: this.#certHash }] }
+			: this.#insecure
+				? { requireUnreliable: true, insecure: true }
+				: { requireUnreliable: true };
 
 		let wt: WebTransportSession;
 		try {
-			wt = options ? new WT(this.url, options) : new WT(this.url);
+			wt = new WT(this.url, options);
 		} catch (e) {
 			this.#log(`[net/wt] failed to create WebTransport(${this.url}): ${errorText(e)}`);
 			this.#scheduleReconnect();
@@ -313,7 +354,10 @@ export class WebTransportNetDevice implements NetDevice {
 				this.#reconnectDelay = RECONNECT_INITIAL_MS;
 				this.stats.connected = true;
 				this.stats.maxDatagramSize = wt.datagrams.maxDatagramSize;
-				this.#writer = wt.datagrams.writable.getWriter();
+				const writable = typeof wt.datagrams.createWritable === "function"
+					? wt.datagrams.createWritable()
+					: wt.datagrams.writable;
+				this.#writer = writable.getWriter();
 				this.#log(`[net/wt] connected to ${this.url} (maxDatagramSize=${this.stats.maxDatagramSize})`);
 				const queued = this.#pending;
 				this.#pending = [];

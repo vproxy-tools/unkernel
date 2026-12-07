@@ -111,6 +111,8 @@ export interface NetSpec extends SpecCommon {
 			url: string;
 			/** SHA-256 digest (base64 or hex) of a temporary self-signed ECDSA server certificate (<= 14 days). */
 			certHash?: string;
+			/** Node only: skip TLS certificate verification for self-signed/dev servers. */
+			insecure?: boolean;
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -260,7 +262,14 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 	checkVersion(spec, "net");
 	try {
 		if (spec.backend.kind === "webtransport") {
-			return new WebTransportNetDevice({ url: spec.backend.url, certHash: spec.backend.certHash, mac: spec.mac, mtu: spec.mtu, log: ctx.log });
+			return new WebTransportNetDevice({
+				url: spec.backend.url,
+				certHash: spec.backend.certHash,
+				insecure: spec.backend.insecure,
+				mac: spec.mac,
+				mtu: spec.mtu,
+				log: ctx.log,
+			});
 		}
 		const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);

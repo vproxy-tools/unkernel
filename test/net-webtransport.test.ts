@@ -240,4 +240,17 @@ describe("WebTransportNetDevice", () => {
 		assert.deepEqual(rxFrames[0], fullFrame);
 		dev.close();
 	});
+
+	it("forwards insecure option when no certHash is provided", () => {
+		FakeWebTransport.instances = [];
+		const dev = new WebTransportNetDevice({
+			url: "https://127.0.0.1:4433/net",
+			insecure: true,
+			WebTransport: FakeWebTransport,
+		});
+		dev.attach({ receiveFrame: () => {} } as unknown as Kernel);
+		assert.equal(FakeWebTransport.instances.length, 1);
+		assert.deepEqual(FakeWebTransport.instances[0]!.options, { requireUnreliable: true, insecure: true });
+		dev.close();
+	});
 });

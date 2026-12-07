@@ -34,7 +34,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, WebTransportNetDevice, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -49,7 +49,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL | --net-wt [URL] [--net-wt-hash HASH | --net-wt-insecure] [--net-wt-state FILE]] [--net-mtu N] [--net-mac MAC] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -116,6 +116,13 @@ Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+--net-wt [URL] bridges the guest's raw L2 Ethernet frames over HTTP/3
+WebTransport unreliable QUIC datagrams (with --net-wt-hash HASH for a temporary
+self-signed ECDSA server cert, base64 or hex, or --net-wt-insecure to trust any
+server TLS certificate without verification). With no URL (or "auto") it reads
+KW_WT / KW_WT_HASH from the environment or --net-wt-state FILE (default:
+vendor/build/wt-server.json written by server/). --net-mac MAC sets the guest
+interface's MAC address.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
 DERP, and they reach the guest, which gets the address on a tailscale0
@@ -506,6 +513,13 @@ if (dataPath) {
 
 const log = (m: string) => process.stderr.write(m + "\n");
 const wisp = opt("net-wisp");
+const wtStateOpt = opt("net-wt-state");
+const wtHashOpt = opt("net-wt-hash");
+const wtInsecure = flag("net-wt-insecure");
+const wtIdx = args.indexOf("--net-wt");
+const wtNext = wtIdx >= 0 ? args[wtIdx + 1] : undefined;
+const wtArg = wtIdx >= 0 ? (wtNext && !wtNext.startsWith("--") ? wtNext : "auto") : (wtStateOpt ? "auto" : undefined);
+const mac = opt("net-mac");
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
@@ -524,14 +538,65 @@ const onTailscale = (e: TailscaleEvent) => {
 		chmodSync(tsStatePath, 0o600); // mode applies only to a new file
 	}
 };
+let wtConfig: { url: string; certHash?: string; insecure?: boolean; mtu?: number } | undefined;
+if (wtArg !== undefined) {
+	if (!useNet) {
+		process.stderr.write("[host] --net-wt cannot be combined with --no-net\n");
+		process.exit(1);
+	}
+	if (wisp) {
+		process.stderr.write("[host] --net-wt cannot be combined with --net-wisp\n");
+		process.exit(1);
+	}
+	if (tailscale) {
+		process.stderr.write("[host] --net-wt cannot be combined with --tailscale*\n");
+		process.exit(1);
+	}
+	if (wtArg === "auto") {
+		const envUrl = (process.env.KW_WT ?? "").trim();
+		if (envUrl && !wtStateOpt) {
+			wtConfig = {
+				url: envUrl,
+				certHash: wtInsecure && !wtHashOpt ? undefined : (wtHashOpt ?? ((process.env.KW_WT_HASH ?? "").trim() || undefined)),
+				insecure: wtInsecure || undefined,
+			};
+		} else {
+			const statePath = wtStateOpt ?? path.join(root, "vendor/build/wt-server.json");
+			try {
+				const parsed = JSON.parse(readFileSync(statePath, "utf8")) as { url?: string; certHash?: string; mtu?: number };
+				if (typeof parsed.url !== "string" || !parsed.url) throw new Error("missing url field");
+				wtConfig = {
+					url: parsed.url,
+					certHash: wtInsecure && !wtHashOpt ? undefined : (wtHashOpt ?? (typeof parsed.certHash === "string" && parsed.certHash ? parsed.certHash : undefined)),
+					insecure: wtInsecure || undefined,
+					mtu: typeof parsed.mtu === "number" && parsed.mtu > 0 ? parsed.mtu : undefined,
+				};
+			} catch (e) {
+				process.stderr.write(`[host] --net-wt: cannot read ${rel(statePath)}: ${(e as Error).message} (start the WebTransport server or pass --net-wt URL [--net-wt-hash HASH | --net-wt-insecure])\n`);
+				process.exit(1);
+			}
+		}
+	} else {
+		wtConfig = {
+			url: wtArg,
+			certHash: wtInsecure && !wtHashOpt ? undefined : (wtHashOpt ?? ((process.env.KW_WT_HASH ?? "").trim() || undefined)),
+			insecure: wtInsecure || undefined,
+		};
+	}
+}
+const effectiveMtu = mtu ? Number(mtu) : wtConfig?.mtu;
 // With --worker (or --tailscale-*) the network is a spec.
 const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, tailscale }
+	? (wtConfig
+		? { kind: "net", backend: { kind: "webtransport", url: wtConfig.url, ...(wtConfig.certHash ? { certHash: wtConfig.certHash } : {}), ...(wtConfig.insecure ? { insecure: true } : {}) }, mtu: effectiveMtu, ...(mac ? { mac } : {}) }
+		: { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: effectiveMtu, ...(mac ? { mac } : {}), tailscale })
 	: undefined;
-const net = !useNet || netSpec ? undefined : new NetStack({
-	backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
-	hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, log,
-});
+const net = !useNet || netSpec ? undefined : wtConfig
+	? new WebTransportNetDevice({ url: wtConfig.url, certHash: wtConfig.certHash, insecure: wtConfig.insecure, mtu: effectiveMtu, mac, log })
+	: new NetStack({
+		backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
+		hostLoopback: !wisp, mtu: effectiveMtu, mac, log,
+	});
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
 
