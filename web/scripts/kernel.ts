@@ -14,10 +14,14 @@
 //      or VERCEL is set, whose builds have no vendor/ and must ship a
 //      release): vendor/build/bundle/unkernel.wasm and at least one image
 //      in vendor/build/distro/ (kernel/build.sh base and distro, or all).
-//   3. Else the Latest GitHub release of this repository (KW_KERNEL_RELEASE=
-//      <tag>: that one), which must carry page.json (web/scripts/page-assets.ts;
-//      the release workflow attaches it); a release without it (every one
-//      before v0.2.0-261127-3b71fa5) is refused with what to do instead.
+//   3. Else a GitHub release of KW_REPO (default vproxy-tools/unkernel,
+//      default tag 2026-12-07; KW_KERNEL_RELEASE=<tag|latest> overrides it):
+//      by default unkernel.wasm, distros.json, and each distro image in
+//      distros.json are downloaded directly into vendor/build/ (checked
+//      against SHA-256 and reused on later runs) so Vite/Nitro serves them
+//      same-origin without needing an external CORS mirror. When KW_MIRROR is
+//      explicitly set and the release ships page.json, the release mirror path
+//      is used instead.
 // It logs which it picked and why (a page build between two lines of =).
 // The About dialog says "local build" for 1 and 2 and names the release
 // for 3.
@@ -89,13 +93,15 @@
 //                             a stand-in server for testing
 // A local build whose ABI is not this checkout's only gets a warning.
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { smpKernelFromBundle, withoutSmpPatch } from "../../js/core/kpatch.ts";
 
-const REPO = "pithings/unkernel";
+const DEFAULT_REPO = "vproxy-tools/unkernel";
+const DEFAULT_RELEASE = "2026-12-07";
+const REPO = (process.env.KW_REPO || DEFAULT_REPO).trim();
 const GITHUB_API = (process.env.KW_GITHUB_API || "https://api.github.com").replace(/\/+$/, "");
 const GITHUB = (process.env.KW_GITHUB || "https://github.com").replace(/\/+$/, "");
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -356,12 +362,11 @@ async function resolve(want?: string): Promise<Resolved> {
 	return { tag, date: "", assets: null };
 }
 
-/** The error for a release without page.json. */
+/** The error for a release missing an expected asset. */
 const notThisLayout = (tag: string, missing: string, why: string) => new Error(
-	`release ${tag} of ${REPO} has no ${missing}: it predates the page loading its files from the release mirror ` +
-	`(every release before v0.2.0-261127-3b71fa5), or is incomplete. Build locally (kernel/build.sh all; ` +
-	`a page build then uses vendor/build, or point KW_KERNEL and KW_DISTROS at a build) or cut a release ` +
-	`(.github/workflows/release.yml), or pick a release that has it (KW_KERNEL_RELEASE=<tag>). ` +
+	`release ${tag} of ${REPO} has no ${missing}. Build locally (kernel/build.sh all; ` +
+	`a page build then uses vendor/build, or point KW_KERNEL and KW_DISTROS at a build) or ` +
+	`pick a release that has it (KW_KERNEL_RELEASE=<tag>). ` +
 	`No local build was used (${why})`);
 
 /** Download `name` of release `r` (its API URL, else the usual download URL); check the API's digest. */
@@ -375,6 +380,61 @@ async function download(r: Resolved, name: string, why: string): Promise<Uint8Ar
 	const bytes = new Uint8Array(await res.arrayBuffer());
 	if (a?.sha256 && sha256(bytes) !== a.sha256) throw new Error(`${url}: sha256 ${sha256(bytes)}, the release says ${a.sha256}`);
 	return bytes;
+}
+
+/** Stream `name` of release `r` into `dest` atomically, reusing an existing file when size and sha256 match. */
+async function downloadToFile(r: Resolved, name: string, dest: string, expect: { size?: number; sha256?: string }, why: string): Promise<void> {
+	const a = r.assets?.get(name);
+	if (r.assets && !a) throw notThisLayout(r.tag, name, why);
+	const expectedSha = expect.sha256 ?? a?.sha256;
+	if (expectedSha && await isFile(dest)) {
+		try {
+			const st = await stat(dest);
+			if ((expect.size === undefined || st.size === expect.size) && await fileSha256(dest) === expectedSha) return;
+		} catch {}
+	}
+	const url = a?.url ?? `${GITHUB}/${REPO}/releases/download/${r.tag}/${name}`;
+	log(`downloading ${name} from ${url} ...`);
+	const res = await fetch(url, { headers: UA });
+	if (res.status === 404 && !r.assets) throw notThisLayout(r.tag, name, why);
+	if (!res.ok || !res.body) throw new Error(`${url}: ${res.status} ${res.statusText}`);
+	await mkdir(path.dirname(dest), { recursive: true });
+	const tmp = `${dest}.${process.pid}-${++tmpSeq}.tmp`;
+	const hash = createHash("sha256");
+	let loaded = 0;
+	const out = createWriteStream(tmp);
+	let streamErr: Error | null = null;
+	out.on("error", (e) => { streamErr = e; });
+	try {
+		for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
+			if (streamErr) throw streamErr;
+			const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+			hash.update(buf);
+			loaded += buf.byteLength;
+			if (!out.write(buf)) {
+				await new Promise<void>((resolve, reject) => {
+					const onDrain = () => { out.off("error", onError); resolve(); };
+					const onError = (e: Error) => { out.off("drain", onDrain); reject(e); };
+					out.once("drain", onDrain);
+					out.once("error", onError);
+				});
+			}
+		}
+		if (streamErr) throw streamErr;
+		await new Promise<void>((resolve, reject) => {
+			out.once("error", reject);
+			out.end(() => { out.off("error", reject); resolve(); });
+		});
+		if (expect.size !== undefined && loaded !== expect.size) throw new Error(`${url}: got ${loaded} bytes, expected ${expect.size}`);
+		const sum = hash.digest("hex");
+		if (expectedSha && sum !== expectedSha) throw new Error(`${url}: sha256 ${sum}, expected ${expectedSha}`);
+		await rename(tmp, dest);
+		log(`saved ${rel(dest)} (${mib(loaded)})`);
+	} catch (e) {
+		out.destroy();
+		await rm(tmp, { force: true });
+		throw e;
+	}
 }
 
 /** distros.json's content, checked: this checkout's ABI, well-formed entries, at least one image. */
@@ -416,16 +476,8 @@ interface PageJson {
 /** The release mirror's base (see the top). */
 const MIRROR = (process.env.KW_MIRROR || DEFAULT_MIRROR).replace(/\/+$/, "");
 
-/** The release's page.json as the page's source, its files on the mirror (see the top); `why`: why no local build. */
-async function releaseSource(why: string): Promise<PageSource> {
-	const want = process.env.KW_KERNEL_RELEASE || undefined;
-	let r: Resolved;
-	try {
-		r = await resolve(want);
-	} catch (e) {
-		throw new Error(`cannot find the page's release on ${REPO}'s GitHub releases: ${(e as Error).message}. ` +
-			`No local build was used (${why}): build locally (kernel/build.sh all) or give KW_KERNEL and KW_DISTROS`);
-	}
+/** The release's page.json as the page's source, its files on the mirror. */
+async function mirrorReleaseSource(r: Resolved, why: string): Promise<PageSource> {
 	const bytes = await download(r, PAGE_ASSET, why);
 	let j: PageJson;
 	try { j = JSON.parse(Buffer.from(bytes).toString("utf8")) as PageJson; }
@@ -450,6 +502,43 @@ async function releaseSource(why: string): Promise<PageSource> {
 		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
 		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
 	};
+}
+
+/**
+ * Download the release's unkernel.wasm, distros.json and distro images into
+ * vendor/build/ so Vite/Nitro serves them same-origin (no external CORS mirror
+ * or page.json required). When KW_MIRROR is explicitly set and the release has
+ * page.json, use the mirror path instead.
+ */
+async function releaseSource(why: string): Promise<PageSource> {
+	const rawWant = process.env.KW_KERNEL_RELEASE?.trim();
+	const want = rawWant === "latest" ? undefined : (rawWant || (REPO === DEFAULT_REPO ? DEFAULT_RELEASE : undefined));
+	let r: Resolved;
+	try {
+		r = await resolve(want);
+	} catch (e) {
+		throw new Error(`cannot find the page's release on ${REPO}'s GitHub releases: ${(e as Error).message}. ` +
+			`No local build was used (${why}): build locally (kernel/build.sh all) or give KW_KERNEL and KW_DISTROS`);
+	}
+	if (process.env.KW_MIRROR && (!r.assets || r.assets.has(PAGE_ASSET))) {
+		return mirrorReleaseSource(r, why);
+	}
+	const indexBytes = await download(r, INDEX_ASSET, why);
+	let index: DistrosIndex;
+	try { index = JSON.parse(Buffer.from(indexBytes).toString("utf8")) as DistrosIndex; }
+	catch { throw new Error(`release ${r.tag}: ${INDEX_ASSET} is not JSON`); }
+	const abi = await wantAbi();
+	const entries = checkIndex(index, r.tag, abi);
+	await downloadToFile(r, BASE_ASSET, LOCAL_BASE, {}, why);
+	await mkdir(LOCAL_DISTROS, { recursive: true });
+	for (const d of entries) {
+		await downloadToFile(r, d.file, path.join(LOCAL_DISTROS, d.file), { size: d.size, sha256: d.sha256 }, why);
+	}
+	await writeIfChanged(path.join(LOCAL_DISTROS, INDEX_ASSET), indexBytes);
+	const images = await scanImages(LOCAL_DISTROS);
+	if (!images.length) throw new Error(`release ${r.tag}: no distro images downloaded into ${rel(LOCAL_DISTROS)}`);
+	const src = await localSource(LOCAL_BASE, images, `release ${r.tag} from ${REPO} cached in vendor/build (${why})`);
+	return { ...src, kernel: { ...src.kernel, tag: r.tag, date: r.date || src.kernel.date } };
 }
 
 // ---------------------------------------------------------------------------

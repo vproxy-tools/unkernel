@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import type { DistroIndex, DistroIndexEntry } from "../core/distro.ts";
 
 /** The GitHub repository whose releases carry the distro images. */
-export const RELEASE_REPO = "pithings/unkernel";
+export const RELEASE_REPO = "vproxy-tools/unkernel";
 
 /** What fetchDistro() is doing, for a progress display. */
 export interface FetchDistroProgress {
