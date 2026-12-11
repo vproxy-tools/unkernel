@@ -15,7 +15,7 @@
 //      release): vendor/build/bundle/unkernel.wasm and at least one image
 //      in vendor/build/distro/ (kernel/build.sh base and distro, or all).
 //   3. Else a GitHub release of KW_REPO (default vproxy-tools/unkernel,
-//      default tag 2026-12-07; KW_KERNEL_RELEASE=<tag|latest> overrides it):
+//      default tag 2026-12-11; KW_KERNEL_RELEASE=<tag|latest> overrides it):
 //      by default unkernel.wasm, distros.json, and each distro image in
 //      distros.json are downloaded directly into vendor/build/ (checked
 //      against SHA-256 and reused on later runs) so Vite/Nitro serves them
@@ -100,7 +100,7 @@ import { fileURLToPath } from "node:url";
 import { smpKernelFromBundle, withoutSmpPatch } from "../../js/core/kpatch.ts";
 
 const DEFAULT_REPO = "vproxy-tools/unkernel";
-const DEFAULT_RELEASE = "2026-12-07";
+const DEFAULT_RELEASE = "2026-12-11";
 const REPO = (process.env.KW_REPO || DEFAULT_REPO).trim();
 const GITHUB_API = (process.env.KW_GITHUB_API || "https://api.github.com").replace(/\/+$/, "");
 const GITHUB = (process.env.KW_GITHUB || "https://github.com").replace(/\/+$/, "");
