@@ -12,11 +12,62 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	unkernel "unkernel-host"
+	"unkernel-host/internal/kwtty"
 )
+
+// lineBufferedLogWriter forwards only complete newline-terminated lines from hvc0
+// to dst, suppressing hvc0's unterminated login shell prompt (e.g. "~ ⇒ ") so it
+// never duplicates the interactive kwtty PTY prompt.
+type lineBufferedLogWriter struct {
+	dst    io.Writer
+	muted  atomic.Bool
+	mu     sync.Mutex
+	buf    []byte
+}
+
+func (w *lineBufferedLogWriter) Write(p []byte) (int, error) {
+	if w.muted.Load() || len(p) == 0 {
+		return len(p), nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.muted.Load() {
+		return len(p), nil
+	}
+	w.buf = append(w.buf, p...)
+	for {
+		idx := -1
+		for i, b := range w.buf {
+			if b == '\n' {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			if len(w.buf) > 4096 {
+				w.buf = w.buf[len(w.buf)-4096:]
+			}
+			break
+		}
+		line := w.buf[:idx+1]
+		_, _ = w.dst.Write(line)
+		w.buf = append(w.buf[:0], w.buf[idx+1:]...)
+	}
+	return len(p), nil
+}
+
+func (w *lineBufferedLogWriter) Mute() {
+	w.muted.Store(true)
+	w.mu.Lock()
+	w.buf = nil
+	w.mu.Unlock()
+}
 
 type multiFlag []string
 
@@ -122,10 +173,12 @@ func run(args []string) int {
 	}
 
 	var conOut io.Writer
+	var bootLog *lineBufferedLogWriter
 	if *consoleMode {
 		conOut = os.Stdout
 	} else if *showBootLog {
-		conOut = os.Stderr
+		bootLog = &lineBufferedLogWriter{dst: os.Stderr}
+		conOut = bootLog
 	}
 
 	var wtCfg *unkernel.WebTransportConfig
@@ -189,6 +242,9 @@ func run(args []string) int {
 		res, err := vm.Exec(ctx, "sh", []string{"-c", *execCmd}, unkernel.ExecOptions{
 			User: *user,
 		})
+		if bootLog != nil {
+			bootLog.Mute()
+		}
 		if len(res.Stdout) > 0 {
 			_, _ = os.Stdout.Write(res.Stdout)
 		}
@@ -225,11 +281,22 @@ func run(args []string) int {
 		file = rem[0]
 		cmdArgs = rem[1:]
 	}
-	st, err := vm.Interactive(ctx, unkernel.PTYOptions{
+	rows, cols := kwtty.InitialTerminalSize(os.Stdout)
+	sess, err := vm.OpenPTY(ctx, unkernel.PTYOptions{
 		File: file,
 		Args: cmdArgs,
 		User: *user,
-	}, os.Stdin, os.Stdout)
+		Rows: rows,
+		Cols: cols,
+	})
+	if bootLog != nil {
+		bootLog.Mute()
+	}
+	var st unkernel.PTYExitStatus
+	if err == nil {
+		defer sess.Close()
+		st, err = kwtty.AttachTerminal(ctx, sess, os.Stdin, os.Stdout)
+	}
 
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
 	_, _ = vm.Shutdown(shutCtx)
