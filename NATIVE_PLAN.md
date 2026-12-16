@@ -3,8 +3,8 @@
 > **调研与审阅基准**：本计划基于本仓库实际源码核查编写，并已吸收 WSL2 实测编译链接实验与对抗性审阅的全部修订意见（覆盖 Linux `v7.3.4` base `7595a62d45ee` + `kernel/patches/linux/` 41 个补丁、`include/kw_emu.h` ABI v4、Zig 0.16 `kwemu`、及 `js/core/` + `js/node/` SDK）。
 >
 > **总目标与阶段收敛**：不修改 V8，不做 WASM 中间过渡方案，不维护自研 JIT。将 Linux Kernel + `kwemu`（Native 解释器）+ 原生运行时封装为**跨语言动态链接库 `libunkernel`**（Windows `libunkernel.dll` / Linux `libunkernel.so` / macOS `libunkernel.dylib`），对外暴露统一 C ABI（`include/unkernel.h`）。项目收敛为两个阶段，**当前仅执行第一阶段**：
-> - **第一阶段（当前执行，细分为 M0–M5）**：在 **WSL2 (`Ubuntu-WSL2`)** 构建外置 `vmlinux.elf`（`arch/wasm` + `CONFIG_KW_NATIVE`）与 `base.cpio`，在 **Windows 原生环境（MSVC `cl`+`ml64` 或 `Clang-MSVC`）** 构建 `libunkernel.dll` 与 **Node.js N-API 绑定**，复用现有 `js/core/` 与 `js/node/` Host 实现（Console、Block、Network/WebTransport、vsock、9P、现有 SDK），Core 彻底脱离 WASM、JSPI 与 V8。**M4 为首个可发布的 UP Native 版本，M5（SMP）作为独立高风险里程碑验收**。
-> - **第二阶段（后续规划，暂不执行）**：保持 `libunkernel` 及 C ABI 不变，参考 `unkernel-rs` 使用 Rust + Tokio 实现独立 Native Host 与 Rust SDK/CLI（未来接入 JVM 仅需新增 Java Host）。
+> - **第一阶段（已完成，M0–M5 全验收通过）**：在 **WSL2 (`Ubuntu-WSL2`)** 构建外置 `vmlinux.elf` / `vmlinux-smp.elf`（`arch/wasm` + `CONFIG_KW_NATIVE`）与 `base.cpio`，在 **Windows 原生环境（MSVC `cl`+`ml64`）** 构建 `libunkernel.dll` 与 **Node.js N-API 绑定**，复用现有 `js/core/` 与 `js/node/` Host 实现（Console、Block、Network/WebTransport、vsock、9P、现有 SDK），Core 彻底脱离 WASM、JSPI 与 V8。
+> - **第二阶段（规划就绪，待启动）**：保持 `libunkernel` 核心架构不变（`include/unkernel.h` 仅按需追加向后兼容辅助导出如 `uk_resume_out`），在 `hosts/go/` 下使用 **Go（`go 1.26.0`，`GOTOOLCHAIN=auto`）** 实现独立 Native Host 与 Go SDK/CLI。核心能力聚焦 **直连网络 + WebTransport、9P 宿主机目录挂载、友好交互 TTY / `Exec`、持久化磁盘与多核 SMP**，全纯 Go 设备生态（零 `cgo`/零 GLib/零 `vcpkg`），并通过公共 `transport/framing` 包与本仓库 `server/` 共享传输协议（未来接入 JVM 仅需新增 Java Host）。
 
 ---
 
@@ -26,7 +26,7 @@
 ## 1. 固定架构约束与性能预期
 
 ### 1.1 固定架构约束
-1. **Core 与 Host 严格解耦**：`libunkernel.dll` 零 V8 / Node / libuv / Rust 依赖；跨线程唤醒统一经 `host_ops.notify()` 抽象（由 `hosts/node/` 内部映射到 `uv_async_send()`，第二阶段由 Rust 映射到 `Tokio Notify`）。
+1. **Core 与 Host 严格解耦**：`libunkernel.dll` 零 V8 / Node / libuv / Go 依赖；跨线程唤醒统一经 `host_ops.notify()` 抽象（由 `hosts/node/` 内部映射到 `uv_async_send()`，第二阶段由 Go 映射到带缓冲 `chan struct{}` 非阻塞发送）。
 2. **Host 与 CPU 0 同线程 1:1**：CPU 0 与 Node.js Host 事件循环运行在同一 OS 线程，通过 `uk_resume()` 协程让出交还事件循环。
 3. **每任务独立 Native Stack**：复用 `task_stack_page(task)`（顶留 848B `pt_regs`，**初期取 64 KiB `THREAD_SIZE_ORDER = 4`**，底保留 `+0x00` `STACK_END_MAGIC`、`+0x08` `task_struct *self`、`+0x10` 64-bit Native Canary，实测高水位线后再评估是否收紧）。
 4. **Host 代码始终运行在 Central Stack**：任何同步回调（N-API/V8/Win32/UCRT）与异步让出均切回宿主原生 Central Stack 执行；**禁止在同步回调中重入 `uk_resume()` 或直接同步释放 `uk_destroy()`**（明确状态机与重入保护）。
@@ -44,7 +44,7 @@
 | `sha` | 547.5 | 1748 | 31% |
 | `interp` | 406.5 | 1184 | 34% |
 
-- **Native 化的核心收益**：彻底脱离 V8/WASM/JSPI、消除每个从核 ~100 MiB 的 V8 Isolate 开销、更低的 RSS 与更快的冷启动、原生宿主 I/O、以及可被 Node/Rust/JVM 平级复用的统一 `libunkernel` 动态库。
+- **Native 化的核心收益**：彻底脱离 V8/WASM/JSPI、消除每个从核 ~100 MiB 的 V8 Isolate 开销、更低的 RSS 与更快的冷启动、原生宿主 I/O、以及可被 Node/Go/JVM 平级复用的统一 `libunkernel` 动态库。
 - **第一阶段内置低成本提速杠杆**：
   1. 保留现有 `kwemu` decoded-op tier（不退回 reference 解释器）；
   2. **高频基础宿主调用（`clock_monotonic` / `clock_realtime` / `random_get`）默认直接由 `libunkernel.dll` 原生实现**（Win32 `QueryPerformanceCounter` / `BCryptGenRandom`），仅当宿主显式注入覆写回调（如需要虚拟时间偏移）时才进入 JS，避免每次 slice 结束或 `sched_clock()` 穿越 N-API；
@@ -61,7 +61,7 @@
 | 1 | **P0** | `NATIVE_PLAN` 旧方案 | 本机 WSL2 `clang 21.1.8` 实测 `-ffixed-r15` 直接报错 `unknown argument`。 | 取消固定寄存器假设；UP 用 `uk_boot_cpu`，SMP 用对齐内核栈底（`sp & ~(THREAD_SIZE - 1)`）取 `current` 与 `cpu`。 |
 | 2 | **P0** | ELF ↔ DLL 边界 | 本机实测 ELF 直接调用 DLL 的 `uk_arch_yield` 会报 `undefined symbol`；缺少内部版本/能力校验。 | 新增 `include/uk_runtime_abi.h`，通过 `uk_boot_info->yield_entry` 函数指针注入切出入口，并在 ELF 中嵌入能力元信息节（`.note.unkernel`）。 |
 | 3 | **P0** | `js/core/display.ts:249`<br>`shm.ts:434` / `block.ts:218` | JS 设备与调用方可能跨 `destroy()` 持有外部 `ArrayBuffer` 视图；且实测 `new Uint8Array(arena, rwStart, len).buffer` 仍可反查完整底层 `ArrayBuffer` 并触碰 Guard/`RX`/`RO` 页导致进程崩溃。 | `uk_arena_t` 引用计数与 `uk_vm_t` 分离 + N-API finalizer 释放 + `destroy()` 时调用 `napi_detach_arraybuffer()`；内部设备使用全量 Arena，**对外零拷贝接口必须构造绑定 RW 子区间的独立 External `ArrayBuffer`（共享 Arena 引用计数并纳入 detach），无法做到时返回副本**。 |
-| 4 | **P0** | `wasm-kwcam...patch:262` | 扫描全部补丁共 **64 个** `wasm_driver_*` 导入，含 2 个 6 参和 **1 个 7 参**（`wasm_driver_camera_stream`），6 参数接口无法覆盖。 | 改为结构化 `uk_device_req_t`（`args[8]`），并由一份声明式设备清单自动生成 C 包装、TS 分发与未来 Rust 绑定。 |
+| 4 | **P0** | `wasm-kwcam...patch:262` | 扫描全部补丁共 **64 个** `wasm_driver_*` 导入，含 2 个 6 参和 **1 个 7 参**（`wasm_driver_camera_stream`），6 参数接口无法覆盖。 | 改为结构化 `uk_device_req_t`（`args[8]`），并由一份声明式设备清单自动生成 C 包装、TS 分发与第二阶段 Go 绑定。 |
 | 5 | **P0** | `page.h:2009` / `wasi.h:3694`<br>`prof.c:7761` / `kwblk.c:301`<br>`fault.c:10528` / `tlb.c:10797`<br>`kwshm.c:404` / `kwusb.c:569` | 方案 B（`VA = PA + uk_phys_base`）下的完整地址转换清单：`virt_addr_valid` 比较范围错、`wasi_ptr` 4GiB panic、`kw_prof` 截断 `u32`、**`kwblk_reap()` 异步返回的 GPA 须 `__va()` 还原且保留 `0 → NULL`**、`fault.c:10528` 缺 `__va()`、`tlb.c` 硬编码 `phys_base=0`、`kwshm` 截断 `u32`、`kwblk`/`kwusb` 需统一传 `__pa()`。 | 统一封装带边界检查的 `uk_ptr_to_gpa()` 与 `uk_gpa_to_ptr()`；在 M1/M2 增加强制 `arena_base > 4 GiB` 的专项回归测试。 |
 | 6 | **P0** | `arch/wasm/include/asm/string.h:3117` | `memset`/`memcpy`/`memmove` 调 `__builtin_mem*`，Native x86_64 下会导致无限递归。 | Native 下取消 `__HAVE_ARCH_MEM*`，复用 Linux `lib/string.c`。 |
 | 7 | **P0** | `vmlinux.lds.S` + `mm/init.c` | `DISCARDS` 会吞掉 `.dynamic`/`.rela.dyn`；未定义 `__weak` 可能生成 `R_X86_64_GLOB_DAT`；`free_initmem()` 毒化 `PAGE_EXECUTE_READ` 页会触发 `EXCEPTION_ACCESS_VIOLATION`。 | 显式保留 `.dynamic`/`.rela.dyn`/`.got`；Loader 同时支持 `RELATIVE` 与 `GLOB_DAT`（`SHN_UNDEF`+`STB_WEAK` 填 0）；`CONFIG_KW_NATIVE` 下定义空 `free_initmem()`。 |
@@ -146,7 +146,7 @@
 ### 3.3 三层 ABI 契约定义
 
 #### Layer 1：公开 Host ABI（`include/unkernel.h`，Host ↔ `libunkernel.dll`）
-> 所有接口严禁使用 `long` / `size_t` / `ssize_t`，全定宽以保证 LP64 / LLP64 / Rust / JVM 二进制一致。
+> 所有接口严禁使用 `long` / `size_t` / `ssize_t`，全定宽以保证 LP64 / LLP64 / Go / JVM 二进制一致。
 
 ```c
 /* include/unkernel.h —— libunkernel 对外统一纯 C ABI */
@@ -195,7 +195,7 @@ typedef struct {
 typedef struct {
     void *user_data;
 
-    /* 跨线程唤醒通知：由具体宿主实现 (Node -> uv_async_send, Rust -> Tokio Notify) */
+    /* 跨线程唤醒通知：由具体宿主实现 (Node -> uv_async_send, Go -> non-blocking chan signal) */
     void (*notify)(void *ud);
 
     /* 高频基础服务：传 NULL 时由 libunkernel.dll 使用原生 Win32/POSIX 快路径，不进 JS！ */
@@ -223,7 +223,9 @@ typedef struct {
     uint64_t       initrd_len;
     const char    *cmdline;          /* 如 "console=hvc0 rdinit=/init ..." */
     const uk_host_ops_t *ops;
-} uk_config_t;
+    uint32_t       flags;            /* UK_CFG_FLAG_* (如 FORCE_HIGH_ARENA) */
+    uint32_t       _reserved;
+} uk_config_t;                       /* Windows x64 实测: sizeof == 72 */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API void     uk_request_stop(uk_vm_t *vm); /* 线程安全：请求尽快退出，可从回调内调用 */
@@ -388,7 +390,7 @@ unkernel/
 │   └── uk_runtime_abi.h           # [新] Layer 2: DLL <-> vmlinux.elf 内部 ABI (.note.unkernel / boot_info / yield_req)
 ├── native/                        # [新] 构建 libunkernel.dll (.so/.dylib)
 │   ├── CMakeLists.txt             # Windows 首选 MSVC (cl+ml64) / Clang-MSVC，同时支持 Linux/macOS
-│   ├── tools/gen_device_abi.mjs   # [新] 由声明式清单自动生成 64 个设备导入的 C/TS/(Rust) 包装与 op_id
+│   ├── tools/gen_device_abi.mjs   # [新] 由声明式清单自动生成 64 个设备导入的 C/TS/Go 包装与 op_id
 │   ├── arch/                      # 边界 2 切栈与 ABI 跳板（4 平台仅 3 文件 ~140 行）
 │   │   ├── win64_x86_64.asm       # [M0] MSVC ml64: Central↔Kernel + MS↔SysV + XMM6..15/MXCSR/FCW
 │   │   ├── linux_x86_64.S         # [后续] Linux x64 GAS
@@ -399,7 +401,7 @@ unkernel/
 │   └── tests/                     # [M0] 最小 freestanding 测试 ELF + Windows 原生切栈/CET/__chkstk/双实例验证程序
 ├── hosts/
 │   ├── node/                      # [新 - M2/M3] 纯 C Node-API Addon (binding.c + uv_async_t + detach/finalizer)
-│   └── rust/                      # [第二阶段预留] Rust + Tokio Native Host (参考 unkernel-rs)
+│   └── go/                        # [第二阶段] Go Native Host (纯 Go 网络/WebTransport + 零 cgo Windows FFI)
 └── js/                            # [微改 - M2/M3] js/core/ 设备内存类型放宽为 { buffer: ArrayBufferLike } + js/node/native.ts
 ```
 
@@ -463,8 +465,113 @@ unkernel/
 
 ---
 
-## 8. 第二阶段预告（Rust Native Host，暂不实施）
+## 8. 第二阶段规划（Go Native Host：`hosts/go/`）
 
-M4/M5 验收完成后，保持 `libunkernel` 与 `include/unkernel.h` 零修改，在 `hosts/rust/` 下参考 `unkernel-rs` 新增平级 Rust Host：
-- 通过 Rust C FFI 加载 `libunkernel.dll`/`.so`/`.dylib`，复用同一套 `uk_create()` / `uk_resume()` / `uk_raise_irq_mask()` / `uk_device_req_t`；
-- 基于 `std::thread` + `Tokio` 实现异步磁盘、网络（`libslirp` / Rust 网络栈 / WebTransport）、9P Server、Native vsock 与终端驱动，发布独立 Native CLI 与 Rust SDK。
+> **边界约束**：保持 `libunkernel` 核心实现与现有 `include/unkernel.h`（Layer 1 C ABI）向后兼容（仅追加向后兼容辅助导出 `uk_resume_out()` 简化无 `cgo` 结构体返回）；64 个设备接口号与公开结构体布局校验统一由 `native/tools/gen_device_abi.mjs` 生成（`device_abi_gen.go`），不手工维护重复协议号。
+>
+> **核心选型原则**：**全纯 Go 设备生态，彻底规避 C 依赖链（零 `libslirp`、零 GLib、零 `vcpkg`、零 Windows MinGW `cgo`）**；通用网络/传输/9P 协议全部采用成熟纯 Go 组件，并通过独立模块 `transport/framing` 与本仓库 `server/` 共享分片协议。
+>
+> **工具链与实测基线（2026-12-17 复审实测）**：
+> - `hosts/go/go.mod` 直接声明 **`go 1.26.0`**（本机已缓存 `Go 1.27.4`）：`os.Root` 的完整 9P 所需方法（`Rename`/`Chmod`/`Chown`/`Chtimes`/`Link`/`Symlink`/`Readlink`）于 Go 1.25 引入，且 `gvisor-tap-vsock v0.9.1`、`hugelgupf/p9 v0.5.1`、`webtransport-go v0.14.0` 最低要求 Go 1.26。
+> - **零 `cgo` 启动可行性已实测通过**：使用现有 `libunkernel.dll` + `vmlinux.elf` / `vmlinux-smp.elf` + `base.cpio`（零修改 DLL/内核），在 `Go 1.24.6` 与 `Go 1.27.4`（`CGO_ENABLED=0`）下均实测通过动态加载 DLL、`syscall.NewCallback`、512 MiB 高址 Arena（`> 4 GiB`）零拷贝、Console 读写、单核与 **4 核 SMP 启动**（`/sys/devices/system/cpu/online 0-3`、96 次跨线程 `notify`、运行中主动 GC、栈峰值 `3320/64656 B` Canary OK）及干净 `poweroff`；同时四项核心 Go 依赖均在 Windows 零 `cgo` 编译通过。
+
+### 8.1 核心交付范围、技术选型与审阅修正项
+
+**核心交付能力（G0–G3 全部纳入主线）**：
+1. **双模式纯 Go 网络**：**HTTP/3 WebTransport L2 桥（G2a 优先）**（`quic-go/webtransport-go`，经公共 `transport/framing` 包与本仓库 `server/` 互通）**+ 直连 IPv4 NAT（G2b）**（基于 `gvisor/pkg/tcpip` + 修复生命周期回收后的 `gvisor-tap-vsock`，含 Host→Guest 端口转发与自研 `AllowHostLoopback` 访问策略）。
+2. **9P 宿主机文件访问（G3）**：`hugelgupf/p9 v0.5.1`（9P2000.L over `kwvsock:564`）+ 显式 `ExportRouter`（按首次 `Tattach` `aname` 独占绑定 Export）+ Go `os.Root` 目录防逃逸、`:ro` 只读挂载与 Windows 保留名过滤。
+3. **友好交互 TTY 与结构化 `Exec`（G1）**：`kwtty` over `kwvsock`（同时承载 `kw9p` 挂载命令）+ `golang.org/x/term`（raw mode、Ctrl-C、分平台窗口尺寸自适应、异常/退出强制 `defer term.Restore`）。
+4. **持久化块存储与严格生命周期（G0–G1）**：`kwblk`（`erofs` 根盘 + `ext4` 可写数据盘 + `Sync`）、多核 SMP（`--cpus N` 自动加载 `vmlinux-smp.elf`）、`context.Context` 取消、区分主动停止与 Guest 正常关机/重启/panic、同进程多 VM 并发与零泄漏（Arena/Win32 句柄/线程/goroutine）。
+
+| 模块 | 选型方案 | 里程碑 | 关键说明与审阅修正 |
+| --- | --- | :---: | --- |
+| **Native FFI 绑定** | **Windows**：零 `cgo`，`syscall.NewLazyDLL` + `syscall.NewCallback`<br>**Linux / macOS**：`cgo` 或 `github.com/ebitengine/purego` | **G0** | Windows `syscall.NewCallback` 强制要求单一 `uintptr` 大小返回值（统一包装为 `func(...) uintptr`）；全进程静态注册一次，`user_data` 仅传整数 VM ID，回调入口必须使用 **`defer func() { if r := recover(); r != nil { ... } }()`**（不可裸写 `defer recover()`）记录堆栈、返回错误码并阻断 panic 跨 FFI，且**禁止在回调内同步调用 `Close()`**；对齐实际 [include/unkernel.h](include/unkernel.h) 并加编译期尺寸校验（`uk_config_t=72B`、`uk_host_ops_t=80B`、`uk_device_req_t=88B`、`uk_exit_t=16B`）；同期修复 `native/runtime/vm.c` SMP `sec_halted`/`sec_halt_code` 退出码竞态。 |
+| **设备 ABI 代码生成** | 扩展 `native/tools/gen_device_abi.mjs` 生成 `device_abi_gen.go` | **G0** | 生成 64 个设备接口号及 ABI 布局校验；未实现的图形/多媒体/外设统一返回 `-ENODEV`。 |
+| **调度与时钟/随机** | 专用 CPU 0 goroutine + `runtime.LockOSThread()` + 缓冲 `chan struct{}`；Clock/Random 传 `NULL` | **G0** | `host_ops.notify()` 非阻塞唤醒 CPU 0；Clock/Random 走 `libunkernel.dll` 内置原生快路径；`libunkernel.dll` 进程级常驻加载不反复卸载（匹配进程级 VEH）。 |
+| **Block（持久化磁盘）** | 标准库 `os.File.ReadAt` / `WriteAt` + `Sync()` | **G1** | 原生跨平台定位并发读写与刷盘保序，承载 `erofs` 根盘与 `ext4` 可写数据盘；SDK 区分 `Shutdown(ctx)`（优雅刷盘卸载）与 `Close()`（强停回收）。 |
+| **Vsock（`kwvsock`）** | 薄 Go 适配层（参考 `js/core/vsock.ts`，实现 `net.Conn` / `net.Listener`） | **G1** | 44B virtio-vsock 包头 + credit 流控；向上同时支撑 `kwtty`（端口 1022）与 9P（端口 564）。 |
+| **TTY & Exec（`kwtty`）** | `kwtty` 协议适配 + `golang.org/x/term`（raw mode / Ctrl-C / 分平台 resize + `defer term.Restore`） | **G1** | Windows 无 `syscall.SIGWINCH`：Windows 侧采用 `term.GetSize()` 定时轮询（100–200 ms，变化时发 `kwtty` RESIZE 帧）或 Win32 控制台事件，Unix 侧用 `signal.Notify(SIGWINCH)`；同时提供结构化 `vm.Exec(ctx, ...)`。 |
+| **Network（WebTransport）** | **`github.com/quic-go/webtransport-go`** + 零重依赖公共包 **`transport/framing`** | **G2a（优先）** | `server/go.mod` 当前为 `quic-go v0.43.0` + `webtransport-go v0.8.0`（Draft-02 / `0x2b603742`），与 `v0.14.0`（Draft-16 / `0x2c7cf000`）协议不兼容，且 `quic-go v0.43.0` 受 `GO-2025-4233` / `GO-2026-5676` 影响。G2a 先抽离纯标准库 `transport/framing`（不依赖 `quic-go`/gVisor）并完成兼容互通验证，**在发布前（紧随 G2a 验证后，不必等到 G4）** 协同升级 `server/` 与 `hosts/go/` 依赖并通过 `govulncheck` 及浏览器/Node 回归。`InitCaps()` 返回 `0`。 |
+| **Network（直连 NAT）** | **`gvisor.dev/gvisor/pkg/tcpip` + `containers/gvisor-tap-vsock` 生命周期修复层** | **G2b** | 上游 `gvisor-tap-vsock v0.9.1` `Close()` 仅关 `portsForwarder`，实测存在 DNS/DHCP/TCP dispatcher goroutine 泄漏，且默认仅注册 IPv4/ARP/TCP/UDP/ICMPv4、无 `AllowHostLoopback` 字段。G2b 维护生命周期修复层完整关闭并等待 DNS/DHCP/TCP/UDP/Stack，通过预热+20 轮压测+`goleak` 验证零泄漏；**自研 `AllowHostLoopback`（默认关闭）**；首版支持 IPv4 NAT + ARP/DHCP/DNS + TCP/UDP + Host→Guest 端口转发，IPv6 NAT 独立验证后再启用；`InitCaps()` 返回 `KWNET_INIT_CAPS | 1500`。 |
+| **9P 文件系统（`fs9p`）** | **`github.com/hugelgupf/p9 v0.5.1`** + 显式 **`ExportRouter`** + Go 1.26 **`os.Root`** | **G3** | **P1-2 修正**：`hugelgupf/p9` 原生 `Attacher.Attach()` 不接收 `aname`（上游在 attach 后将 `aname` 当路径 walk），须显式在 `kwvsock:564` 连接层实现 `ExportRouter`，按首次 `Tattach.aname` 独占绑定对应 `os.Root`（拒绝同 Export 二次连接 `EBUSY`，对齐 `js/core/9p.ts:592`），支持 `:ro` 与 Windows 保留名过滤。 |
+| **跨平台与周边增强** | Linux/macOS `libunkernel` 汇编 + `lib_unix.go`、镜像下载缓存与 `.kwsparse` 解包 | **G4（扩展）** | 在 Windows Go Host 全功能闭环后补齐 Linux/macOS 打包与镜像管理。 |
+
+**明确非目标（长期不做，控边界）**：
+- 图形与外设虚拟设备：`kwfb`、`kwinput`、`kwsnd`、`kwcam`、`kwusb`、`kwbt`、`kwshm`、WebGL/Vulkan/VA-API（统一返回 `-ENODEV`）。
+- 重型上层扩展：VM 快照/恢复、CoW 9P 工作区、TLS MITM 审计、VMI 进程监控、MCP Server、OCI 镜像转换。
+
+### 8.2 Go 接入 `libunkernel.dll` 关键底层规范
+
+1. **OS 线程锁定、短路径回调与 panic 防护规范**：
+   - CPU 0 goroutine 全程调用 `runtime.LockOSThread()`，运行于固定 OS 线程的 `g0` 栈（Central Stack）；回调经 `cgocallback` 切回 Go 栈执行。
+   - Windows `syscall.NewCallback` 统一包装为 `func(...) uintptr` 返回单 `uintptr`；全进程仅注册一套静态回调函数指针，通过 `user_data` 传递整数 VM ID 查表定位实例，绝不向 DLL 传入裸 Go 指针。
+   - **panic 防护**：按 Go 规范必须使用 **`defer func() { if r := recover(); r != nil { ... } }()`**（裸 `defer recover()` 无法捕获 panic！），记录原始异常与完整调用栈、返回错误码（如 `-EIO`），对致命异常调用非阻塞 `uk_request_stop()`；**严禁在回调内重入 `uk_resume()` 或同步调用 `Close()`**（防止 CPU 0 等待回调与回调等待 CPU 0 互锁）。
+   - **回调短路径与按设备缓冲生命周期规则**：同步回调不得执行慢 I/O 或长阻塞。异步投递必须立即拷贝 `uk_device_req_t` 元数据，严禁跨回调返回持有临时 `uk_device_req_t *` 指针，同时严格区分各设备数据缓冲的有效期：
+     - **Block (`kwblk`)**：请求 `reap()` 完成前内核保持数据页固定，异步 I/O 可直接零拷贝读写 Arena；Info 同步、Submit 异步、Reap 同步读完成队列；
+     - **Network TX (`kwnet`) / Vsock TX (`kwvsock`) / Console Write**：回调返回后内核立即释放或复用 skb/缓冲区，**必须在回调内同步拷贝帧/包数据后再入有界队列**；
+     - **Network RX / Vsock RX / Console Read**：非阻塞，回调内直接写入 Guest 提供的接收缓冲区，数据就绪后经 `uk_raise_irq_mask()` 唤醒内核。
+2. **ABI 精确对齐、`uk_resume_out()` 与 SMP 退出码竞态修复**：
+   - Go 侧结构体字段严格对齐实际 [include/unkernel.h](include/unkernel.h)（含 `uk_config_t` 末尾 `flags`/`_reserved` 共 72 B），内建编译期 `unsafe.Sizeof`/`unsafe.Offsetof` 断言测试（`uk_config_t=72`, `uk_host_ops_t=80`, `uk_device_req_t=88`, `uk_exit_t=16`）。
+   - 在 `include/unkernel.h` 末尾向后兼容追加 `UK_API void uk_resume_out(uk_vm_t *vm, uk_exit_t *out);`，消除零 `cgo` FFI 的 16B sret 隐式约定差异。
+   - **G0 顺带修复 M5 SMP 退出码竞态**：将 [native/runtime/vm.c:298-302](native/runtime/vm.c#L298-L302) 与 [vm.c:712-725](native/runtime/vm.c#L712-L725) 中分离的 `sec_halted` / `sec_halt_code` 合并为单个 64 位原子状态 `sec_halt_state`（`0` = 未退出，`(1LL << 32) | (uint32_t)code` 一次 CAS 原子发布，支持任意 `int32_t` 退出码且零 C ABI 变更）；**且 CPU 0 在观察到 `stop_requested != 0` 后必须再次重读 `sec_halt_state`**（或统一在从核退出并 flush 日志后判定），确立“Guest 真实 `halt`/`reboot`/`panic` 优先级高于 `Close()`/`stop_requested`”，彻底消除从核 panic 被误报为 `exit_code=0` 的双重竞态窗口。
+3. **三段式 SDK 生命周期与严格幂等 `Close()`**：
+   - SDK 明确区分三个方法：`Shutdown(ctx)`（通过 `kwtty` 触发 Guest `poweroff`，直接复用 [guest/base/rootfs/usr/lib/kw/shutdown](guest/base/rootfs/usr/lib/kw/shutdown) 完成进程终止、`data-stop`、`/data` 清理与 `sync`；忽略关机途中 `kwtty` 预期断连，以 VM 最终退出事件为准）、`Close()`（幂等强制停止并回收宿主资源）、`Wait()`（返回 `ExitResult`，区分调用方主动停止与 Guest 正常 `poweroff`/`reboot`/`panic`）。
+   - `uk_arena_retain()` + `unsafe.Slice((*byte)(base), size)` 提供零拷贝访问；`libunkernel.dll` 保持进程级常驻加载不卸载。`Close()` 必须严格幂等并按以下顺序执行：
+     ```text
+     Close() (幂等，严禁在同步回调内直接调用)
+       -> 拒绝新 Exec / I/O / Mount 请求，并标记 callerStopped
+       -> cancel context
+       -> uk_request_stop(vm)
+       -> 等待 CPU 0 退出 uk_resume 循环
+       -> 停止并等待全部设备 goroutine 退出（此后禁止任何 uk_raise_irq_mask 调用）
+       -> uk_destroy(vm)（此时 VM 已稳态退出，同步完成从核回收，且回调期间 VM ID 始终有效）
+       -> 注销整数 VM ID
+       -> uk_arena_release(arenaBase)
+     ```
+4. **Windows VEH 共存**：
+   - 已在 Go 1.24.6 / 1.27.4 零 `cgo` 实测正常启动与主动 GC；G0 补充并发与异常场景回归确认与 Go 运行时 VEH 无冲突。
+
+### 8.3 目标目录结构与分阶段实施里程碑（G0 → G4）
+
+```text
+unkernel/
+├── include/                    # [微改 G0] unkernel.h 追加向后兼容 uk_resume_out()
+├── native/                     # [微改 G0] 导出 uk_resume_out + gen_device_abi.mjs 生成 Go 绑定
+├── transport/                  # [新 G2a] 零重依赖公共纯 Go 传输协议模块（hosts/go 与 server 单向依赖它）
+│   ├── go.mod                  # module unkernel-transport（仅标准库，不依赖 quic-go/gVisor）
+│   └── framing/                # 从 server/chunk.go 抽离的 [0x00]/[0x01] 分片、重组、限额超时与测试向量
+├── server/                     # [微改 G2a] 导入 transport/framing，消除双端分片协议漂移
+└── hosts/go/
+    ├── go.mod                  # module unkernel-host (go 1.26.0, GOTOOLCHAIN=auto)
+    ├── unkernel.go             # 对外公开 Go SDK (VM / Exec / Interactive / Mount / Shutdown / Close / Wait)
+    ├── config.go               # VM / Network / Mount / PortForward 配置与策略定义
+    ├── cmd/unkernel/main.go    # 独立 Native CLI（交互 TTY / exec / 网络 / 9P / 端口转发）
+    └── internal/
+        ├── abi/
+        │   ├── lib_windows.go  # 零 cgo: syscall.NewLazyDLL + 进程级静态 NewCallback + VM ID 表
+        │   ├── lib_unix.go     # [G4] Linux/macOS (cgo / purego)
+        │   └── device_abi_gen.go # [自动生成] 64 设备号 + ABI 布局编译期校验
+        ├── runtime/vm.go       # CPU 0 LockOSThread 循环、幂等 Close 状态机、Arena 生命周期、SMP
+        ├── disk/file.go        # os.File ReadAt/WriteAt/Sync 块设备 (erofs + ext4)
+        ├── vsock/vsock.go      # kwvsock 44B 包传输、连接状态机、credit 流控 (net.Conn)
+        ├── kwtty/
+        │   ├── kwtty.go        # kwtty over vsock (Exec / PTY 流)
+        │   ├── term_windows.go # golang.org/x/term raw mode / 100-200ms GetSize resize / defer Restore
+        │   └── term_unix.go    # [G4] golang.org/x/term raw mode / signal.Notify(SIGWINCH) / defer Restore
+        ├── netdev/
+        │   ├── netdev.go       # NetDevice 接口 (L2 帧 + kwnet InitCaps)
+        │   ├── webtransport/   # [G2a] quic-go/webtransport-go + transport/framing 对接 server/
+        │   └── nat/            # [G2b] gVisor netstack / gvproxy 生命周期修复版 + 端口转发 + 访问策略
+        └── fs9p/
+            ├── router.go       # [G3] kwvsock:564 ExportRouter (aname 独占绑定 + EBUSY)
+            └── rootfs.go       # [G3] hugelgupf/p9 + Go 1.26 os.Root 沙箱 + :ro + Windows 保留名过滤
+```
+
+| 里程碑 | 核心目标 | 强制验收标准 |
+| :-: | --- | --- |
+| **G0**<br>零 `cgo` FFI、SMP 竞态修复与生命周期 | ① `unkernel.h` 追加 `uk_resume_out()`，修复 `native/runtime/vm.c` SMP `sec_halt_state` 单次原子 CAS 退出码竞态并重编 `libunkernel.dll`，扩展 `gen_device_abi.mjs` 生成 `device_abi_gen.go` 与结构体布局校验；② `hosts/go/go.mod` 指定 `go 1.26.0`，实现进程级静态 `syscall.NewCallback` + 整数 VM ID + `defer func(){ recover() }()` + 严格幂等 `Close()` + `Wait()`；③ 启动 `base.cpio` + Console（UP & 4 核 SMP）。 | `CGO_ENABLED=0 go test ./...` 全绿：① ABI 尺寸/偏移校验、回调 panic 捕获不跨 FFI、重入拦截、主动停止 vs `poweroff`/`reboot`/`panic` 退出码区分；② 运行中高频 `runtime.GC()` 压测 + 同进程 ≥ 4 VM 并发；③ 预热 2 轮后循环 20 轮 `boot → stop/poweroff → Close`，经 `goleak` + Win32 句柄/线程/内存检查零泄漏（异常时打印 goroutine profile）。 |
+| **G1**<br>磁盘 + Vsock + 友好交互 TTY & `Exec` | 实现 `disk/file.go`（erofs + ext4 + Flush 保序）、`vsock/vsock.go`、`kwtty/`（结构化 `vm.Exec(ctx)` + `golang.org/x/term` 交互式 PTY、raw mode、Ctrl-C、Windows `GetSize()` 定时轮询 resize 与 `defer term.Restore`）、SDK `Shutdown(ctx)` 优雅关机及独立 `cmd/unkernel` CLI。 | 独立 Go CLI 启动 Alpine/Debian：① 交互 Shell 支持颜色/编辑/Ctrl-C/`stty size` 自适应，`ctx` 取消或异常退出后 Windows 终端必定恢复；② `Shutdown(ctx)` 优雅关机与 ext4 持久盘 Flush 顺序/跨重启持久化验证通过；③ 4 核 SMP 并发 `Exec` + 磁盘 I/O 稳定无泄漏。 |
+| **G2a**<br>WebTransport L2 桥与依赖安全升级 | ① 抽离 `server/chunk.go` 为零重依赖公共模块 `transport/framing`（含协议测试向量）；② 在 `hosts/go/` 实现 `NetDevice` 与 `netdev/webtransport/`，先固定 `webtransport-go v0.8.0`/`quic-go v0.43.0` 基线完成与 `server/` 互通；③ 互通通过后（发布前，不推迟至 G4）协同升级 `server/` 与 `hosts/go/` 至无已知高危漏洞版本并跑 `govulncheck` + 浏览器/Node 兼容回归。 | Go CLI 连接 WSL2 `unkernel-net-server` + TAP：① 大包分片重组、ICMP `ping` 与 TCP HTTP/IPv6 帧透传全通；② 服务端断线/重连/VM `Close()` 后经 `goleak` 检查无 goroutine 泄漏；③ 升级后 `govulncheck` 无 `GO-2025-4233`/`GO-2026-5676` 且 `server/` 既有测试与浏览器/Node 零回退。 |
+| **G2b**<br>直连纯 Go NAT + 端口转发 + 访问策略 | 实现 `netdev/nat/`（基于 `gvisor/pkg/tcpip` + 修复 `gvisor-tap-vsock` 生命周期回收，完整关闭并等待 DNS/DHCP/TCP/UDP/Stack），支持 IPv4 NAT、ARP/DHCP/DNS、Host→Guest 端口转发及自研 `AllowHostLoopback` 策略。 | ① Guest 可 `apk`/`curl` 访问外网、宿主机经端口转发访问 Guest HTTP 服务；② 默认拦截 Guest 访问宿主机 loopback，显式开启后放行；③ **硬门禁**：预热 2 轮建立稳定基线后，循环 20 轮创建→联网→`Close()` + 等待退出 + GC，经 `goleak` + 句柄/内存检查零泄漏（异常时自动输出 goroutine profile）。 |
+| **G3**<br>9P 宿主机文件访问（`os.Root` 沙箱） | 实现 `fs9p/`：`hugelgupf/p9 v0.5.1` + `kwvsock:564` `ExportRouter`（按首次 `Tattach.aname` 独占绑定 Export，拒绝同 Export 二次连接 `EBUSY`）+ Go 1.26 `os.Root`（含 `Rename`/`Chmod`/`Symlink`/`Readlink` 等完整能力）+ `:ro` 与 Windows 保留名过滤；经 `kwtty` 执行 `kw9p`。 | ① 多挂载点并发挂载进 Alpine/Debian，读写/创建/重命名/删除与宿主机实时同步；② `:ro` 拒绝写入（`EROFS`），重复 attach 同一 Export 返回 `EBUSY`；③ `../`、符号链接越界、Windows 保留名均被拦截；④ 4 核并发读写与反复挂载/卸载经 `goleak` 验证零泄漏。 |
+| **G4**<br>*(后续扩展)*<br>跨平台与周边完善 | 补齐 `libunkernel` Linux/macOS 汇编（`linux_x86_64.S` / `unix_aarch64.S`）与 `hosts/go/internal/abi/lib_unix.go` / `term_unix.go`；按需补充镜像下载缓存与 `.kwsparse` 解包。 | Linux/macOS 原生跑通 G0–G3 验收套件并产出多平台独立 CLI 二进制。 |
