@@ -9,6 +9,7 @@ import (
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/kwtty"
 	"unkernel-host/internal/netdev"
+	"unkernel-host/internal/netdev/nat"
 	"unkernel-host/internal/netdev/webtransport"
 	"unkernel-host/internal/runtime"
 )
@@ -39,6 +40,12 @@ type NetDevice = netdev.Device
 
 // WebTransportConfig configures an HTTP/3 WebTransport L2 Ethernet bridge.
 type WebTransportConfig = webtransport.Options
+
+// NATConfig configures the built-in pure-Go gVisor IPv4 NAT stack.
+type NATConfig = nat.Options
+
+// PortForward maps a host TCP listen address to a guest TCP port.
+type PortForward = nat.PortForward
 
 // ExecOptions configures a VM.Exec invocation.
 type ExecOptions struct {
@@ -94,7 +101,9 @@ type Config struct {
 	Disks []DiskConfig
 	// WebTransport attaches an HTTP/3 WebTransport L2 bridge as eth0.
 	WebTransport *WebTransportConfig
-	// NetDevice attaches a custom L2 Ethernet NetDevice as eth0 (takes precedence over WebTransport).
+	// NAT attaches the built-in pure-Go gVisor IPv4 NAT stack as eth0.
+	NAT *NATConfig
+	// NetDevice attaches a custom L2 Ethernet NetDevice as eth0 (takes precedence over NAT/WebTransport).
 	NetDevice NetDevice
 	// DisableVsock disables kwvsock (default false: vsock is enabled for kwtty/Exec/9P).
 	DisableVsock bool

@@ -23,7 +23,7 @@ const (
 	InitFlagRXCSUM int64 = 1 << 19
 	InitCapsFlag   int64 = 1 << 30
 
-	maxRXQueueFrames = 512
+	maxRXQueueFrames = 4096
 )
 
 // Device is the host-side L2 Ethernet backend attached to kwnet (eth0).

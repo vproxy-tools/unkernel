@@ -15,6 +15,7 @@ import (
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/kwtty"
 	"unkernel-host/internal/netdev"
+	"unkernel-host/internal/netdev/nat"
 	"unkernel-host/internal/netdev/webtransport"
 	"unkernel-host/internal/runtime"
 	"unkernel-host/internal/vsock"
@@ -22,10 +23,11 @@ import (
 
 // VM represents a running native unkernel virtual machine.
 type VM struct {
-	rt    *runtime.VM
-	blk   *disk.Host
-	vsock *vsock.Host
-	net   *netdev.Host
+	rt     *runtime.VM
+	blk    *disk.Host
+	vsock  *vsock.Host
+	net    *netdev.Host
+	natDev *nat.Device
 }
 
 // Start boots a new native unkernel VM with configured disks and vsock transport.
@@ -108,6 +110,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	}
 
 	netDevice := cfg.NetDevice
+	var natDev *nat.Device
 	if netDevice == nil && cfg.WebTransport != nil {
 		wtDev, err := webtransport.New(*cfg.WebTransport)
 		if err != nil {
@@ -115,9 +118,17 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 			return nil, fmt.Errorf("unkernel: configure webtransport: %w", err)
 		}
 		netDevice = wtDev
+	} else if netDevice == nil && cfg.NAT != nil {
+		nd, err := nat.New(*cfg.NAT)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("unkernel: configure nat: %w", err)
+		}
+		natDev = nd
+		netDevice = nd
 	}
 
-	v := &VM{}
+	v := &VM{natDev: natDev}
 	rt, err := runtime.Start(ctx, runtime.Options{
 		DLLPath:         cfg.DLLPath,
 		KernelPath:      kernelPath,
@@ -184,6 +195,14 @@ func (v *VM) NetStats() NetStats {
 		return NetStats{}
 	}
 	return v.net.Stats()
+}
+
+// ForwardedAddrs returns the bound host addresses for NAT PortForwards (empty if NAT is not used).
+func (v *VM) ForwardedAddrs() []string {
+	if v.natDev == nil {
+		return nil
+	}
+	return v.natDev.ForwardedAddrs()
 }
 
 // Exec runs a program in the guest over kwtty PIPES mode and returns its output and exit code.

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +31,22 @@ func parseDiskSpec(spec string) unkernel.DiskConfig {
 		return unkernel.DiskConfig{Path: strings.TrimSuffix(spec, ":ro"), ReadOnly: true}
 	}
 	return unkernel.DiskConfig{Path: spec}
+}
+
+func parsePortForwardSpec(spec string) (unkernel.PortForward, error) {
+	idx := strings.LastIndex(spec, ":")
+	if idx <= 0 || idx == len(spec)-1 {
+		return unkernel.PortForward{}, fmt.Errorf("invalid --port %q (expected [HOST:]HOSTPORT:GUESTPORT)", spec)
+	}
+	gport, err := strconv.Atoi(spec[idx+1:])
+	if err != nil || gport <= 0 || gport > 65535 {
+		return unkernel.PortForward{}, fmt.Errorf("invalid guest port in %q", spec)
+	}
+	hostPart := spec[:idx]
+	if !strings.Contains(hostPart, ":") {
+		hostPart = "127.0.0.1:" + hostPart
+	}
+	return unkernel.PortForward{HostAddr: hostPart, GuestPort: uint16(gport)}, nil
 }
 
 func main() {
@@ -56,9 +73,13 @@ func run(args []string) int {
 		wtURL        = fs.String("wt", "", "WebTransport L2 bridge URL (e.g. https://172.x.x.x:4433/net)")
 		wtHash       = fs.String("wt-hash", "", "SHA-256 cert hash for self-signed WebTransport server (base64 or hex)")
 		wtInsecure   = fs.Bool("wt-insecure", false, "skip TLS verification for WebTransport server (dev only)")
+		noNet        = fs.Bool("no-net", false, "disable networking (otherwise defaults to pure-Go NAT unless --wt is set)")
+		allowLoop    = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
 		disks        multiFlag
+		ports        multiFlag
 	)
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
+	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -88,11 +109,26 @@ func run(args []string) int {
 	}
 
 	var wtCfg *unkernel.WebTransportConfig
+	var natCfg *unkernel.NATConfig
 	if *wtURL != "" {
 		wtCfg = &unkernel.WebTransportConfig{
 			URL:      *wtURL,
 			CertHash: *wtHash,
 			Insecure: *wtInsecure,
+		}
+	} else if !*noNet {
+		var pfs []unkernel.PortForward
+		for _, spec := range ports {
+			pf, err := parsePortForwardSpec(spec)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
+				return 2
+			}
+			pfs = append(pfs, pf)
+		}
+		natCfg = &unkernel.NATConfig{
+			AllowHostLoopback: *allowLoop,
+			PortForwards:      pfs,
 		}
 	}
 
@@ -105,6 +141,7 @@ func run(args []string) int {
 		DataTemplate: *dataTemplate,
 		Disks:        diskCfgs,
 		WebTransport: wtCfg,
+		NAT:          natCfg,
 		Cmdline:      *cmdline,
 		MemoryMiB:    *memoryMiB,
 		CPUs:         uint32(*cpus),
