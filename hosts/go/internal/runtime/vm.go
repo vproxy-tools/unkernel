@@ -84,6 +84,7 @@ type Options struct {
 	ConsoleRows     uint16
 	ConsoleCols     uint16
 	DeviceHandlers  map[uint32]DeviceHandler
+	BeforeBoot      func(*VM)
 }
 
 // VM owns one libunkernel instance, its CPU 0 OS thread loop, refcounted Arena,
@@ -229,6 +230,10 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	vm.arenaSize = size
 	vm.arenaRWStart = rwStart
 	vm.arena = mem
+
+	if opts.BeforeBoot != nil {
+		opts.BeforeBoot(vm)
+	}
 
 	stopCancelWatch := context.AfterFunc(ctx, func() {
 		vm.requestStopByCaller()

@@ -6,6 +6,8 @@ package unkernel
 import (
 	"io"
 
+	"unkernel-host/internal/disk"
+	"unkernel-host/internal/kwtty"
 	"unkernel-host/internal/runtime"
 )
 
@@ -24,28 +26,68 @@ const (
 // ExitResult describes the terminal state of a VM run.
 type ExitResult = runtime.ExitResult
 
+// BlockStats reports block I/O statistics.
+type BlockStats = disk.Stats
+
+// ExecOptions configures a VM.Exec invocation.
+type ExecOptions struct {
+	Cwd       string
+	User      string
+	Env       map[string]string
+	Stdin     []byte
+	MaxBuffer int
+}
+
+// ExecResult holds stdout, stderr, and exit status from VM.Exec.
+type ExecResult = kwtty.ExecResult
+
+// PTYOptions configures an interactive PTY session.
+type PTYOptions = kwtty.PTYOptions
+
+// PTYSession is an active interactive PTY session over kwtty.
+type PTYSession = kwtty.Session
+
+// PTYExitStatus reports how a PTY session terminated.
+type PTYExitStatus = kwtty.ExitStatus
+
 // ErrReentrantClose is returned when Close is invoked synchronously inside a VM callback.
 var ErrReentrantClose = runtime.ErrReentrantClose
 
 // ErrVMClosed is returned when operating on a closed VM.
 var ErrVMClosed = runtime.ErrVMClosed
 
+// DiskConfig attaches an image file as a kwblk device (/dev/wdX).
+type DiskConfig struct {
+	Path     string
+	ReadOnly bool
+}
+
 // Config configures a native unkernel VM instance.
 type Config struct {
 	// DLLPath optionally overrides the path to libunkernel.dll.
 	DLLPath string
 	// KernelPath is the path to external vmlinux.elf / vmlinux-smp.elf.
-	// If empty, Start attempts to locate native/build/vmlinux[-smp].elf automatically.
+	// If empty, Start locates native/build/vmlinux[-smp].elf automatically.
 	KernelPath string
 	// InitrdPath is the path to base.cpio (mutually exclusive with InitrdBytes).
 	InitrdPath string
 	// InitrdBytes provides an in-memory initrd image.
 	InitrdBytes []byte
-	// Cmdline is the Linux kernel command line.
+	// Distro attaches a read-only distro root image ("alpine", "debian", or a file path).
+	Distro string
+	// DataDisk attaches a persistent read-write ext4 data disk image (created from DataTemplate if absent).
+	DataDisk string
+	// DataTemplate overrides the gzipped kwsparse template used to initialize a missing DataDisk.
+	DataTemplate string
+	// Disks attaches additional block devices in order.
+	Disks []DiskConfig
+	// DisableVsock disables kwvsock (default false: vsock is enabled for kwtty/Exec/9P).
+	DisableVsock bool
+	// Cmdline is the Linux kernel command line (default "console=hvc0 rdinit=/init").
 	Cmdline string
 	// MemoryMiB sets guest RAM size in MiB (default 256, max 4096).
 	MemoryMiB uint64
-	// CPUs sets guest vCPU count (default 1; > 1 automatically selects vmlinux-smp.elf when KernelPath is empty).
+	// CPUs sets guest vCPU count (default 1; > 1 selects vmlinux-smp.elf when KernelPath is empty).
 	CPUs uint32
 	// ForceHighArena requires the guest RAM arena to be mapped above 4 GiB.
 	ForceHighArena bool

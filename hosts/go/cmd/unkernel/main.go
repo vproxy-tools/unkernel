@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 unkernel contributors
+
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	unkernel "unkernel-host"
+)
+
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+func parseDiskSpec(spec string) unkernel.DiskConfig {
+	if strings.HasSuffix(spec, ":ro") {
+		return unkernel.DiskConfig{Path: strings.TrimSuffix(spec, ":ro"), ReadOnly: true}
+	}
+	return unkernel.DiskConfig{Path: spec}
+}
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("unkernel", flag.ContinueOnError)
+	var (
+		dllPath      = fs.String("dll", "", "path to libunkernel.dll")
+		kernelPath   = fs.String("kernel", "", "path to vmlinux.elf / vmlinux-smp.elf")
+		initrdPath   = fs.String("initrd", "", "path to base.cpio")
+		distro       = fs.String("distro", "alpine", "distro root image: alpine, debian, none, or FILE")
+		dataDisk     = fs.String("data", "", "persistent ext4 data disk image path")
+		dataTemplate = fs.String("data-template", "", "optional kwsparse.gz template for new data disk")
+		cpus         = fs.Uint("cpus", 1, "number of guest vCPUs")
+		memoryMiB    = fs.Uint64("memory", 512, "guest RAM in MiB (max 4096)")
+		cmdline      = fs.String("cmdline", "", "override kernel command line")
+		user         = fs.String("user", "", "guest user for PTY / exec sessions")
+		execCmd      = fs.String("exec", "", "run a command via kwtty sh -c and exit")
+		consoleMode  = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
+		showBootLog  = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
+		timeout      = fs.Duration("timeout", 0, "optional overall timeout (e.g. 60s)")
+		disks        multiFlag
+	)
+	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
+	}
+
+	var diskCfgs []unkernel.DiskConfig
+	for _, spec := range disks {
+		diskCfgs = append(diskCfgs, parseDiskSpec(spec))
+	}
+
+	var conOut io.Writer
+	if *consoleMode {
+		conOut = os.Stdout
+	} else if *showBootLog {
+		conOut = os.Stderr
+	}
+
+	vm, err := unkernel.Start(ctx, unkernel.Config{
+		DLLPath:      *dllPath,
+		KernelPath:   *kernelPath,
+		InitrdPath:   *initrdPath,
+		Distro:       *distro,
+		DataDisk:     *dataDisk,
+		DataTemplate: *dataTemplate,
+		Disks:        diskCfgs,
+		Cmdline:      *cmdline,
+		MemoryMiB:    *memoryMiB,
+		CPUs:         uint32(*cpus),
+		ConsoleOut:   conOut,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "unkernel: start failed: %v\n", err)
+		return 1
+	}
+	defer vm.Close()
+
+	// Non-interactive single command execution via kwtty.
+	if *execCmd != "" {
+		res, err := vm.Exec(ctx, "sh", []string{"-c", *execCmd}, unkernel.ExecOptions{
+			User: *user,
+		})
+		if len(res.Stdout) > 0 {
+			_, _ = os.Stdout.Write(res.Stdout)
+		}
+		if len(res.Stderr) > 0 {
+			_, _ = os.Stderr.Write(res.Stderr)
+		}
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
+		_, _ = vm.Shutdown(shutCtx)
+		cancelShut()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unkernel: exec failed: %v\n", err)
+			return 1
+		}
+		if res.Signal != 0 {
+			return 128 + res.Signal
+		}
+		return res.ExitCode
+	}
+
+	// Direct hvc0 console mode.
+	if *consoleMode {
+		res, err := vm.Wait(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unkernel: wait failed: %v\n", err)
+			return 1
+		}
+		return int(res.Code)
+	}
+
+	// Default: interactive kwtty PTY session (with raw mode, resize polling, and defer Restore).
+	var file string
+	var cmdArgs []string
+	if rem := fs.Args(); len(rem) > 0 {
+		file = rem[0]
+		cmdArgs = rem[1:]
+	}
+	st, err := vm.Interactive(ctx, unkernel.PTYOptions{
+		File: file,
+		Args: cmdArgs,
+		User: *user,
+	}, os.Stdin, os.Stdout)
+
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
+	_, _ = vm.Shutdown(shutCtx)
+	cancelShut()
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return 130
+		}
+		fmt.Fprintf(os.Stderr, "unkernel: interactive session failed: %v\n", err)
+		return 1
+	}
+	if st.Signal != 0 {
+		return 128 + st.Signal
+	}
+	if st.ExitCode >= 0 {
+		return st.ExitCode
+	}
+	return 0
+}
