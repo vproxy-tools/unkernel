@@ -99,6 +99,8 @@ UK_API const char *uk_linux_banner(uk_vm_t *vm);
 
 /* Drive CPU 0 until idle / yield / halt / busy / error (must run on Central Stack) */
 UK_API uk_exit_t uk_resume(uk_vm_t *vm);
+/* Out-parameter variant for FFI callers without 16-byte struct-return ABI (e.g. zero-cgo Go) */
+UK_API void      uk_resume_out(uk_vm_t *vm, uk_exit_t *out);
 
 /* Thread-safe host IRQ bitmask injection (atomic OR + notify if needed) */
 UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask);

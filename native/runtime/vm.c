@@ -297,9 +297,8 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
 
 static void sec_signal_halt(uk_vm_t *vm, int32_t code)
 {
-    if (InterlockedCompareExchange(&vm->sec_halted, 1, 0) == 0) {
-        vm->sec_halt_code = code;
-    }
+    LONG64 state = (1LL << 32) | (LONG64)(uint32_t)code;
+    InterlockedCompareExchange64(&vm->sec_halt_state, state, 0);
     InterlockedExchange(&vm->stop_requested, 1);
     if (vm->host_irqs_gpa && validate_rw_range(vm->arena, vm->host_irqs_gpa, sizeof(uint32_t))) {
         volatile LONG *w0 = (volatile LONG *)(vm->arena->base + vm->host_irqs_gpa);
@@ -705,22 +704,31 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
     uk_host_ops_t *ops = &vm->ops;
     uk_vcpu_t *cpu0 = &vm->vcpus[0];
     int halted = 0;
+    int cpu0_halted = 0;
 
     vm_flush_sec_io(vm);
 
     for (;;) {
-        if (InterlockedCompareExchange(&vm->sec_halted, 0, 0) != 0) {
+        LONG64 sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+        if (sh != 0) {
             vm_flush_sec_io(vm);
             out.kind = UK_EXIT_HALT;
-            out.exit_code = vm->sec_halt_code;
+            out.exit_code = (int32_t)(uint32_t)sh;
             vm->halt_code = out.exit_code;
             halted = 1;
             break;
         }
         if (InterlockedCompareExchange(&vm->stop_requested, 0, 0) != 0) {
-            out.kind = UK_EXIT_HALT;
-            out.exit_code = 0;
-            vm->halt_code = 0;
+            sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+            if (sh != 0) {
+                vm_flush_sec_io(vm);
+                out.kind = UK_EXIT_HALT;
+                out.exit_code = (int32_t)(uint32_t)sh;
+            } else {
+                out.kind = UK_EXIT_HALT;
+                out.exit_code = 0;
+            }
+            vm->halt_code = out.exit_code;
             halted = 1;
             break;
         }
@@ -919,6 +927,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             out.timeout_ns = 0;
             vm->halt_code  = out.exit_code;
             halted = 1;
+            cpu0_halted = 1;
             goto leave;
 
         default:
@@ -933,6 +942,14 @@ leave:
     if (halted) {
         vm_stop_secondaries(vm);
         vm_flush_sec_io(vm);
+        if (!cpu0_halted) {
+            LONG64 sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+            if (sh != 0) {
+                out.kind = UK_EXIT_HALT;
+                out.exit_code = (int32_t)(uint32_t)sh;
+                vm->halt_code = out.exit_code;
+            }
+        }
     }
     if (InterlockedCompareExchange(&vm->destroy_deferred, 0, 0) != 0) {
         InterlockedExchange(&vm->state, UK_STATE_DESTROYING);
@@ -941,4 +958,11 @@ leave:
         InterlockedExchange(&vm->state, halted ? UK_STATE_HALTED : UK_STATE_IDLE);
     }
     return out;
+}
+
+UK_API void uk_resume_out(uk_vm_t *vm, uk_exit_t *out)
+{
+    uk_exit_t res = uk_resume(vm);
+    if (out)
+        *out = res;
 }

@@ -10,6 +10,10 @@
 #include "unkernel.h"
 #include "uk_runtime_abi.h"
 
+UK_STATIC_ASSERT(sizeof(uk_exit_t) == 16, "uk_exit_t must be 16 bytes");
+UK_STATIC_ASSERT(sizeof(uk_host_ops_t) == 80, "uk_host_ops_t must be 80 bytes");
+UK_STATIC_ASSERT(sizeof(uk_config_t) == 72, "uk_config_t must be 72 bytes");
+
 /* Must match offsets hard-coded in native/arch/win64_x86_64.asm */
 typedef struct uk_vcpu_ctx {
     uint64_t central_sp;    /* +0x00 */
@@ -73,12 +77,11 @@ struct uk_vm {
     uint32_t       nr_cpus;
     uint32_t       image_flags;
     uk_host_ops_t  ops;
-    volatile LONG  state;
-    volatile LONG  stop_requested;
-    volatile LONG  destroy_deferred;
-    volatile LONG  sec_halted;
-    int32_t        sec_halt_code;
-    uint64_t       host_irqs_gpa;
+    volatile LONG   state;
+    volatile LONG   stop_requested;
+    volatile LONG   destroy_deferred;
+    volatile LONG64 sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
+    uint64_t        host_irqs_gpa;
     uint64_t       linux_banner_gpa;
     uint64_t       prof_gpa;
     uint64_t       secondary_entry_va;

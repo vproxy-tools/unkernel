@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 unkernel contributors
+
+package abi
+
+// ExitKind mirrors uk_exit_kind_t in include/unkernel.h.
+type ExitKind uint32
+
+const (
+	ExitIdle  ExitKind = 1
+	ExitYield ExitKind = 2
+	ExitHalt  ExitKind = 3
+	ExitBusy  ExitKind = 4
+	ExitError ExitKind = 5
+)
+
+// Exit mirrors uk_exit_t (16 bytes).
+type Exit struct {
+	Kind      uint32
+	ExitCode  int32
+	TimeoutNS int64
+}
+
+// DeviceReq mirrors uk_device_req_t (88 bytes).
+type DeviceReq struct {
+	DeviceID uint32
+	OpID     uint32
+	Argc     uint32
+	Flags    uint32
+	Args     [8]uint64
+	Result   int64
+}
+
+// HostOps mirrors uk_host_ops_t (80 bytes).
+type HostOps struct {
+	UserData       uintptr
+	Notify         uintptr
+	ClockMonotonic uintptr
+	ClockRealtime  uintptr
+	RandomGet      uintptr
+	ConsoleWrite   uintptr
+	ConsoleRead    uintptr
+	ConsoleSize    uintptr
+	PanicWrite     uintptr
+	DeviceCall     uintptr
+}
+
+// Config mirrors uk_config_t (72 bytes).
+type Config struct {
+	ABIVersion  uint32
+	NrCPUs      uint32
+	MemoryBytes uint64
+	KernelPath  *byte
+	InitrdPath  *byte
+	InitrdBytes *byte
+	InitrdLen   uint64
+	Cmdline     *byte
+	Ops         *HostOps
+	Flags       uint32
+	Reserved    uint32
+}
+
+// Memory and config flag constants from include/unkernel.h.
+const (
+	MaxMemoryBytes        uint64 = 4 * 1024 * 1024 * 1024
+	CfgFlagForceHighArena uint32 = 1 << 0
+)
+
+// Linux negative errno values returned across the device/host ABI.
+const (
+	ErrnoEIO        int64 = -5
+	ErrnoEFAULT     int64 = -14
+	ErrnoEBUSY      int64 = -16
+	ErrnoENODEV     int64 = -19
+	ErrnoEINVAL     int64 = -22
+	ErrnoEROFS      int64 = -30
+	ErrnoENOSYS     int64 = -38
+	ErrnoEOPNOTSUPP int64 = -95
+)
+
+// Host IRQ bit indices in wasm_host_irqs.
+const (
+	IRQConsole    uint32 = 1
+	IRQNet        uint32 = 2
+	IRQBlock      uint32 = 3
+	IRQSync       uint32 = 4
+	IRQInput      uint32 = 5
+	IRQVsock      uint32 = 6
+	IRQShm        uint32 = 7
+	IRQSnapshot   uint32 = 8
+	IRQVirtio     uint32 = 10
+	IRQDropCaches uint32 = 11
+)
+
+// Handlers receives callbacks invoked by libunkernel on CPU 0's Central Stack
+// (except OnNotify, which may be called from any secondary CPU or host thread).
+type Handlers interface {
+	OnNotify()
+	OnConsoleWrite(srcGPA, length uint64) int64
+	OnConsoleRead(dstGPA, length uint64) int64
+	OnConsoleSize() uint32
+	OnPanicWrite(srcGPA, length uint64)
+	OnDeviceCall(req *DeviceReq) int32
+	OnCallbackPanic(callback string, recovered any, stack []byte)
+}
