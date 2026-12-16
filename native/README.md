@@ -15,9 +15,10 @@ Design, memory model and milestone verification status are in
 | --- | --- |
 | `native/build.mjs` | cross-platform build and test entry point (below) |
 | `native/CMakeLists.txt` | builds `libunkernel.dll` (`memory/`, `runtime/`, `arch/win64_x86_64.asm`, zero WASM/V8/Node/libuv deps) and C smoke tests (`uk_m0_test`, `uk_m1_test`) |
-| `native/tools/gen_device_abi.mjs` | generates the 64 device import wrappers (`include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`) |
+| `native/tools/gen_device_abi.mjs` | generates the 64 device import wrappers (`include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go`) |
 | `include/` | C ABI headers (`unkernel.h`, `uk_device_req.h`, `uk_device_ids.h`, `uk_runtime_abi.h`) |
 | `hosts/node/` | pure C Node-API v8 + `libuv` addon (`unkernel_node.node`) |
+| `hosts/go/` | zero-`cgo` Go Native Host SDK and standalone CLI (`unkernel.exe`); see [hosts/go/README.md](../hosts/go/README.md) |
 | `js/node/native.ts` | Node.js `NativeRuntime` adapter wired into `createKernel({ native: true })` and `js/cli.ts --native` |
 | `kernel/build.sh` (`native`) | builds `native/build/vmlinux.elf` and `native/build/base.cpio` on Linux / WSL2 |
 
@@ -49,9 +50,12 @@ Run all steps (incremental) or each step on its own:
 | `check` | `node native/build.mjs check` | Windows / Linux | verifies Node, CMake, N-API cache, and WSL2/Linux kernel toolchain |
 | `dll` | `pnpm build:native:dll` (`node native/build.mjs dll`) | Windows (MSVC) | `native/build/win64/Release/libunkernel.dll`, `uk_m0_test.exe`, `uk_m1_test.exe` |
 | `node` | `pnpm build:native:node` (`node native/build.mjs node`) | Windows (MSVC) | `hosts/node/build/Release/unkernel_node.node` (+ copied `libunkernel.dll`) |
+| `go` | `pnpm build:native:go` (`node native/build.mjs go`) | Windows (Go, `CGO_ENABLED=0`) | `native/build/unkernel.exe` (see [hosts/go/README.md](../hosts/go/README.md)) |
 | `kernel` | `pnpm build:native:kernel` (`node native/build.mjs kernel`) | Linux, or WSL2 from Windows | `native/build/vmlinux.elf`, `native/build/base.cpio` |
-| `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts` |
-| `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux | `dll` + `node` + `kernel` |
+| `kernel-smp` | `node native/build.mjs kernel-smp` | Linux, or WSL2 from Windows | `native/build/vmlinux-smp.elf`, `native/build/base.cpio` |
+| `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go` |
+| `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux | `dll` + `node` + `kernel` + `kernel-smp` |
+| `test-go` | `pnpm test:native:go` (`node native/build.mjs test-go`) | Windows (Go, `CGO_ENABLED=0`) | runs `transport` and `hosts/go` test suites |
 
 ### Building `vmlinux.elf` directly inside WSL2
 

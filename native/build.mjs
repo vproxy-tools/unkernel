@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// Build and check the Native host artifacts (libunkernel.dll, unkernel_node.node)
+// Build and check the Native host artifacts (libunkernel.dll, unkernel_node.node, unkernel.exe)
 // and the Native Linux kernel (vmlinux.elf + base.cpio via kernel/build.sh native).
 //
-//   node native/build.mjs [check|abi|dll|node|kernel|kernel-smp|all|test]   (default: all)
+//   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|test|test-go]   (default: all)
 //
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
@@ -23,6 +23,8 @@ import { fileURLToPath } from "node:url";
 const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const nativeDir = path.join(rootDir, "native");
 const nodeHostDir = path.join(rootDir, "hosts", "node");
+const goHostDir = path.join(rootDir, "hosts", "go");
+const transportDir = path.join(rootDir, "transport");
 const config = process.env.CONFIG || "Release";
 const isWin = process.platform === "win32";
 
@@ -177,6 +179,14 @@ function checkPrereqs() {
 		note("clang", clang ? clang.split(/\r?\n/)[0] : "not found (needed for `kernel`)");
 	}
 
+	const goVer = capture("go", ["version"]);
+	if (goVer) {
+		const toolchain = capture("go", ["env", "GOTOOLCHAIN"]) || "auto";
+		note("go", `${goVer} (GOTOOLCHAIN=${toolchain})`);
+	} else {
+		note("go", "not found (needed only for `go` / `test-go`; see hosts/go/README.md)");
+	}
+
 	if (!ok) process.exit(1);
 }
 
@@ -237,6 +247,33 @@ function buildKernel(target = "native") {
 	}
 }
 
+function buildGo() {
+	if (!capture("go", ["version"])) {
+		console.error("go not found. Install Go (GOTOOLCHAIN=auto with go 1.26.0 in hosts/go/go.mod).");
+		process.exit(1);
+	}
+	const dllDir = path.join(nativeDir, "build", isWin ? "win64" : "unix", config);
+	if (isWin && !existsSync(path.join(dllDir, "libunkernel.dll"))) {
+		buildDll();
+	}
+	const outBin = path.join(nativeDir, "build", isWin ? "unkernel.exe" : "unkernel");
+	run("go", ["build", "-o", outBin, "./cmd/unkernel"], {
+		cwd: goHostDir,
+		env: { ...process.env, CGO_ENABLED: "0" },
+	});
+	console.log(`Built Go host CLI: ${outBin}`);
+}
+
+function runGoTests() {
+	if (!capture("go", ["version"])) {
+		console.error("go not found. Install Go (GOTOOLCHAIN=auto with go 1.26.0 in hosts/go/go.mod).");
+		process.exit(1);
+	}
+	const env = { ...process.env, CGO_ENABLED: "0" };
+	run("go", ["test", "./..."], { cwd: transportDir, env });
+	run("go", ["test", "./..."], { cwd: goHostDir, env });
+}
+
 function runTests() {
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m2.test.ts"]);
 	run(process.execPath, ["--test", "--test-force-exit", "test/native-m3.test.ts"]);
@@ -261,6 +298,9 @@ switch (cmd) {
 	case "node":
 		buildNode();
 		break;
+	case "go":
+		buildGo();
+		break;
 	case "kernel":
 		buildKernel("native");
 		break;
@@ -276,7 +316,10 @@ switch (cmd) {
 	case "test":
 		runTests();
 		break;
+	case "test-go":
+		runGoTests();
+		break;
 	default:
-		console.error("usage: node native/build.mjs [check|abi|dll|node|kernel|kernel-smp|all|test]");
+		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|test|test-go]");
 		process.exit(2);
 }
