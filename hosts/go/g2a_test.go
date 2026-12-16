@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func buildLinuxNetServer(t *testing.T) string {
 	}
 	repoRoot := filepath.Dir(serverDir)
 	outBin := filepath.Join(repoRoot, "vendor", "build", "unkernel-net-server")
-	cmd := exec.Command("go", "build", "-o", outBin, ".")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", outBin, ".")
 	cmd.Dir = serverDir
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -154,38 +155,74 @@ func wslRootCmd(distro string, args ...string) *exec.Cmd {
 
 func startWSLNetServer(t *testing.T, serverBin string, tap string, listenPort int, ipv4CIDR, ipv6CIDR string, httpPort int) *wslNetServer {
 	t.Helper()
-	distro := detectWSL2Distro()
-	if distro == "" {
-		t.Skip("no WSL2 distro found; set WSL_DISTRO to override")
+	isWin := goruntime.GOOS == "windows"
+	binPath := serverBin
+	if isWin {
+		binPath = toWSLPath(serverBin)
 	}
-	wslBin := toWSLPath(serverBin)
+
+	var runRootBash func(cmdStr string) *exec.Cmd
+	var startRootBashScript func() *exec.Cmd
+	if isWin {
+		distro := detectWSL2Distro()
+		if distro == "" {
+			t.Skip("no WSL2 distro found; set WSL_DISTRO to override")
+		}
+		runRootBash = func(cmdStr string) *exec.Cmd {
+			return wslRootCmd(distro, "bash", "-c", cmdStr)
+		}
+		startRootBashScript = func() *exec.Cmd {
+			return wslRootCmd(distro, "bash", "-s")
+		}
+	} else {
+		useSudo := os.Geteuid() != 0
+		if useSudo {
+			if err := exec.Command("sudo", "-n", "true").Run(); err != nil {
+				t.Skip("WebTransport TAP bridge test on Linux requires root or passwordless sudo")
+			}
+		}
+		runRootBash = func(cmdStr string) *exec.Cmd {
+			if useSudo {
+				return exec.Command("sudo", "-n", "bash", "-c", cmdStr)
+			}
+			return exec.Command("bash", "-c", cmdStr)
+		}
+		startRootBashScript = func() *exec.Cmd {
+			if useSudo {
+				return exec.Command("sudo", "-n", "bash", "-s")
+			}
+			return exec.Command("bash", "-s")
+		}
+	}
 	stateFile := fmt.Sprintf("/tmp/uk-g2a-%s.json", tap)
 	logFile := fmt.Sprintf("/tmp/uk-g2a-%s.log", tap)
 	certDir := fmt.Sprintf("/tmp/uk-g2a-%s-cert", tap)
+	pidFile := fmt.Sprintf("/tmp/uk-g2a-%s.pids", tap)
 	ip4Host := strings.Split(ipv4CIDR, "/")[0]
+	tapPat := "[" + tap[:1] + "]" + tap[1:]
 
 	// Cleanup stale instances for this tap first.
-	_ = wslRootCmd(distro, "bash", "-c",
-		fmt.Sprintf("pkill -f '%s' || true; ip link del %s 2>/dev/null || true", tap, tap)).Run()
+	_ = runRootBash(fmt.Sprintf("if [ -f %s ]; then kill -9 $(cat %s) 2>/dev/null || true; rm -f %s; fi; pkill -9 -f '%s' 2>/dev/null || true; ip link del %s 2>/dev/null || true", pidFile, pidFile, pidFile, tapPat, tap)).Run()
 
 	script := fmt.Sprintf(`
 set -e
-rm -f %s %s
+rm -f %s %s %s
 %s -listen :%d -tap %s -ip '%s' -ip6 '%s' -state-file %s -cert-dir %s >%s 2>&1 &
 WT_PID=$!
 HTTP_PID=""
-trap 'kill $WT_PID $HTTP_PID 2>/dev/null || true; ip link del %s 2>/dev/null || true' EXIT
+echo "$WT_PID" > %s
+trap 'kill $WT_PID $HTTP_PID 2>/dev/null || true; ip link del %s 2>/dev/null || true; rm -f %s' EXIT
 for i in $(seq 1 50); do [ -s %s ] && break; sleep 0.1; done
 if [ ! -s %s ]; then
   echo "SERVER_FAILED"
   cat %s || true
   exit 1
 fi
-`, stateFile, logFile, wslBin, listenPort, tap, ipv4CIDR, ipv6CIDR, stateFile, certDir, logFile, tap, stateFile, stateFile, logFile)
+`, stateFile, logFile, pidFile, binPath, listenPort, tap, ipv4CIDR, ipv6CIDR, stateFile, certDir, logFile, pidFile, tap, pidFile, stateFile, stateFile, logFile)
 
 	if httpPort > 0 {
 		script += fmt.Sprintf(`
-python3 - <<'PY' &
+python3 - <<'PY' >/dev/null 2>&1 &
 import http.server
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -201,11 +238,12 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(('%s', %d), H).serve_forever()
 PY
 HTTP_PID=$!
-`, ip4Host, httpPort)
+echo "$WT_PID $HTTP_PID" > %s
+`, ip4Host, httpPort, pidFile)
 	}
 	script += fmt.Sprintf("cat %s\necho READY_WT\nwait $WT_PID\n", stateFile)
 
-	cmd := wslRootCmd(distro, "bash", "-s")
+	cmd := startRootBashScript()
 	cmd.Stdin = strings.NewReader(script)
 
 	var outMu sync.Mutex
@@ -229,7 +267,7 @@ HTTP_PID=$!
 	cmd.Stderr = pw
 
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start WSL2 unkernel-net-server: %v", err)
+		t.Fatalf("start unkernel-net-server: %v", err)
 	}
 
 	waitDone := make(chan error, 1)
@@ -239,14 +277,17 @@ HTTP_PID=$!
 
 	srv := &wslNetServer{cmd: cmd, tap: tap, port: httpPort}
 	srv.stopFn = func() {
-		_ = wslRootCmd(distro, "bash", "-c",
-			fmt.Sprintf("pkill -TERM -f '%s' || true; pkill -f '%s.*%d' || true", tap, ip4Host, httpPort)).Run()
+		_ = runRootBash(fmt.Sprintf("if [ -f %s ]; then kill -TERM $(cat %s) 2>/dev/null || true; fi", pidFile, pidFile)).Run()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-waitDone
-		_ = wslRootCmd(distro, "bash", "-c",
-			fmt.Sprintf("pkill -9 -f '%s' || true; ip link del %s 2>/dev/null || true", tap, tap)).Run()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			_ = runRootBash(fmt.Sprintf("if [ -f %s ]; then kill -9 $(cat %s) 2>/dev/null || true; fi; pkill -9 -f '%s' 2>/dev/null || true", pidFile, pidFile, tapPat)).Run()
+			<-waitDone
+		}
+		_ = runRootBash(fmt.Sprintf("rm -f %s; ip link del %s 2>/dev/null || true", pidFile, tap)).Run()
 	}
 	t.Cleanup(srv.Stop)
 

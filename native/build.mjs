@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// Build and check the Native host artifacts (libunkernel.dll, unkernel_node.node, unkernel.exe)
-// and the Native Linux kernel (vmlinux.elf + base.cpio via kernel/build.sh native).
+// Build and check the Native host artifacts (libunkernel.{dll,so}, unkernel_node.node, unkernel[.exe])
+// and the Native Linux kernels (vmlinux.elf, vmlinux-smp.elf, base.cpio via kernel/build.sh native[-smp]).
 //
 //   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|test|test-go]   (default: all)
 //
@@ -173,6 +173,15 @@ function checkPrereqs() {
 			}
 		}
 	} else {
+		const prefixInc = path.resolve(process.execPath, "..", "..", "include", "node");
+		const gypInc = path.join(process.env.HOME || "", ".cache", "node-gyp", nodeVer, "include", "node");
+		const incDir = process.env.NODE_INCLUDE_DIR || (existsSync(path.join(prefixInc, "node_api.h")) ? prefixInc : gypInc);
+		if (existsSync(path.join(incDir, "node_api.h"))) {
+			note("node-api", incDir);
+		} else {
+			note("node-api", `MISSING: node_api.h not found in ${incDir} (run 'npx node-gyp install' or set NODE_INCLUDE_DIR=)`);
+			ok = false;
+		}
 		const zig = capture("zig", ["version"]);
 		note("zig", zig || "not found (needed for `kernel`)");
 		const clang = capture("clang", ["--version"]);
@@ -194,6 +203,12 @@ function buildAbi() {
 	run(process.execPath, [path.join(nativeDir, "tools", "gen_device_abi.mjs")]);
 }
 
+function sharedLibName() {
+	if (isWin) return "libunkernel.dll";
+	if (process.platform === "darwin") return "libunkernel.dylib";
+	return "libunkernel.so";
+}
+
 function buildDll() {
 	const cmake = findCmake();
 	if (!cmake) {
@@ -202,7 +217,11 @@ function buildDll() {
 	}
 	const buildDir = path.join(nativeDir, "build", isWin ? "win64" : "unix");
 	const configureArgs = ["-S", nativeDir, "-B", buildDir];
-	if (isWin) configureArgs.push("-A", "x64");
+	if (isWin) {
+		configureArgs.push("-A", "x64");
+	} else {
+		configureArgs.push(`-DCMAKE_BUILD_TYPE=${config}`);
+	}
 	run(cmake, configureArgs);
 	run(cmake, ["--build", buildDir, "--config", config]);
 }
@@ -214,12 +233,17 @@ function buildNode() {
 		process.exit(1);
 	}
 	const dllDir = path.join(nativeDir, "build", isWin ? "win64" : "unix", config);
-	if (isWin && !existsSync(path.join(dllDir, "libunkernel.lib"))) {
+	const expectedLib = isWin ? "libunkernel.lib" : sharedLibName();
+	if (!existsSync(path.join(dllDir, expectedLib))) {
 		buildDll();
 	}
-	const buildDir = path.join(nodeHostDir, "build");
+	const buildDir = isWin ? path.join(nodeHostDir, "build") : path.join(nodeHostDir, "build", "unix");
 	const configureArgs = ["-S", nodeHostDir, "-B", buildDir];
-	if (isWin) configureArgs.push("-A", "x64");
+	if (isWin) {
+		configureArgs.push("-A", "x64");
+	} else {
+		configureArgs.push(`-DCMAKE_BUILD_TYPE=${config}`);
+	}
 	if (process.env.NODE_INCLUDE_DIR) configureArgs.push(`-DNODE_INCLUDE_DIR=${process.env.NODE_INCLUDE_DIR}`);
 	if (process.env.NODE_LIB) configureArgs.push(`-DNODE_LIB=${process.env.NODE_LIB}`);
 	configureArgs.push(`-DLIBUNKERNEL_DIR=${dllDir}`);
@@ -253,13 +277,13 @@ function buildGo() {
 		process.exit(1);
 	}
 	const dllDir = path.join(nativeDir, "build", isWin ? "win64" : "unix", config);
-	if (isWin && !existsSync(path.join(dllDir, "libunkernel.dll"))) {
+	if (!existsSync(path.join(dllDir, sharedLibName()))) {
 		buildDll();
 	}
 	const outBin = path.join(nativeDir, "build", isWin ? "unkernel.exe" : "unkernel");
 	run("go", ["build", "-o", outBin, "./cmd/unkernel"], {
 		cwd: goHostDir,
-		env: { ...process.env, CGO_ENABLED: "0" },
+		env: { ...process.env, CGO_ENABLED: isWin ? "0" : "1" },
 	});
 	console.log(`Built Go host CLI: ${outBin}`);
 }
@@ -269,9 +293,8 @@ function runGoTests() {
 		console.error("go not found. Install Go (GOTOOLCHAIN=auto with go 1.26.0 in hosts/go/go.mod).");
 		process.exit(1);
 	}
-	const env = { ...process.env, CGO_ENABLED: "0" };
-	run("go", ["test", "./..."], { cwd: transportDir, env });
-	run("go", ["test", "./..."], { cwd: goHostDir, env });
+	run("go", ["test", "./..."], { cwd: transportDir, env: { ...process.env, CGO_ENABLED: "0" } });
+	run("go", ["test", "./..."], { cwd: goHostDir, env: { ...process.env, CGO_ENABLED: isWin ? "0" : "1" } });
 }
 
 function runTests() {

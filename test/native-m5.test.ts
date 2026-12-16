@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
@@ -37,19 +37,27 @@ const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");
 const dataTemplatePath = path.join(rootDir, "vendor", "build", "disk", "kwdata.kwsparse.gz");
 
-function getWin32HandleAndThreadCount(): { handles: number; threads: number } {
-	if (process.platform !== "win32") return { handles: 0, threads: 0 };
-	const out = execFileSync(
-		"powershell",
-		[
-			"-NoProfile",
-			"-Command",
-			`$p = Get-Process -Id ${process.pid}; "$($p.HandleCount) $($p.Threads.Count)"`,
-		],
-		{ encoding: "utf8" },
-	);
-	const [h, t] = out.trim().split(/\s+/).map((x) => Number.parseInt(x, 10));
-	return { handles: h || 0, threads: t || 0 };
+function getHandleAndThreadCount(): { handles: number; threads: number } {
+	if (process.platform === "win32") {
+		const out = execFileSync(
+			"powershell",
+			[
+				"-NoProfile",
+				"-Command",
+				`$p = Get-Process -Id ${process.pid}; "$($p.HandleCount) $($p.Threads.Count)"`,
+			],
+			{ encoding: "utf8" },
+		);
+		const [h, t] = out.trim().split(/\s+/).map((x) => Number.parseInt(x, 10));
+		return { handles: h || 0, threads: t || 0 };
+	}
+	if (process.platform === "linux") {
+		return {
+			handles: readdirSync("/proc/self/fd").length,
+			threads: readdirSync("/proc/self/task").length,
+		};
+	}
+	return { handles: 0, threads: 0 };
 }
 
 async function settleGc(): Promise<void> {
@@ -452,14 +460,14 @@ test("M5: abrupt stop under 4-CPU user spin load joins all secondary Win32 threa
 		assert.equal(ds.liveBuffers, 0, `round ${round}: liveBuffers=${ds.liveBuffers}`);
 		if (round === 2) {
 			basePrivate = ds.privateBytes;
-			const ht = getWin32HandleAndThreadCount();
+			const ht = getHandleAndThreadCount();
 			baseHandles = ht.handles;
 			baseThreads = ht.threads;
 		}
 	}
 
 	const endStats = addon.debugStats();
-	const endHt = getWin32HandleAndThreadCount();
+	const endHt = getHandleAndThreadCount();
 	const deltaMiB = (endStats.privateBytes - basePrivate) / (1024 * 1024);
 	const deltaHandles = endHt.handles - baseHandles;
 	const deltaThreads = endHt.threads - baseThreads;

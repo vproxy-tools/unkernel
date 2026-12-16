@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
+#ifndef _WIN32
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "internal.h"
 
 #include <stdio.h>
@@ -106,6 +115,7 @@ static uint64_t align_up(uint64_t v, uint64_t a)
 static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
                                       char *err, uint64_t err_cap)
 {
+#ifdef _WIN32
     int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
     if (wlen <= 0) {
         uk_set_err(err, err_cap, "invalid UTF-8 path");
@@ -159,6 +169,54 @@ static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
     CloseHandle(h);
     *out_size = total;
     return buf;
+#else
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        uk_set_err(err, err_cap, "cannot open file '%s': %s", path, strerror(errno));
+        return NULL;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        uk_set_err(err, err_cap, "empty or unreadable file '%s'", path);
+        return NULL;
+    }
+
+    uint64_t total = (uint64_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc((size_t)total);
+    if (!buf) {
+        close(fd);
+        uk_set_err(err, err_cap, "out of memory reading '%s' (%llu bytes)",
+                   path, (unsigned long long)total);
+        return NULL;
+    }
+
+    uint64_t got = 0;
+    while (got < total) {
+        size_t chunk = (total - got > 0x40000000ULL) ? 0x40000000U : (size_t)(total - got);
+        ssize_t n = read(fd, buf + got, chunk);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            free(buf);
+            close(fd);
+            uk_set_err(err, err_cap, "read '%s' failed: %s", path, strerror(e));
+            return NULL;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            uk_set_err(err, err_cap, "unexpected EOF reading '%s'", path);
+            return NULL;
+        }
+        got += (uint64_t)n;
+    }
+    close(fd);
+    *out_size = total;
+    return buf;
+#endif
 }
 
 static int parse_unkernel_note(const uint8_t *file_buf, uint64_t file_size,
@@ -409,6 +467,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             continue;
         uint64_t seg_start = ph->p_vaddr & ~4095ULL;
         uint64_t seg_end   = align_up(ph->p_vaddr + ph->p_memsz, 4096ULL);
+#ifdef _WIN32
         DWORD prot;
         if (ph->p_flags & PF_W) {
             if (seg_start < max_non_rw_end) {
@@ -429,6 +488,27 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
                        (unsigned long)prot, (unsigned long)GetLastError());
             goto cleanup;
         }
+#else
+        int prot;
+        if (ph->p_flags & PF_W) {
+            if (seg_start < max_non_rw_end) {
+                uk_set_err(err, err_cap, "writable PT_LOAD 0x%llx overlaps non-writable range < 0x%llx",
+                           (unsigned long long)seg_start, (unsigned long long)max_non_rw_end);
+                goto cleanup;
+            }
+            prot = PROT_READ | PROT_WRITE;
+        } else if (ph->p_flags & PF_X) {
+            prot = PROT_READ | PROT_EXEC;
+        } else {
+            prot = PROT_READ;
+        }
+        if (mprotect(arena->base + seg_start, (size_t)(seg_end - seg_start), prot) != 0) {
+            uk_set_err(err, err_cap, "mprotect(0x%llx..0x%llx, prot=0x%x) failed: %s",
+                       (unsigned long long)seg_start, (unsigned long long)seg_end,
+                       prot, strerror(errno));
+            goto cleanup;
+        }
+#endif
     }
 
     arena->rw_start = max_non_rw_end;

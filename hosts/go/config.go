@@ -95,7 +95,7 @@ const DefaultCmdline = "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifb
 
 // Config configures a native unkernel VM instance.
 type Config struct {
-	// DLLPath optionally overrides the path to libunkernel.dll.
+	// DLLPath optionally overrides the path to libunkernel.dll / libunkernel.so.
 	DLLPath string
 	// KernelPath is the path to external vmlinux.elf / vmlinux-smp.elf.
 	// If empty, Start locates native/build/vmlinux[-smp].elf automatically.

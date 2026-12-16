@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -374,9 +375,15 @@ func TestG1_SMP4ConcurrentExecAndDiskIO(t *testing.T) {
 }
 
 func TestG1_StandaloneCLI(t *testing.T) {
-	binPath := filepath.Join(t.TempDir(), "unkernel.exe")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/unkernel")
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	binName := "unkernel"
+	cgoFlag := "CGO_ENABLED=1"
+	if goruntime.GOOS == "windows" {
+		binName = "unkernel.exe"
+		cgoFlag = "CGO_ENABLED=0"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, "./cmd/unkernel")
+	buildCmd.Env = append(os.Environ(), cgoFlag)
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cmd/unkernel failed: %v\n%s", err, string(out))
 	}

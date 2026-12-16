@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -260,9 +261,15 @@ echo SMP9P_%d_OK`, id, id, id)
 }
 
 func TestG3_CLIMountFlag(t *testing.T) {
-	binPath := filepath.Join(t.TempDir(), "unkernel.exe")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/unkernel")
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	binName := "unkernel"
+	cgoFlag := "CGO_ENABLED=1"
+	if goruntime.GOOS == "windows" {
+		binName = "unkernel.exe"
+		cgoFlag = "CGO_ENABLED=0"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, "./cmd/unkernel")
+	buildCmd.Env = append(os.Environ(), cgoFlag)
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, string(out))
 	}

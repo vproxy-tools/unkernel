@@ -48,11 +48,18 @@ function addonSearchPaths(): string[] {
 	const root = repoRoot();
 	const out: string[] = [];
 	if (process.env.UNKERNEL_NATIVE_ADDON) out.push(path.resolve(process.env.UNKERNEL_NATIVE_ADDON));
-	out.push(
-		path.join(root, "hosts", "node", "build", "Release", "unkernel_node.node"),
-		path.join(root, "hosts", "node", "build", "Debug", "unkernel_node.node"),
-		path.join(root, "dist", "unkernel_node.node"),
-	);
+	if (process.platform === "win32") {
+		out.push(
+			path.join(root, "hosts", "node", "build", "Release", "unkernel_node.node"),
+			path.join(root, "hosts", "node", "build", "Debug", "unkernel_node.node"),
+		);
+	} else {
+		out.push(
+			path.join(root, "hosts", "node", "build", "unix", "Release", "unkernel_node.node"),
+			path.join(root, "hosts", "node", "build", "unix", "Debug", "unkernel_node.node"),
+		);
+	}
+	out.push(path.join(root, "dist", "unkernel_node.node"));
 	return out;
 }
 

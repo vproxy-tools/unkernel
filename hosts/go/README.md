@@ -1,14 +1,17 @@
 # hosts/go/
 
-Zero-`cgo` Go Native Host SDK and standalone CLI (`unkernel`) for Windows
-x86_64. It loads `libunkernel.dll` directly via Win32 `syscall.LazyDLL`, boots
-the external native Linux 7.3 kernel (`vmlinux.elf` / `vmlinux-smp.elf` +
-`base.cpio`), and provides a pure-Go device stack with no Node.js, V8, libuv,
-or C toolchain dependency at Go build time:
+Go Native Host SDK and standalone CLI (`unkernel.exe` / `unkernel`) for Windows
+x86_64 and Linux x86_64. On Windows it loads `libunkernel.dll` via zero-`cgo`
+Win32 `syscall.LazyDLL`; on Linux it loads `libunkernel.so` dynamically via
+`dlopen`/`dlsym` (`cgo` trampoline for SMP-safe cross-thread callbacks). It
+boots the external native Linux 7.3 kernel (`vmlinux.elf` / `vmlinux-smp.elf` +
+`base.cpio`) with a pure-Go device stack and no Node.js, V8, or libuv
+dependency:
 
 - **Runtime & FFI** (`internal/abi/`, `internal/runtime/`): static process-level
-  Win32 callbacks, UP & multi-core SMP lifecycle, re-entrancy guards, panic
-  isolation across FFI, and idempotent `Close()`.
+  callbacks (`syscall.NewCallback` on Windows, `cgo` trampoline on Linux), UP &
+  multi-core SMP lifecycle, re-entrancy guards, panic isolation across FFI, and
+  idempotent `Close()`.
 - **Storage** (`internal/disk/`): `kwblk` raw disk images (read-write and `:ro`)
   and automatic persistent ext4 data disk initialization from
   `kwdata.kwsparse.gz`.
@@ -36,10 +39,10 @@ Architecture and milestone details are in [NATIVE_PLAN.md](../../NATIVE_PLAN.md)
 | `go.mod` | Go module `unkernel-host` (`go 1.26.0`, replaces `unkernel-transport => ../../transport`) |
 | `config.go`, `unkernel.go` | Public Go SDK (`Config`, `Start`, `VM`, `Mount`, `Exec`, `OpenPTY`, `Interactive`, `ConnectGuest`, `Shutdown`, `Wait`, `Close`) |
 | `cmd/unkernel/main.go` | Standalone `unkernel` CLI |
-| `internal/abi/` | Zero-`cgo` Win32 loader (`lib_windows.go`), C ABI structs (`types.go`), generated device IDs (`device_abi_gen.go`) |
+| `internal/abi/` | Dynamic loader (`lib_windows.go` zero-`cgo`, `lib_unix.go` + `bridge_unix.c` `dlopen`), C ABI structs (`types.go`), generated device IDs (`device_abi_gen.go`) |
 | `internal/runtime/` | Per-VM runtime state, callback dispatch, arena access, lifecycle management |
 | `internal/disk/` | File-backed block devices and `.kwsparse.gz` unpacking |
-| `internal/vsock/`, `internal/kwtty/` | `kwvsock` multiplexing, `kwtty` PTY/Exec/Connect protocol, Windows console raw mode |
+| `internal/vsock/`, `internal/kwtty/` | `kwvsock` multiplexing, `kwtty` PTY/Exec/Connect protocol, Windows console raw mode + polling (`term_windows.go`) and Unix raw mode + `SIGWINCH` (`term_unix.go`) |
 | `internal/netdev/` | `kwnet` bridge, pure-Go gVisor NAT (`nat/`), HTTP/3 WebTransport client (`webtransport/`) |
 | `internal/fs9p/` | 9P2000.L server, `ExportRouter`, and `os.Root`-sandboxed filesystem |
 | `../../transport/` | Shared zero-dependency framing protocol (`transport/framing`) used by `hosts/go` and `server/` |
@@ -49,10 +52,12 @@ Architecture and milestone details are in [NATIVE_PLAN.md](../../NATIVE_PLAN.md)
 - **Go**: `hosts/go/go.mod` declares `go 1.26.0` (needed for `os.Root`,
   `webtransport-go`, `gvisor`, and `p9`). Any recent Go installation with
   `GOTOOLCHAIN=auto` (the default) automatically fetches and invokes Go 1.26+.
-  All builds and tests use `CGO_ENABLED=0` (no `gcc`/MinGW required).
+  Windows builds use `CGO_ENABLED=0` (no `gcc`/MinGW required); Linux builds use
+  `CGO_ENABLED=1` with system `gcc`/`clang` for `dlopen` and SMP pthread
+  callbacks.
 - **Native runtime & kernel artifacts** (see [native/README.md](../../native/README.md)
   for MSVC and WSL2/Linux prerequisites):
-  - `native/build/win64/Release/libunkernel.dll`
+  - `native/build/win64/Release/libunkernel.dll` (Windows) or `native/build/unix/Release/libunkernel.so` (Linux)
   - `native/build/vmlinux.elf` (UP) and `native/build/vmlinux-smp.elf` (SMP,
     auto-selected when `--cpus > 1`)
   - `native/build/base.cpio`
@@ -75,25 +80,28 @@ node native/build.mjs check
 From the repository root:
 
 ```sh
-pnpm build:native:dll         # native/build/win64/Release/libunkernel.dll
-pnpm build:native:kernel      # native/build/vmlinux.elf + base.cpio (via WSL2/Linux)
+pnpm build:native:dll             # native/build/{win64,unix}/Release/libunkernel.{dll,so}
+pnpm build:native:kernel          # native/build/vmlinux.elf + base.cpio (via WSL2/Linux)
 node native/build.mjs kernel-smp  # native/build/vmlinux-smp.elf (needed for --cpus > 1)
-pnpm build:native:go          # native/build/unkernel.exe (builds DLL first if absent)
+pnpm build:native:go              # native/build/unkernel.exe (Windows) or native/build/unkernel (Linux)
 ```
 
-`pnpm build:native:go` is shorthand for `node native/build.mjs go` and produces
-`native/build/unkernel.exe` with `CGO_ENABLED=0`.
+`pnpm build:native:go` is shorthand for `node native/build.mjs go`: it builds
+`libunkernel` first if absent, then builds the CLI with `CGO_ENABLED=0` on
+Windows and `CGO_ENABLED=1` on Linux.
 
 ### Direct build (without Node.js)
 
-If you only want to build the DLL, kernel, and Go binary directly:
+If you only want to build the shared library, kernels, and Go binary directly:
+
+**Windows (PowerShell, VS2022 / CMake >= 3.24):**
 
 ```powershell
-# 1. Build libunkernel.dll (Windows, VS2022 / CMake >= 3.24)
+# 1. Build libunkernel.dll
 cmake -S native -B native/build/win64 -A x64
 cmake --build native/build/win64 --config Release
 
-# 2. Build native/build/vmlinux.elf, vmlinux-smp.elf, and base.cpio (inside WSL2/Linux)
+# 2. Build native/build/vmlinux.elf, vmlinux-smp.elf, and base.cpio (inside WSL2)
 #    kernel/build.sh native
 #    kernel/build.sh native-smp
 
@@ -104,14 +112,30 @@ go build -o ..\..\native\build\unkernel.exe .\cmd\unkernel
 Pop-Location
 ```
 
+**Linux (GCC/Clang, CMake >= 3.24):**
+
+```sh
+# 1. Build libunkernel.so
+cmake -S native -B native/build/unix -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build/unix
+
+# 2. Build native/build/vmlinux.elf, vmlinux-smp.elf, and base.cpio
+kernel/build.sh native
+kernel/build.sh native-smp
+
+# 3. Build the Go CLI (cgo required for dlopen + SMP pthread callbacks)
+(cd hosts/go && CGO_ENABLED=1 go build -o ../../native/build/unkernel ./cmd/unkernel)
+```
+
 ### Artifact auto-discovery and standalone layout
 
 When paths are not passed explicitly, `hosts/go` discovers runtime files in
 order:
 
-1. **`libunkernel.dll`**: `Config.DLLPath` / `--dll`, then `UNKERNEL_DLL` env
-   var, then `<exe-dir>/libunkernel.dll`, then walking parent directories for
-   `native/build/win64/Release/libunkernel.dll`.
+1. **`libunkernel.dll` / `libunkernel.so`**: `Config.DLLPath` / `--dll`, then
+   `UNKERNEL_SO` (Unix) / `UNKERNEL_DLL` env var, then `<exe-dir>/libunkernel.{dll,so}`,
+   then walking parent directories for `native/build/win64/Release/libunkernel.dll`
+   (Windows) or `native/build/unix/Release/libunkernel.so` (Linux).
 2. **`vmlinux.elf` / `vmlinux-smp.elf` & `base.cpio`**: `--kernel` /
    `--initrd`, then walking parent directories for `native/build/<name>`, then
    `<exe-dir>/<name>`.
@@ -119,12 +143,15 @@ order:
    `vendor/build/distro/<name>.{erofs,ext4}` and
    `vendor/build/disk/kwdata.kwsparse.gz`, then `<exe-dir>/<basename>`.
 
-To run `unkernel.exe` outside the repository, place `unkernel.exe`,
-`libunkernel.dll`, `vmlinux.elf` (and/or `vmlinux-smp.elf`), `base.cpio`, and
-optionally `alpine.erofs` in the same directory (or pass `--dll`, `--kernel`,
-`--initrd`, `--distro`).
+To run `unkernel.exe` / `unkernel` outside the repository, place the CLI binary,
+`libunkernel.dll` / `libunkernel.so`, `vmlinux.elf` (and/or `vmlinux-smp.elf`),
+`base.cpio`, and optionally `alpine.erofs` in the same directory (or pass
+`--dll`, `--kernel`, `--initrd`, `--distro`).
 
 ## Run the CLI
+
+Examples below use Windows PowerShell; on Linux replace `.\native\build\unkernel.exe`
+with `./native/build/unkernel` (and use Unix paths for `--mount`).
 
 ```powershell
 # Interactive Alpine shell with built-in pure-Go NAT
@@ -153,7 +180,7 @@ optionally `alpine.erofs` in the same directory (or pass `--dll`, `--kernel`,
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--dll` | auto | Path to `libunkernel.dll` |
+| `--dll` | auto | Path to `libunkernel.dll` / `libunkernel.so` |
 | `--kernel` | auto | Path to `vmlinux.elf` or `vmlinux-smp.elf` |
 | `--initrd` | auto | Path to `base.cpio` |
 | `--distro` | `alpine` | Distro root image: `alpine`, `debian`, `none`, or a file path |
@@ -212,7 +239,8 @@ _, _ = vm.Shutdown(shutCtx)
 
 ## Testing
 
-Run both `transport` and `hosts/go` tests with `CGO_ENABLED=0`:
+Run both `transport` and `hosts/go` test suites (`CGO_ENABLED=0` on Windows,
+`CGO_ENABLED=1` for `hosts/go` on Linux):
 
 ```sh
 pnpm test:native:go            # shorthand for: node native/build.mjs test-go
@@ -221,10 +249,18 @@ pnpm test:native:go            # shorthand for: node native/build.mjs test-go
 Or invoke `go test` directly:
 
 ```powershell
+# Windows (PowerShell)
 $env:CGO_ENABLED = "0"
 go -C transport test ./...
 go -C hosts/go test -v ./internal/abi ./internal/fs9p   # fast unit tests (no VM boot)
-go -C hosts/go test ./...                                # full G0-G3 suite (requires DLL + kernels + alpine.erofs)
+go -C hosts/go test ./...                                # full G0-G3 suite (requires libunkernel + kernels + alpine.erofs)
+```
+
+```sh
+# Linux
+CGO_ENABLED=0 go -C transport test ./...
+CGO_ENABLED=1 go -C hosts/go test -v ./internal/abi ./internal/fs9p
+CGO_ENABLED=1 go -C hosts/go test ./...
 ```
 
 Tests that exercise Debian skip automatically if `vendor/build/distro/debian.erofs`

@@ -1,23 +1,31 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
+#ifndef _WIN32
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "internal.h"
 
 #include <stdlib.h>
+#include <string.h>
 
-static SRWLOCK     g_arena_lock = SRWLOCK_INIT;
+static uk_rwlock_t g_arena_lock = UK_RWLOCK_INIT;
 static uk_arena_t *g_arena_head = NULL;
 
 static void arena_register(uk_arena_t *a)
 {
-    AcquireSRWLockExclusive(&g_arena_lock);
+    uk_rwlock_wrlock(&g_arena_lock);
     a->next = g_arena_head;
     g_arena_head = a;
-    ReleaseSRWLockExclusive(&g_arena_lock);
+    uk_rwlock_wrunlock(&g_arena_lock);
 }
 
 static void arena_unregister(uk_arena_t *a)
 {
-    AcquireSRWLockExclusive(&g_arena_lock);
+    uk_rwlock_wrlock(&g_arena_lock);
     uk_arena_t **pp = &g_arena_head;
     while (*pp) {
         if (*pp == a) {
@@ -26,8 +34,35 @@ static void arena_unregister(uk_arena_t *a)
         }
         pp = &(*pp)->next;
     }
-    ReleaseSRWLockExclusive(&g_arena_lock);
+    uk_rwlock_wrunlock(&g_arena_lock);
 }
+
+#ifndef _WIN32
+static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    uint64_t page_sz = (ps > 0) ? (uint64_t)ps : 4096ULL;
+    uint64_t extra = (min_align > page_sz) ? (min_align - page_sz) : 0ULL;
+    uint64_t alloc_size = size + extra;
+
+    void *raw_p = mmap(hint, (size_t)alloc_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw_p == MAP_FAILED)
+        return NULL;
+
+    uintptr_t raw = (uintptr_t)raw_p;
+    uintptr_t aligned = (raw + (uintptr_t)min_align - 1U) & ~((uintptr_t)min_align - 1U);
+    if (aligned > raw) {
+        munmap((void *)raw, (size_t)(aligned - raw));
+    }
+    uintptr_t tail_start = aligned + (uintptr_t)size;
+    uintptr_t raw_end = raw + (uintptr_t)alloc_size;
+    if (raw_end > tail_start) {
+        munmap((void *)tail_start, (size_t)(raw_end - tail_start));
+    }
+    return (uint8_t *)aligned;
+}
+#endif
 
 uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
                            char *err, uint64_t err_cap)
@@ -47,13 +82,16 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
         uk_set_err(err, err_cap, "arena alignment must be power of two (%llu)", (unsigned long long)min_align);
         return NULL;
     }
-    /* Windows VirtualAlloc granularity is 64 KiB. Larger alignments will use VirtualAlloc2 in M1 if needed. */
+
+    uint8_t *base = NULL;
+
+#ifdef _WIN32
+    /* Windows VirtualAlloc granularity is 64 KiB. */
     if (min_align > 65536ULL) {
         uk_set_err(err, err_cap, "arena alignment > 64 KiB not supported yet (%llu)", (unsigned long long)min_align);
         return NULL;
     }
 
-    uint8_t *base = NULL;
     DWORD alloc_flags = MEM_RESERVE | MEM_COMMIT;
     if (force_high) {
         base = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)size, alloc_flags | MEM_TOP_DOWN, PAGE_READWRITE);
@@ -103,10 +141,66 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
         uk_set_err(err, err_cap, "VirtualProtect guard region failed: %lu", (unsigned long)le);
         return NULL;
     }
+#else
+    if (min_align > (16ULL << 20)) {
+        uk_set_err(err, err_cap, "arena alignment too large (%llu)", (unsigned long long)min_align);
+        return NULL;
+    }
+
+    base = posix_mmap_aligned(NULL, size, min_align);
+    if (force_high && base && (uintptr_t)base <= 0x100000000ULL) {
+        munmap(base, (size_t)size);
+        base = NULL;
+    }
+    if (force_high && !base) {
+        for (uint64_t hint = 0x0000000200000000ULL;
+             hint < 0x0000010000000000ULL;
+             hint += 0x0000000100000000ULL) {
+            base = posix_mmap_aligned((void *)(uintptr_t)hint, size, min_align);
+            if (base && (uintptr_t)base > 0x100000000ULL)
+                break;
+            if (base) {
+                munmap(base, (size_t)size);
+                base = NULL;
+            }
+        }
+    }
+
+    if (!base) {
+        uk_set_err(err, err_cap, "mmap(%llu bytes, force_high=%d) failed: %s",
+                   (unsigned long long)size, force_high, strerror(errno));
+        return NULL;
+    }
+
+    if (((uintptr_t)base & (min_align - 1ULL)) != 0) {
+        munmap(base, (size_t)size);
+        uk_set_err(err, err_cap, "mmap returned unaligned base %p for align %llu",
+                   (void *)base, (unsigned long long)min_align);
+        return NULL;
+    }
+
+    if (force_high && (uintptr_t)base <= 0x100000000ULL) {
+        munmap(base, (size_t)size);
+        uk_set_err(err, err_cap, "failed to allocate Arena above 4 GiB (got %p)", (void *)base);
+        return NULL;
+    }
+
+    /* Protect [0x00000 .. 0x10000) as PROT_NONE guard region */
+    if (mprotect(base, 0x10000, PROT_NONE) != 0) {
+        int e = errno;
+        munmap(base, (size_t)size);
+        uk_set_err(err, err_cap, "mprotect guard region failed: %s", strerror(e));
+        return NULL;
+    }
+#endif
 
     uk_arena_t *a = (uk_arena_t *)calloc(1, sizeof(*a));
     if (!a) {
+#ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, (size_t)size);
+#endif
         uk_set_err(err, err_cap, "out of memory allocating uk_arena_t");
         return NULL;
     }
@@ -123,17 +217,22 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
 void uk_arena_ref(uk_arena_t *arena)
 {
     if (arena)
-        InterlockedIncrement(&arena->refcnt);
+        uk_a_inc_i32(&arena->refcnt);
 }
 
 void uk_arena_unref(uk_arena_t *arena)
 {
     if (!arena)
         return;
-    if (InterlockedDecrement(&arena->refcnt) == 0) {
+    if (uk_a_dec_i32(&arena->refcnt) == 0) {
         arena_unregister(arena);
-        if (arena->base)
+        if (arena->base) {
+#ifdef _WIN32
             VirtualFree(arena->base, 0, MEM_RELEASE);
+#else
+            munmap(arena->base, (size_t)arena->size);
+#endif
+        }
         free(arena);
     }
 }
@@ -141,21 +240,27 @@ void uk_arena_unref(uk_arena_t *arena)
 uk_arena_t *uk_arena_find_by_base(uint8_t *base)
 {
     uk_arena_t *found = NULL;
-    AcquireSRWLockShared(&g_arena_lock);
+    uk_rwlock_rdlock(&g_arena_lock);
     for (uk_arena_t *a = g_arena_head; a; a = a->next) {
         if (a->base == base) {
             found = a;
             break;
         }
     }
-    ReleaseSRWLockShared(&g_arena_lock);
+    uk_rwlock_rdunlock(&g_arena_lock);
     return found;
 }
 
 int uk_arena_find_by_rip(uint64_t rip, uint64_t *out_base, uint64_t *out_offset)
 {
     int found = 0;
-    AcquireSRWLockShared(&g_arena_lock);
+#ifdef _WIN32
+    uk_rwlock_rdlock(&g_arena_lock);
+#else
+    /* Non-blocking lock so signal handler invocation never deadlocks */
+    if (uk_rwlock_tryrdlock(&g_arena_lock) != 0)
+        return 0;
+#endif
     for (uk_arena_t *a = g_arena_head; a; a = a->next) {
         uint64_t base = (uint64_t)(uintptr_t)a->base;
         if (rip >= base && rip < base + a->size) {
@@ -167,6 +272,6 @@ int uk_arena_find_by_rip(uint64_t rip, uint64_t *out_base, uint64_t *out_offset)
             break;
         }
     }
-    ReleaseSRWLockShared(&g_arena_lock);
+    uk_rwlock_rdunlock(&g_arena_lock);
     return found;
 }

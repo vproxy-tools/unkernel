@@ -1,19 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 /*
- * M0 Windows Native Verification Suite:
- *   1. CET User Shadow Stack mitigation policy reporting
+ * M0 Native Verification Suite (Windows & Linux):
+ *   1. CET User Shadow Stack mitigation policy reporting (Windows)
  *   2. 100,000 Central <-> Kernel round-trips + dual-task switch + aligned-stack sentinels
- *   3. Windows MSVC __chkstk 16 KiB stack probe inside sync host callback on Central Stack
- *   4. Hardware-level XMM6..XMM15 & MXCSR preservation across ELF scrambling
+ *   3. 16 KiB stack probe inside sync host callback on Central Stack (__chkstk on Win64)
+ *   4. Hardware-level XMM6..XMM15/FCW & MXCSR preservation across ELF scrambling
  *   5. Structured uk_device_req_t (7-arg kwcam + 8-arg max) with compile-time layout checks
  *   6. Re-entrancy protection (uk_resume() inside sync callback -> UK_EXIT_BUSY)
  *   7. Arena refcounting & uk_arena_retain_rw_slice() Guard/RX/RO rejection
- *   8. Dual-instance concurrency on 2 Win32 threads with forced arena_base > 4 GiB
- *   9. --test-veh mode for VEH + llvm-symbolizer verification
+ *   8. Dual-instance concurrency on 2 OS threads with forced arena_base > 4 GiB
+ *   9. --test-veh mode for VEH/SIG + llvm-symbolizer verification
  */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define UK_NOINLINE __declspec(noinline)
+#else
+#include <pthread.h>
+#define UK_NOINLINE __attribute__((noinline))
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +44,9 @@ typedef struct test_host_ctx {
     char     last_console[256];
 } test_host_ctx_t;
 
-/* MSVC-compiled 16 KiB stack frame function to force __chkstk probe on Central Stack */
-__declspec(noinline)
-static uint32_t msvc_chkstk_16k_probe(uint64_t seed)
+/* 16 KiB stack frame function to force stack probe (__chkstk on Win64) on Central Stack */
+UK_NOINLINE
+static uint32_t host_stack_16k_probe(uint64_t seed)
 {
     volatile uint8_t buf[16384];
     for (size_t i = 0; i < sizeof(buf); i += 4096)
@@ -85,8 +92,8 @@ static int32_t host_device_call(void *ud, uk_device_req_t *req)
                 return 0;
             }
         }
-        /* 2. Exercise Windows MSVC __chkstk on Central Stack */
-        uint32_t probe = msvc_chkstk_16k_probe(req->args[0]);
+        /* 2. Exercise 16 KiB stack probe on Central Stack */
+        uint32_t probe = host_stack_16k_probe(req->args[0]);
         if (probe == 0) {
             req->result = -5;
             return 0;
@@ -116,6 +123,7 @@ static void resume_trampoline(void *p)
     a->exit = uk_resume(a->vm);
 }
 
+#ifdef _WIN32
 static void report_cet_policy(void)
 {
     PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy;
@@ -133,6 +141,7 @@ static void report_cet_policy(void)
                (unsigned long)GetLastError());
     }
 }
+#endif
 
 typedef struct worker_args {
     const char *elf_path;
@@ -141,9 +150,8 @@ typedef struct worker_args {
     uint64_t    arena_base_val;
 } worker_args_t;
 
-static DWORD WINAPI run_instance_thread(LPVOID param)
+static int run_instance(worker_args_t *wa)
 {
-    worker_args_t *wa = (worker_args_t *)param;
     wa->passed = 0;
 
     test_host_ctx_t hctx;
@@ -244,7 +252,7 @@ static DWORD WINAPI run_instance_thread(LPVOID param)
     const char *banner = uk_linux_banner(vm);
     char banner_copy[128] = {0};
     if (banner) {
-        strncpy_s(banner_copy, sizeof(banner_copy), banner, _TRUNCATE);
+        snprintf(banner_copy, sizeof(banner_copy), "%s", banner);
     }
     uint64_t irq_off = uk_irq_word_offset(vm);
 
@@ -274,6 +282,19 @@ static DWORD WINAPI run_instance_thread(LPVOID param)
     return 0;
 }
 
+#ifdef _WIN32
+static DWORD WINAPI run_instance_thread(LPVOID param)
+{
+    return (DWORD)run_instance((worker_args_t *)param);
+}
+#else
+static void *run_instance_thread(void *param)
+{
+    (void)run_instance((worker_args_t *)param);
+    return NULL;
+}
+#endif
+
 static int run_veh_test(const char *elf_path)
 {
     uk_config_t cfg;
@@ -291,12 +312,13 @@ static int run_veh_test(const char *elf_path)
         fprintf(stderr, "[VEH test] uk_create failed: %s\n", err);
         return 2;
     }
-    /* Expected to fault inside m0_trigger_fault() and emit [libunkernel VEH] to stderr */
+    /* Expected to fault inside m0_trigger_fault() and emit [libunkernel VEH/SIG] to stderr */
     (void)uk_resume(vm);
     uk_destroy(vm);
     return 0;
 }
 
+#ifdef _WIN32
 static LONG WINAPI test_unhandled_filter(PEXCEPTION_POINTERS ep)
 {
     if (ep && ep->ExceptionRecord && ep->ContextRecord) {
@@ -310,6 +332,7 @@ static LONG WINAPI test_unhandled_filter(PEXCEPTION_POINTERS ep)
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
+#endif
 
 int main(int argc, char **argv)
 {
@@ -325,21 +348,33 @@ int main(int argc, char **argv)
         return run_veh_test(elf_path);
     }
 
+#ifdef _WIN32
     SetUnhandledExceptionFilter(test_unhandled_filter);
+#endif
 
     printf("=== unkernel M0 Native Verification ===\n");
+#ifdef _WIN32
     report_cet_policy();
+#endif
 
-    /* Run two concurrent VM instances on two separate Win32 threads */
+    /* Run two concurrent VM instances on two separate OS threads */
     worker_args_t w1 = { elf_path, 1, 0, 0 };
     worker_args_t w2 = { elf_path, 2, 0, 0 };
 
+#ifdef _WIN32
     HANDLE threads[2];
     threads[0] = CreateThread(NULL, 0, run_instance_thread, &w1, 0, NULL);
     threads[1] = CreateThread(NULL, 0, run_instance_thread, &w2, 0, NULL);
     WaitForMultipleObjects(2, threads, TRUE, INFINITE);
     CloseHandle(threads[0]);
     CloseHandle(threads[1]);
+#else
+    pthread_t threads[2];
+    pthread_create(&threads[0], NULL, run_instance_thread, &w1);
+    pthread_create(&threads[1], NULL, run_instance_thread, &w2);
+    pthread_join(threads[0], NULL);
+    pthread_join(threads[1], NULL);
+#endif
 
     if (!w1.passed || !w2.passed) {
         fprintf(stderr, "=== M0 FAILED ===\n");

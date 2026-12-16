@@ -9,11 +9,38 @@
  *   - Re-entrancy and deferred destroy safety around uk_resume()
  */
 
+#include <stdint.h>
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define PSAPI_VERSION 2
 #include <windows.h>
 #include <psapi.h>
+typedef volatile LONG node_atomic_i32_t;
+typedef SRWLOCK       node_rwlock_t;
+static inline void    node_rwlock_init(node_rwlock_t *l)     { InitializeSRWLock(l); }
+static inline void    node_rwlock_destroy(node_rwlock_t *l)  { (void)l; }
+static inline void    node_rwlock_rdlock(node_rwlock_t *l)   { AcquireSRWLockShared(l); }
+static inline void    node_rwlock_rdunlock(node_rwlock_t *l) { ReleaseSRWLockShared(l); }
+static inline void    node_rwlock_wrlock(node_rwlock_t *l)   { AcquireSRWLockExclusive(l); }
+static inline void    node_rwlock_wrunlock(node_rwlock_t *l) { ReleaseSRWLockExclusive(l); }
+static inline int32_t node_a_inc(node_atomic_i32_t *p)       { return (int32_t)InterlockedIncrement(p); }
+static inline int32_t node_a_dec(node_atomic_i32_t *p)       { return (int32_t)InterlockedDecrement(p); }
+static inline int32_t node_a_load(node_atomic_i32_t *p)      { return (int32_t)InterlockedCompareExchange(p, 0, 0); }
+#else
+#include <pthread.h>
+#include <stdio.h>
+typedef int32_t          node_atomic_i32_t;
+typedef pthread_rwlock_t node_rwlock_t;
+static inline void    node_rwlock_init(node_rwlock_t *l)     { pthread_rwlock_init(l, NULL); }
+static inline void    node_rwlock_destroy(node_rwlock_t *l)  { pthread_rwlock_destroy(l); }
+static inline void    node_rwlock_rdlock(node_rwlock_t *l)   { pthread_rwlock_rdlock(l); }
+static inline void    node_rwlock_rdunlock(node_rwlock_t *l) { pthread_rwlock_unlock(l); }
+static inline void    node_rwlock_wrlock(node_rwlock_t *l)   { pthread_rwlock_wrlock(l); }
+static inline void    node_rwlock_wrunlock(node_rwlock_t *l) { pthread_rwlock_unlock(l); }
+static inline int32_t node_a_inc(node_atomic_i32_t *p)       { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static inline int32_t node_a_dec(node_atomic_i32_t *p)       { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static inline int32_t node_a_load(node_atomic_i32_t *p)      { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 #endif
 
 #include <node_api.h>
@@ -26,8 +53,8 @@
 #include "unkernel.h"
 
 /* Global diagnostic counters for leak verification */
-static volatile LONG g_live_vms  = 0;
-static volatile LONG g_live_bufs = 0;
+static node_atomic_i32_t g_live_vms  = 0;
+static node_atomic_i32_t g_live_bufs = 0;
 
 struct node_vm;
 
@@ -67,7 +94,7 @@ typedef struct node_vm {
     napi_ref         pending_exc_ref;
 
     /* Cross-thread wakeup handle (libuv confined here) */
-    SRWLOCK          async_lock;
+    node_rwlock_t    async_lock;
     uv_async_t      *async_handle;
     int              async_closing;
 
@@ -139,7 +166,7 @@ static void tracked_buf_finalize(napi_env env, void *finalize_data, void *finali
         b->base = NULL;
     }
 
-    InterlockedDecrement(&g_live_bufs);
+    node_a_dec(&g_live_bufs);
     free(b);
 }
 
@@ -173,11 +200,11 @@ static void delete_ref_if_set(napi_env env, napi_ref *r)
 static void close_async_handle(node_vm_t *nvm)
 {
     uv_async_t *h = NULL;
-    AcquireSRWLockExclusive(&nvm->async_lock);
+    node_rwlock_wrlock(&nvm->async_lock);
     nvm->async_closing = 1;
     h = nvm->async_handle;
     nvm->async_handle = NULL;
-    ReleaseSRWLockExclusive(&nvm->async_lock);
+    node_rwlock_wrunlock(&nvm->async_lock);
 
     if (h) {
         h->data = NULL;
@@ -197,7 +224,7 @@ static void node_vm_cleanup(napi_env env, node_vm_t *nvm)
         uk_vm_t *vm = nvm->vm;
         nvm->vm = NULL;
         uk_destroy(vm);
-        InterlockedDecrement(&g_live_vms);
+        node_a_dec(&g_live_vms);
     }
 
     detach_all_buffers(env, nvm);
@@ -216,6 +243,14 @@ static void node_vm_cleanup(napi_env env, node_vm_t *nvm)
     delete_ref_if_set(env, &nvm->pending_exc_ref);
 }
 
+static void node_vm_free(node_vm_t *nvm)
+{
+    if (!nvm)
+        return;
+    node_rwlock_destroy(&nvm->async_lock);
+    free(nvm);
+}
+
 static void node_vm_external_finalize(napi_env env, void *data, void *hint)
 {
     (void)hint;
@@ -223,7 +258,7 @@ static void node_vm_external_finalize(napi_env env, void *data, void *hint)
     if (!nvm)
         return;
     node_vm_cleanup(env, nvm);
-    free(nvm);
+    node_vm_free(nvm);
 }
 
 /* Capture any JS exception thrown inside a sync callback and ask the VM to stop */
@@ -278,11 +313,11 @@ static void host_notify(void *ud)
     node_vm_t *nvm = (node_vm_t *)ud;
     if (!nvm)
         return;
-    AcquireSRWLockShared(&nvm->async_lock);
+    node_rwlock_rdlock(&nvm->async_lock);
     if (!nvm->async_closing && nvm->async_handle) {
         uv_async_send(nvm->async_handle);
     }
-    ReleaseSRWLockShared(&nvm->async_lock);
+    node_rwlock_rdunlock(&nvm->async_lock);
 }
 
 static uint64_t host_clock_mono(void *ud)
@@ -741,7 +776,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
         return NULL;
     }
     nvm->env = env;
-    InitializeSRWLock(&nvm->async_lock);
+    node_rwlock_init(&nvm->async_lock);
 
     if (get_opt_fn_ref(env, opts, "onNotify", &nvm->notify_ref) != 0 ||
         get_opt_fn_ref(env, opts, "onConsoleWrite", &nvm->con_write_ref) != 0 ||
@@ -754,7 +789,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
         get_opt_fn_ref(env, opts, "onRandomGet", &nvm->random_get_ref) != 0) {
         free(kernel_path); free(initrd_path); free(cmdline);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "create: callback option must be a function");
         return NULL;
     }
@@ -766,7 +801,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
         napi_create_reference(env, req_ab, 1, &nvm->req_buf_ref) != napi_ok) {
         free(kernel_path); free(initrd_path); free(cmdline);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "create: failed to allocate reqBuffer");
         return NULL;
     }
@@ -778,7 +813,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
     if (napi_get_uv_event_loop(env, &loop) != napi_ok || !loop) {
         free(kernel_path); free(initrd_path); free(cmdline);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "create: napi_get_uv_event_loop failed");
         return NULL;
     }
@@ -787,7 +822,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
         free(ah);
         free(kernel_path); free(initrd_path); free(cmdline);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "create: uv_async_init failed");
         return NULL;
     }
@@ -832,20 +867,20 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
 
     if (!vm) {
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, err_buf[0] ? err_buf : "uk_create failed");
         return NULL;
     }
 
     nvm->vm = vm;
-    InterlockedIncrement(&g_live_vms);
+    node_a_inc(&g_live_vms);
 
     /* Retain main Arena for internal External ArrayBuffer */
     uint64_t sz = 0, rw = 0;
     uint8_t *base = uk_arena_retain(vm, &sz, &rw);
     if (!base) {
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "uk_arena_retain failed");
         return NULL;
     }
@@ -856,28 +891,28 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
     if (!tb) {
         uk_arena_release(base);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "out of memory allocating tracked_buf_t");
         return NULL;
     }
     tb->base = base;
     tb->is_slice = 0;
-    InterlockedIncrement(&g_live_bufs);
+    node_a_inc(&g_live_bufs);
 
     napi_value mem_ab = NULL;
     if (napi_create_external_arraybuffer(env, base, (size_t)sz, tracked_buf_finalize, tb, &mem_ab) != napi_ok) {
-        InterlockedDecrement(&g_live_bufs);
+        node_a_dec(&g_live_bufs);
         free(tb);
         uk_arena_release(base);
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "napi_create_external_arraybuffer failed");
         return NULL;
     }
     if (napi_create_reference(env, mem_ab, 0, &tb->weak_ref) != napi_ok) {
         /* mem_ab exists and will run tracked_buf_finalize; still fail create cleanly */
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "napi_create_reference failed");
         return NULL;
     }
@@ -887,7 +922,7 @@ static napi_value fn_create(napi_env env, napi_callback_info info)
     napi_value ext = NULL, out_obj = NULL, v_size = NULL, v_rw = NULL;
     if (napi_create_external(env, nvm, node_vm_external_finalize, NULL, &ext) != napi_ok) {
         node_vm_cleanup(env, nvm);
-        free(nvm);
+        node_vm_free(nvm);
         throw_err(env, "napi_create_external failed");
         return NULL;
     }
@@ -1017,7 +1052,7 @@ static napi_value fn_destroy(napi_env env, napi_callback_info info)
             if (nvm->vm && !nvm->destroy_deferred) {
                 nvm->destroy_deferred = 1;
                 uk_destroy(nvm->vm);
-                InterlockedDecrement(&g_live_vms);
+                node_a_dec(&g_live_vms);
             }
         } else {
             node_vm_cleanup(env, nvm);
@@ -1042,14 +1077,14 @@ static napi_value fn_set_ref(napi_env env, napi_callback_info info)
         throw_err(env, "setRef: invalid arguments");
         return NULL;
     }
-    AcquireSRWLockShared(&nvm->async_lock);
+    node_rwlock_rdlock(&nvm->async_lock);
     if (!nvm->async_closing && nvm->async_handle) {
         if (ref)
             uv_ref((uv_handle_t *)nvm->async_handle);
         else
             uv_unref((uv_handle_t *)nvm->async_handle);
     }
-    ReleaseSRWLockShared(&nvm->async_lock);
+    node_rwlock_rdunlock(&nvm->async_lock);
 
     napi_value undef = NULL;
     napi_get_undefined(env, &undef);
@@ -1134,11 +1169,11 @@ static napi_value fn_retain_rw_slice(napi_env env, napi_callback_info info)
     tb->slice_handle = handle;
     tb->base = ptr;
     tb->is_slice = 1;
-    InterlockedIncrement(&g_live_bufs);
+    node_a_inc(&g_live_bufs);
 
     napi_value ab = NULL;
     if (napi_create_external_arraybuffer(env, ptr, (size_t)len, tracked_buf_finalize, tb, &ab) != napi_ok) {
-        InterlockedDecrement(&g_live_bufs);
+        node_a_dec(&g_live_bufs);
         free(tb);
         uk_arena_release_handle(handle);
         throw_err(env, "retainRwSlice: napi_create_external_arraybuffer failed");
@@ -1269,8 +1304,8 @@ static napi_value fn_debug_stats(napi_env env, napi_callback_info info)
     napi_create_object(env, &out);
 
     napi_value v_vms = NULL, v_bufs = NULL, v_priv = NULL, v_ws = NULL;
-    napi_create_int32(env, (int32_t)InterlockedCompareExchange(&g_live_vms, 0, 0), &v_vms);
-    napi_create_int32(env, (int32_t)InterlockedCompareExchange(&g_live_bufs, 0, 0), &v_bufs);
+    napi_create_int32(env, node_a_load(&g_live_vms), &v_vms);
+    napi_create_int32(env, node_a_load(&g_live_bufs), &v_bufs);
 
     uint64_t priv_bytes = 0, ws_bytes = 0;
 #ifdef _WIN32
@@ -1280,6 +1315,23 @@ static napi_value fn_debug_stats(napi_env env, napi_callback_info info)
     if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
         priv_bytes = (uint64_t)pmc.PrivateUsage;
         ws_bytes = (uint64_t)pmc.WorkingSetSize;
+    }
+#elif defined(__linux__)
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp) {
+        char line[256];
+        uint64_t rss_anon_kb = 0, vm_rss_kb = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            unsigned long long val = 0;
+            if (strncmp(line, "RssAnon:", 8) == 0 && sscanf(line + 8, "%llu", &val) == 1) {
+                rss_anon_kb = (uint64_t)val;
+            } else if (strncmp(line, "VmRSS:", 6) == 0 && sscanf(line + 6, "%llu", &val) == 1) {
+                vm_rss_kb = (uint64_t)val;
+            }
+        }
+        fclose(fp);
+        ws_bytes = vm_rss_kb * 1024ULL;
+        priv_bytes = (rss_anon_kb > 0 ? rss_anon_kb : vm_rss_kb) * 1024ULL;
     }
 #endif
     napi_create_double(env, (double)priv_bytes, &v_priv);

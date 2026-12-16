@@ -11,7 +11,7 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -29,7 +29,8 @@
 # (the kernels' banners, kernel/tools/bundle.mjs --smp), and otherwise
 # leaves it out with a warning (run `smp` after `kernel`).
 #
-# `native` builds the x86_64 UP PIE and base.cpio for the Windows C host.
+# `native` builds the x86_64 UP PIE (`native/build/vmlinux.elf`) and `base.cpio`
+# for the Native C/Node/Go hosts; `native-smp` builds the SMP PIE (`vmlinux-smp.elf`).
 # On WSL use Linux storage for KSRC, Kbuild, Zig and guest staging.
 #
 # `stats` builds a profiling variant next to the normal outputs, which it

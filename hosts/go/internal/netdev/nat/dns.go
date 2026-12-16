@@ -63,7 +63,13 @@ func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, allowHo
 		return out, err == nil
 
 	case dns.TypeA:
-		ips, err := resolver.LookupIPAddr(ctx, name)
+		ips, err := resolver.LookupIP(ctx, "ip4", name)
+		if err != nil || len(ips) == 0 {
+			if fbIPs, ok := lookupIPv4Fallback(name); ok && len(fbIPs) > 0 {
+				ips = fbIPs
+				err = nil
+			}
+		}
 		if err != nil {
 			var dnsErr *net.DNSError
 			if ok := isNotFoundDNS(err, &dnsErr); ok {
@@ -72,8 +78,8 @@ func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, allowHo
 				resp.Rcode = dns.RcodeServerFailure
 			}
 		} else {
-			for _, ipAddr := range ips {
-				if ip4 := ipAddr.IP.To4(); ip4 != nil {
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil {
 					var a4 [4]byte
 					copy(a4[:], ip4)
 					if a4[0] == 127 && a4 != ([4]byte{127, 0, 0, 1}) && mapProxyIP != nil {

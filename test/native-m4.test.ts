@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
@@ -32,7 +32,9 @@ const kernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
 const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");
 const dataTemplatePath = path.join(rootDir, "vendor", "build", "disk", "kwdata.kwsparse.gz");
-const dllPath = path.join(rootDir, "native", "build", "win64", "Release", "libunkernel.dll");
+const libPath = process.platform === "win32"
+	? path.join(rootDir, "native", "build", "win64", "Release", "libunkernel.dll")
+	: path.join(rootDir, "native", "build", "unix", "Release", process.platform === "darwin" ? "libunkernel.dylib" : "libunkernel.so");
 
 /** Parse PE32+ import table directly (and cross-check with dumpbin when available). */
 function readPeImports(filePath: string): string[] {
@@ -79,14 +81,29 @@ function readPeImports(filePath: string): string[] {
 	return names;
 }
 
-function getWin32HandleCount(): number {
-	if (process.platform !== "win32") return 0;
-	const out = execFileSync(
-		"powershell",
-		["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`],
-		{ encoding: "utf8" },
-	);
-	return Number.parseInt(out.trim(), 10);
+function readElfNeeded(filePath: string): string[] {
+	const out = execFileSync("readelf", ["-d", filePath], { encoding: "utf8" });
+	const needed: string[] = [];
+	for (const line of out.split(/\r?\n/)) {
+		const m = /\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]/.exec(line);
+		if (m) needed.push(m[1]!);
+	}
+	return needed;
+}
+
+function getHandleCount(): number {
+	if (process.platform === "win32") {
+		const out = execFileSync(
+			"powershell",
+			["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).HandleCount`],
+			{ encoding: "utf8" },
+		);
+		return Number.parseInt(out.trim(), 10);
+	}
+	if (process.platform === "linux") {
+		return readdirSync("/proc/self/fd").length;
+	}
+	return 0;
 }
 
 async function settleGc(): Promise<void> {
@@ -96,16 +113,20 @@ async function settleGc(): Promise<void> {
 	}
 }
 
-test("M4: libunkernel.dll has zero WASM/V8/Node/libuv dependencies", () => {
-	assert.ok(existsSync(dllPath), `Missing ${dllPath}`);
-	const imports = readPeImports(dllPath);
-	assert.ok(imports.length > 0, "expected standard Win32/CRT imports");
+test("M4: libunkernel shared library has zero WASM/V8/Node/libuv dependencies", () => {
+	assert.ok(existsSync(libPath), `Missing ${libPath}`);
+	const imports = process.platform === "win32" ? readPeImports(libPath) : readElfNeeded(libPath);
+	assert.ok(imports.length > 0, "expected standard OS/CRT imports");
 	const forbidden = /node|v8|uv|libuv|wasm|binaryen|wasmtime|wasmer|napi/i;
 	const bad = imports.filter((name) => forbidden.test(name));
-	assert.deepEqual(bad, [], `Unexpected forbidden DLL dependencies: ${bad.join(", ")}`);
-	assert.ok(imports.some((n) => /^kernel32\.dll$/i.test(n)), "expected KERNEL32.dll");
-	assert.ok(imports.some((n) => /^bcrypt\.dll$/i.test(n)), "expected bcrypt.dll");
-	console.log(`M4 libunkernel.dll imports (${imports.length}): ${imports.join(", ")}`);
+	assert.deepEqual(bad, [], `Unexpected forbidden library dependencies: ${bad.join(", ")}`);
+	if (process.platform === "win32") {
+		assert.ok(imports.some((n) => /^kernel32\.dll$/i.test(n)), "expected KERNEL32.dll");
+		assert.ok(imports.some((n) => /^bcrypt\.dll$/i.test(n)), "expected bcrypt.dll");
+	} else if (process.platform === "linux") {
+		assert.ok(imports.some((n) => /^libc\.so\./i.test(n)), "expected libc.so.*");
+	}
+	console.log(`M4 ${path.basename(libPath)} imports (${imports.length}): ${imports.join(", ")}`);
 });
 
 test("M4: 6 concurrent Native instances in one process (Alpine+Net+9P, FileDisk+sync, vsock+exec)", async (t) => {
@@ -268,12 +289,12 @@ test("M4: sustained multi-instance soak (12 rounds x 4 concurrent = 48 VMs) has 
 		assert.equal(st.liveBuffers, 0, `round ${round}: liveBuffers=${st.liveBuffers}`);
 		if (round === WARMUP_ROUNDS) {
 			basePrivate = st.privateBytes;
-			baseHandles = getWin32HandleCount();
+			baseHandles = getHandleCount();
 		}
 	}
 
 	const endStats = addon.debugStats();
-	const endHandles = getWin32HandleCount();
+	const endHandles = getHandleCount();
 	const deltaMiB = (endStats.privateBytes - basePrivate) / (1024 * 1024);
 	const deltaHandles = endHandles - baseHandles;
 	const totalSec = (performance.now() - t0) / 1000;

@@ -1,14 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 /*
- * Diagnostic-only Windows Vectored Exception Handler (VEH).
- * Prints exact ELF offset when an exception originates inside an active
+ * Diagnostic-only crash handler (Windows VEH / Linux SIGSEGV+SIGBUS chaining handler).
+ * Prints exact ELF offset when an exception/signal originates inside an active
  * VM Arena so llvm-symbolizer can map it back to vmlinux.elf source lines.
  * Never attempts unsafe arbitrary exception recovery.
  */
-#include "internal.h"
+#ifndef _WIN32
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
 
-static INIT_ONCE g_veh_once = INIT_ONCE_STATIC_INIT;
+#include "internal.h"
 
 static char *append_str(char *p, const char *s)
 {
@@ -32,6 +39,10 @@ static char *append_hex64(char *p, uint64_t v)
     }
     return p;
 }
+
+#ifdef _WIN32
+
+static INIT_ONCE g_veh_once = INIT_ONCE_STATIC_INIT;
 
 static LONG CALLBACK uk_veh_handler(PEXCEPTION_POINTERS ep)
 {
@@ -82,3 +93,92 @@ void uk_veh_ensure_installed(void)
 {
     InitOnceExecuteOnce(&g_veh_once, veh_init_cb, NULL, NULL);
 }
+
+#else /* POSIX / Linux */
+
+static pthread_once_t   g_sig_once = PTHREAD_ONCE_INIT;
+static struct sigaction g_prev_sigsegv;
+static struct sigaction g_prev_sigbus;
+
+static void uk_chain_prev(int sig, siginfo_t *info, void *uctx, const struct sigaction *prev)
+{
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, uctx);
+        return;
+    }
+    if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+        prev->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void uk_sig_handler(int sig, siginfo_t *info, void *uctx)
+{
+    const struct sigaction *prev = (sig == SIGBUS) ? &g_prev_sigbus : &g_prev_sigsegv;
+    uint64_t rip = 0;
+#if defined(__linux__) && defined(__x86_64__)
+    if (uctx) {
+        const ucontext_t *uc = (const ucontext_t *)uctx;
+        rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+    }
+#endif
+
+    uint64_t arena_base = 0;
+    uint64_t elf_offset = 0;
+    if (!rip || !uk_arena_find_by_rip(rip, &arena_base, &elf_offset)) {
+        uk_chain_prev(sig, info, uctx, prev);
+        return;
+    }
+
+    char buf[320];
+    char *p = buf;
+    p = append_str(p, "[libunkernel SIG] signal=");
+    p = append_hex64(p, (uint64_t)(unsigned int)sig);
+    p = append_str(p, " rip=");
+    p = append_hex64(p, rip);
+    p = append_str(p, " arena_base=");
+    p = append_hex64(p, arena_base);
+    p = append_str(p, " elf_offset=");
+    p = append_hex64(p, elf_offset);
+    if (info) {
+        p = append_str(p, " fault_addr=");
+        p = append_hex64(p, (uint64_t)(uintptr_t)info->si_addr);
+    }
+    p = append_str(p, "\n");
+
+    ssize_t ignored = write(STDERR_FILENO, buf, (size_t)(p - buf));
+    (void)ignored;
+
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void sig_init_cb(void)
+{
+    if (getenv("UNKERNEL_NO_SIGNAL_HANDLER") != NULL)
+        return;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = uk_sig_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+
+    sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
+    sigaction(SIGBUS, &sa, &g_prev_sigbus);
+}
+
+void uk_veh_ensure_installed(void)
+{
+    pthread_once(&g_sig_once, sig_init_cb);
+}
+
+#endif

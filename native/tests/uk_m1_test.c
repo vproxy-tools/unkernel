@@ -1,8 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 #include "unkernel.h"
+
+#ifdef _WIN32
 #include <windows.h>
 #include <conio.h>
+#else
+#include <sys/select.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
 #include <stdio.h>
 #include <string.h>
 
@@ -16,17 +24,69 @@ static struct {
     const char *input;
 } console;
 
+#ifdef _WIN32
+static uint64_t monotonic_ms(void)
+{
+    return (uint64_t)GetTickCount64();
+}
+
+static void sleep_ms(uint32_t ms)
+{
+    Sleep(ms);
+}
+
+static int stdin_has_byte(void)
+{
+    return _kbhit();
+}
+
+static int stdin_read_byte(void)
+{
+    return _getch();
+}
+#else
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void sleep_ms(uint32_t ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000U);
+    ts.tv_nsec = (long)((ms % 1000U) * 1000000U);
+    nanosleep(&ts, NULL);
+}
+
+static int stdin_has_byte(void)
+{
+    fd_set rfds;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    return select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv) > 0;
+}
+
+static int stdin_read_byte(void)
+{
+    unsigned char ch = 0;
+    return (read(STDIN_FILENO, &ch, 1) == 1) ? (int)ch : -1;
+}
+#endif
+
 static int64_t output(void *ud, uint64_t src, uint64_t len)
 {
     (void)ud;
     if (src < 65536 || src > console.size || len > console.size - src)
         return -14;
     const uint8_t *p = console.arena + src;
-    fwrite(p, 1, len, stdout);
+    fwrite(p, 1, (size_t)len, stdout);
     fflush(stdout);
     if (len < sizeof(console.log) - console.used) {
-        memcpy(console.log + console.used, p, len);
-        console.used += len;
+        memcpy(console.log + console.used, p, (size_t)len);
+        console.used += (size_t)len;
     }
     return (int64_t)len;
 }
@@ -43,12 +103,16 @@ static int64_t input(void *ud, uint64_t dst, uint64_t len)
         return -14;
     size_t n = 0;
     while (n < len) {
-        if (console.input && *console.input)
+        if (console.input && *console.input) {
             console.arena[dst + n++] = (uint8_t)*console.input++;
-        else if (!console.input && _kbhit())
-            console.arena[dst + n++] = (uint8_t)_getch();
-        else
+        } else if (!console.input && stdin_has_byte()) {
+            int ch = stdin_read_byte();
+            if (ch < 0)
+                break;
+            console.arena[dst + n++] = (uint8_t)ch;
+        } else {
             break;
+        }
     }
     return (int64_t)n;
 }
@@ -84,7 +148,7 @@ int main(int argc, char **argv)
     console.arena = uk_arena_retain(vm, &console.size, &console.rw);
     printf("arena=%p\n", (void *)console.arena);
     console.input = interactive ? NULL : "";
-    ULONGLONG start = GetTickCount64();
+    uint64_t start = monotonic_ms();
     int sent = 0, ok = 0;
     for (;;) {
         uk_exit_t event = uk_resume(vm);
@@ -102,18 +166,18 @@ int main(int argc, char **argv)
         }
         if (event.kind != UK_EXIT_IDLE && event.kind != UK_EXIT_YIELD)
             break;
-        if (!interactive && GetTickCount64() - start > 60000)
+        if (!interactive && monotonic_ms() - start > 60000)
             break;
         if (!interactive && !abi && !sent && strstr(console.log, " # ")) {
             console.input = "uname -a; echo m1_pipe | tr a-z A-Z; "
                             "/bin/sh -c 'echo child=$((6*7))'; poweroff\n";
             sent = 1;
         }
-        if ((interactive && _kbhit()) || (console.input && *console.input))
+        if ((interactive && stdin_has_byte()) || (console.input && *console.input))
             uk_raise_irq_mask(vm, CONSOLE_IRQ);
         else if (event.kind == UK_EXIT_IDLE && event.timeout_ns)
-            Sleep(event.timeout_ns < 0 || event.timeout_ns > 10000000 ? 10 :
-                  (DWORD)((event.timeout_ns + 999999) / 1000000));
+            sleep_ms(event.timeout_ns < 0 || event.timeout_ns > 10000000 ? 10U :
+                     (uint32_t)((event.timeout_ns + 999999) / 1000000));
     }
     uk_destroy(vm);
     uk_arena_release(console.arena);

@@ -1,17 +1,32 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
+#ifndef _WIN32
+#define _GNU_SOURCE
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
 #include "internal.h"
 
+#ifdef _WIN32
 #include <bcrypt.h>
+#endif
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define UK_KW_IPI_STOP_BIT    (1U << 26)
-#define UK_SEC_CON_MAX_BYTES  (512U * 1024U)
+#define UK_KW_IPI_STOP_BIT     (1U << 26)
+#define UK_SEC_CON_MAX_BYTES   (512U * 1024U)
 #define UK_SEC_PANIC_MAX_BYTES (64U * 1024U)
 
+#ifdef _WIN32
 static LARGE_INTEGER g_qpc_freq;
 static INIT_ONCE     g_qpc_once = INIT_ONCE_STATIC_INIT;
 
@@ -63,6 +78,71 @@ static int32_t native_random_get(uk_arena_t *arena, uint64_t dst_gpa, uint64_t l
     return 0;
 }
 
+static void uk_futex_wake_all(void *addr)
+{
+    WakeByAddressAll((PVOID)addr);
+}
+
+static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
+{
+    DWORD ms = (DWORD)((timeout_ns + 999999ULL) / 1000000ULL);
+    if (ms == 0)
+        ms = 1;
+    WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), ms);
+}
+#else
+static uint64_t native_clock_monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t native_clock_realtime_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int32_t native_random_get(uk_arena_t *arena, uint64_t dst_gpa, uint64_t len)
+{
+    if (len == 0)
+        return 0;
+    if (dst_gpa < arena->rw_start || dst_gpa > arena->size || len > arena->size - dst_gpa)
+        return -14; /* -EFAULT */
+    uint64_t done = 0;
+    while (done < len) {
+        size_t chunk = (len - done > 0x10000000ULL) ? 0x10000000U : (size_t)(len - done);
+        ssize_t n = getrandom(arena->base + dst_gpa + done, chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -5; /* -EIO */
+        }
+        if (n == 0)
+            return -5;
+        done += (uint64_t)n;
+    }
+    return 0;
+}
+
+static void uk_futex_wake_all(void *addr)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
+{
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(timeout_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+}
+#endif
+
 void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...)
 {
     if (!buf || cap == 0)
@@ -92,7 +172,7 @@ static int validate_req_ptr(const uk_arena_t *a, uint64_t req_va)
     return 1;
 }
 
-/* Kick all secondary CPUs out of user loops and WaitOnAddress blocks (non-blocking). */
+/* Kick all secondary CPUs out of user loops and futex waits (non-blocking). */
 static void vm_kick_secondaries(uk_vm_t *vm)
 {
     uk_arena_t *a = vm->arena;
@@ -103,37 +183,44 @@ static void vm_kick_secondaries(uk_vm_t *vm)
         uk_vcpu_t *vc = &vm->vcpus[i];
         uint64_t gpa = vc->irq_word_gpa;
         if (gpa && validate_rw_range(a, gpa, sizeof(uint32_t))) {
-            volatile LONG *word = (volatile LONG *)(a->base + gpa);
-            InterlockedOr(word, (LONG)UK_KW_IPI_STOP_BIT);
-            WakeByAddressAll((PVOID)word);
+            void *word = a->base + gpa;
+            uk_a_or_u32(word, UK_KW_IPI_STOP_BIT);
+            uk_futex_wake_all(word);
         }
-        PVOID wa = InterlockedCompareExchangePointer((PVOID volatile *)&vc->wait_addr, NULL, NULL);
+        void *wa = uk_a_load_ptr(&vc->wait_addr);
         if (wa)
-            WakeByAddressAll(wa);
+            uk_futex_wake_all(wa);
     }
 
-    /* Also wake CPU 0 if it is blocked in WaitOnAddress */
-    PVOID wa0 = InterlockedCompareExchangePointer((PVOID volatile *)&vm->vcpus[0].wait_addr, NULL, NULL);
+    /* Also wake CPU 0 if it is blocked in futex wait */
+    void *wa0 = uk_a_load_ptr(&vm->vcpus[0].wait_addr);
     if (wa0)
-        WakeByAddressAll(wa0);
+        uk_futex_wake_all(wa0);
     if (vm->host_irqs_gpa && validate_rw_range(a, vm->host_irqs_gpa, sizeof(uint32_t))) {
-        WakeByAddressAll((PVOID)(a->base + vm->host_irqs_gpa));
+        uk_futex_wake_all(a->base + vm->host_irqs_gpa);
     }
 }
 
 /* Stop and join every secondary CPU thread (idempotent, must not be called from a secondary). */
 static void vm_stop_secondaries(uk_vm_t *vm)
 {
-    InterlockedExchange(&vm->stop_requested, 1);
+    uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
 
     for (uint32_t i = 1; i < UK_MAX_CPUS; i++) {
-        HANDLE h = (HANDLE)InterlockedExchangePointer((PVOID volatile *)&vm->vcpus[i].thread, NULL);
-        if (h) {
-            /* Re-kick in case a thread entered WaitOnAddress right before stop_requested */
+        if (uk_a_xchg_i32(&vm->vcpus[i].thread_active, 0) != 0) {
+            /* Re-kick in case a thread entered futex wait right before stop_requested */
             vm_kick_secondaries(vm);
-            WaitForSingleObject(h, INFINITE);
-            CloseHandle(h);
+#ifdef _WIN32
+            HANDLE h = vm->vcpus[i].thread;
+            vm->vcpus[i].thread = NULL;
+            if (h) {
+                WaitForSingleObject(h, INFINITE);
+                CloseHandle(h);
+            }
+#else
+            pthread_join(vm->vcpus[i].thread, NULL);
+#endif
         }
     }
 }
@@ -144,7 +231,7 @@ static void sec_io_append(uk_vm_t *vm, uint8_t **bufp, size_t *lenp, size_t *cap
 {
     if (n == 0)
         return;
-    AcquireSRWLockExclusive(&vm->sec_io_lock);
+    uk_mutex_lock(&vm->sec_io_lock);
     size_t cur = *lenp;
     size_t avail = (cur < max_bytes) ? (max_bytes - cur) : 0;
     size_t take = (n < avail) ? n : avail;
@@ -169,7 +256,7 @@ static void sec_io_append(uk_vm_t *vm, uint8_t **bufp, size_t *lenp, size_t *cap
             *lenp = cur + take;
         }
     }
-    ReleaseSRWLockExclusive(&vm->sec_io_lock);
+    uk_mutex_unlock(&vm->sec_io_lock);
 }
 
 /* Drain buffered secondary CPU console & panic output on CPU 0's Central Stack. */
@@ -186,7 +273,7 @@ static void vm_flush_sec_io(uk_vm_t *vm)
     if (ops->console_write) {
         for (;;) {
             size_t take = 0;
-            AcquireSRWLockExclusive(&vm->sec_io_lock);
+            uk_mutex_lock(&vm->sec_io_lock);
             if (vm->sec_con_len > 0) {
                 take = vm->sec_con_len;
                 if (take > (size_t)vm->host_stage_size)
@@ -197,13 +284,13 @@ static void vm_flush_sec_io(uk_vm_t *vm)
                 }
                 vm->sec_con_len -= take;
             }
-            ReleaseSRWLockExclusive(&vm->sec_io_lock);
+            uk_mutex_unlock(&vm->sec_io_lock);
 
             if (take == 0)
                 break;
-            InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+            uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
             ops->console_write(ops->user_data, vm->host_stage_gpa, (uint64_t)take);
-            InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+            uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
         }
     }
 
@@ -211,7 +298,7 @@ static void vm_flush_sec_io(uk_vm_t *vm)
     if (ops->panic_write) {
         for (;;) {
             size_t take = 0;
-            AcquireSRWLockExclusive(&vm->sec_io_lock);
+            uk_mutex_lock(&vm->sec_io_lock);
             if (vm->sec_panic_len > 0) {
                 take = vm->sec_panic_len;
                 if (take > (size_t)vm->host_stage_size)
@@ -222,13 +309,13 @@ static void vm_flush_sec_io(uk_vm_t *vm)
                 }
                 vm->sec_panic_len -= take;
             }
-            ReleaseSRWLockExclusive(&vm->sec_io_lock);
+            uk_mutex_unlock(&vm->sec_io_lock);
 
             if (take == 0)
                 break;
-            InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+            uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
             ops->panic_write(ops->user_data, vm->host_stage_gpa, (uint64_t)take);
-            InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+            uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
         }
     }
 }
@@ -245,39 +332,34 @@ static int64_t vm_handle_futex_wait(uk_vm_t *vm, uk_vcpu_t *vc, const struct uk_
     if (timeout_ns == 0)
         return 0;
 
-    volatile LONG *addr = (volatile LONG *)(a->base + word_gpa);
-    InterlockedExchangePointer((PVOID volatile *)&vc->wait_addr, (PVOID)addr);
+    void *addr = a->base + word_gpa;
+    uk_a_xchg_ptr(&vc->wait_addr, addr);
 
+    const uint64_t max_slice_ns = 50000000ULL; /* 50 ms */
     if (timeout_ns < 0) {
-        while (InterlockedCompareExchange(&vm->stop_requested, 0, 0) == 0 &&
-               (uint32_t)ReadAcquire(addr) == expected) {
-            WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), 50);
+        while (uk_a_load_i32(&vm->stop_requested) == 0 &&
+               uk_a_load_acq_u32(addr) == expected) {
+            uk_futex_wait_ns(addr, expected, max_slice_ns);
         }
-    } else if (timeout_ns <= 50000000LL) {
-        DWORD ms = (DWORD)(((uint64_t)timeout_ns + 999999ULL) / 1000000ULL);
-        if (ms == 0)
-            ms = 1;
-        if (InterlockedCompareExchange(&vm->stop_requested, 0, 0) == 0 &&
-            (uint32_t)ReadAcquire(addr) == expected) {
-            WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), ms);
+    } else if ((uint64_t)timeout_ns <= max_slice_ns) {
+        if (uk_a_load_i32(&vm->stop_requested) == 0 &&
+            uk_a_load_acq_u32(addr) == expected) {
+            uk_futex_wait_ns(addr, expected, (uint64_t)timeout_ns);
         }
     } else {
         uint64_t deadline = native_clock_monotonic_ns() + (uint64_t)timeout_ns;
-        while (InterlockedCompareExchange(&vm->stop_requested, 0, 0) == 0 &&
-               (uint32_t)ReadAcquire(addr) == expected) {
+        while (uk_a_load_i32(&vm->stop_requested) == 0 &&
+               uk_a_load_acq_u32(addr) == expected) {
             uint64_t now = native_clock_monotonic_ns();
             if (now >= deadline)
                 break;
             uint64_t rem_ns = deadline - now;
-            uint64_t rem_ms = (rem_ns + 999999ULL) / 1000000ULL;
-            DWORD slice = (rem_ms > 50ULL) ? 50U : (DWORD)rem_ms;
-            if (slice == 0)
-                slice = 1;
-            WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), slice);
+            uint64_t slice = (rem_ns > max_slice_ns) ? max_slice_ns : rem_ns;
+            uk_futex_wait_ns(addr, expected, slice);
         }
     }
 
-    InterlockedExchangePointer((PVOID volatile *)&vc->wait_addr, NULL);
+    uk_a_xchg_ptr(&vc->wait_addr, NULL);
     return 0;
 }
 
@@ -289,7 +371,7 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
     if ((word_gpa & 3ULL) != 0 || !validate_rw_range(a, word_gpa, sizeof(uint32_t)))
         return -14; /* -EFAULT */
 
-    WakeByAddressAll((PVOID)(a->base + word_gpa));
+    uk_futex_wake_all(a->base + word_gpa);
     if (word_gpa == vm->host_irqs_gpa && vm->ops.notify)
         vm->ops.notify(vm->ops.user_data);
     return 0;
@@ -297,27 +379,26 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
 
 static void sec_signal_halt(uk_vm_t *vm, int32_t code)
 {
-    LONG64 state = (1LL << 32) | (LONG64)(uint32_t)code;
-    InterlockedCompareExchange64(&vm->sec_halt_state, state, 0);
-    InterlockedExchange(&vm->stop_requested, 1);
+    int64_t state = (1LL << 32) | (int64_t)(uint32_t)code;
+    uk_a_cas_i64(&vm->sec_halt_state, 0, state);
+    uk_a_xchg_i32(&vm->stop_requested, 1);
     if (vm->host_irqs_gpa && validate_rw_range(vm->arena, vm->host_irqs_gpa, sizeof(uint32_t))) {
-        volatile LONG *w0 = (volatile LONG *)(vm->arena->base + vm->host_irqs_gpa);
-        InterlockedOr(w0, (LONG)UK_KW_IPI_STOP_BIT);
-        WakeByAddressAll((PVOID)w0);
+        void *w0 = vm->arena->base + vm->host_irqs_gpa;
+        uk_a_or_u32(w0, UK_KW_IPI_STOP_BIT);
+        uk_futex_wake_all(w0);
     }
     vm_kick_secondaries(vm);
     if (vm->ops.notify)
         vm->ops.notify(vm->ops.user_data);
 }
 
-static DWORD WINAPI secondary_cpu_main(LPVOID param)
+static void secondary_cpu_run(uk_vcpu_t *vc)
 {
-    uk_vcpu_t *vc = (uk_vcpu_t *)param;
     uk_vm_t *vm = vc->vm;
     uk_arena_t *a = vm->arena;
 
     for (;;) {
-        if (InterlockedCompareExchange(&vm->stop_requested, 0, 0) != 0)
+        if (uk_a_load_i32(&vm->stop_requested) != 0)
             break;
 
         vc->ctx.active_req = 0;
@@ -381,7 +462,7 @@ static DWORD WINAPI secondary_cpu_main(LPVOID param)
         }
 
         case UK_YIELD_SLICE:
-            /* Secondary CPU runs on its own OS thread without a JS event loop. */
+            /* Secondary CPU runs on its own OS thread without a host event loop. */
             req->basic.ret = 0;
             vc->ctx.yield_ret = 0;
             continue;
@@ -412,9 +493,22 @@ static DWORD WINAPI secondary_cpu_main(LPVOID param)
     }
 
 done:
-    InterlockedExchange(&vc->running, 0);
+    uk_a_xchg_i32(&vc->running, 0);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI secondary_cpu_main(LPVOID param)
+{
+    secondary_cpu_run((uk_vcpu_t *)param);
     return 0;
 }
+#else
+static void *secondary_cpu_main(void *param)
+{
+    secondary_cpu_run((uk_vcpu_t *)param);
+    return NULL;
+}
+#endif
 
 static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
 {
@@ -440,7 +534,7 @@ static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
         return -14; /* -EFAULT */
 
     uk_vcpu_t *vc = &vm->vcpus[arg.cpu];
-    if (vc->thread != NULL)
+    if (uk_a_load_i32(&vc->thread_active) != 0)
         return -16; /* -EBUSY */
 
     memset(vc, 0, sizeof(*vc));
@@ -457,18 +551,27 @@ static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
     uint64_t vcpu_ptr = (uint64_t)(uintptr_t)&vc->ctx;
     memcpy(a->base + arg.vcpu_slot_gpa, &vcpu_ptr, sizeof(vcpu_ptr));
 
+#ifdef _WIN32
     HANDLE h = CreateThread(NULL, 0, secondary_cpu_main, vc, 0, NULL);
     if (!h) {
         vc->running = 0;
         return -12; /* -ENOMEM */
     }
     vc->thread = h;
+#else
+    if (pthread_create(&vc->thread, NULL, secondary_cpu_main, vc) != 0) {
+        vc->running = 0;
+        return -12; /* -ENOMEM */
+    }
+#endif
+    uk_a_xchg_i32(&vc->thread_active, 1);
     return 0;
 }
 
 static void vm_finalize_free(uk_vm_t *vm)
 {
     vm_stop_secondaries(vm);
+    uk_mutex_destroy(&vm->sec_io_lock);
     free(vm->sec_con_buf);
     free(vm->sec_panic_buf);
     vm->sec_con_buf = NULL;
@@ -508,7 +611,7 @@ UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_ca
         return NULL;
     }
 
-    InitializeSRWLock(&vm->sec_io_lock);
+    uk_mutex_init(&vm->sec_io_lock);
     vm->nr_cpus = nr_cpus;
     vm->vcpus[0].vm = vm;
     vm->vcpus[0].cpu_id = 0;
@@ -519,6 +622,7 @@ UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_ca
     uk_elf_loaded_t loaded;
     memset(&loaded, 0, sizeof(loaded));
     if (uk_elf_load(cfg, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0) {
+        uk_mutex_destroy(&vm->sec_io_lock);
         free(vm);
         return NULL;
     }
@@ -537,7 +641,7 @@ UK_API void uk_request_stop(uk_vm_t *vm)
 {
     if (!vm)
         return;
-    InterlockedExchange(&vm->stop_requested, 1);
+    uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
     if (vm->ops.notify)
         vm->ops.notify(vm->ops.user_data);
@@ -547,13 +651,13 @@ UK_API void uk_destroy(uk_vm_t *vm)
 {
     if (!vm)
         return;
-    InterlockedExchange(&vm->stop_requested, 1);
+    uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
 
     for (;;) {
-        LONG cur = InterlockedCompareExchange(&vm->state, 0, 0);
+        int32_t cur = uk_a_load_i32(&vm->state);
         if (cur == UK_STATE_IDLE || cur == UK_STATE_HALTED) {
-            if (InterlockedCompareExchange(&vm->state, UK_STATE_DESTROYING, cur) == cur) {
+            if (uk_a_cas_i32(&vm->state, cur, UK_STATE_DESTROYING) == cur) {
                 vm_finalize_free(vm);
                 return;
             }
@@ -561,7 +665,7 @@ UK_API void uk_destroy(uk_vm_t *vm)
         }
         if (cur == UK_STATE_RUNNING || cur == UK_STATE_IN_CALLBACK) {
             /* Deferred until uk_resume() unwinds back to host */
-            InterlockedExchange(&vm->destroy_deferred, 1);
+            uk_a_xchg_i32(&vm->destroy_deferred, 1);
             return;
         }
         /* Already destroying */
@@ -631,9 +735,9 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask)
         return;
     if (vm->host_irqs_gpa >= vm->arena->rw_start &&
         vm->host_irqs_gpa + sizeof(uint32_t) <= vm->arena->size) {
-        volatile LONG *word = (volatile LONG *)(vm->arena->base + vm->host_irqs_gpa);
-        InterlockedOr(word, (LONG)irq_mask);
-        WakeByAddressAll((PVOID)word);
+        void *word = vm->arena->base + vm->host_irqs_gpa;
+        uk_a_or_u32(word, irq_mask);
+        uk_futex_wake_all(word);
     }
     if (vm->ops.notify)
         vm->ops.notify(vm->ops.user_data);
@@ -644,7 +748,7 @@ UK_API uint16_t uk_atomic_load_u16(uk_vm_t *vm, uint64_t gpa)
     if (!vm || !vm->arena || (gpa & 1ULL) != 0 ||
         !validate_rw_range(vm->arena, gpa, sizeof(uint16_t)))
         return 0;
-    return (uint16_t)ReadAcquire16((volatile SHORT *)(vm->arena->base + gpa));
+    return uk_a_load_acq_u16(vm->arena->base + gpa);
 }
 
 UK_API void uk_atomic_store_u16(uk_vm_t *vm, uint64_t gpa, uint16_t val)
@@ -652,7 +756,7 @@ UK_API void uk_atomic_store_u16(uk_vm_t *vm, uint64_t gpa, uint16_t val)
     if (!vm || !vm->arena || (gpa & 1ULL) != 0 ||
         !validate_rw_range(vm->arena, gpa, sizeof(uint16_t)))
         return;
-    WriteRelease16((volatile SHORT *)(vm->arena->base + gpa), (SHORT)val);
+    uk_a_store_rel_u16(vm->arena->base + gpa, val);
 }
 
 UK_API uint32_t uk_atomic_load_u32(uk_vm_t *vm, uint64_t gpa)
@@ -660,7 +764,7 @@ UK_API uint32_t uk_atomic_load_u32(uk_vm_t *vm, uint64_t gpa)
     if (!vm || !vm->arena || (gpa & 3ULL) != 0 ||
         !validate_rw_range(vm->arena, gpa, sizeof(uint32_t)))
         return 0;
-    return (uint32_t)ReadAcquire((volatile LONG *)(vm->arena->base + gpa));
+    return uk_a_load_acq_u32(vm->arena->base + gpa);
 }
 
 UK_API void uk_atomic_store_u32(uk_vm_t *vm, uint64_t gpa, uint32_t val)
@@ -668,7 +772,7 @@ UK_API void uk_atomic_store_u32(uk_vm_t *vm, uint64_t gpa, uint32_t val)
     if (!vm || !vm->arena || (gpa & 3ULL) != 0 ||
         !validate_rw_range(vm->arena, gpa, sizeof(uint32_t)))
         return;
-    WriteRelease((volatile LONG *)(vm->arena->base + gpa), (LONG)val);
+    uk_a_store_rel_u32(vm->arena->base + gpa, val);
 }
 
 UK_API uint32_t uk_atomic_and_u32(uk_vm_t *vm, uint64_t gpa, uint32_t mask)
@@ -676,7 +780,7 @@ UK_API uint32_t uk_atomic_and_u32(uk_vm_t *vm, uint64_t gpa, uint32_t mask)
     if (!vm || !vm->arena || (gpa & 3ULL) != 0 ||
         !validate_rw_range(vm->arena, gpa, sizeof(uint32_t)))
         return 0;
-    return (uint32_t)InterlockedAnd((volatile LONG *)(vm->arena->base + gpa), (LONG)mask);
+    return uk_a_and_u32(vm->arena->base + gpa, mask);
 }
 
 UK_API uk_exit_t uk_resume(uk_vm_t *vm)
@@ -685,7 +789,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
     if (!vm || !vm->arena)
         return out;
 
-    LONG prev = InterlockedCompareExchange(&vm->state, UK_STATE_RUNNING, UK_STATE_IDLE);
+    int32_t prev = uk_a_cas_i32(&vm->state, UK_STATE_IDLE, UK_STATE_RUNNING);
     if (prev != UK_STATE_IDLE) {
         if (prev == UK_STATE_IN_CALLBACK || prev == UK_STATE_RUNNING) {
             out.kind = UK_EXIT_BUSY;
@@ -709,7 +813,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
     vm_flush_sec_io(vm);
 
     for (;;) {
-        LONG64 sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+        int64_t sh = uk_a_load_i64(&vm->sec_halt_state);
         if (sh != 0) {
             vm_flush_sec_io(vm);
             out.kind = UK_EXIT_HALT;
@@ -718,8 +822,8 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             halted = 1;
             break;
         }
-        if (InterlockedCompareExchange(&vm->stop_requested, 0, 0) != 0) {
-            sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+        if (uk_a_load_i32(&vm->stop_requested) != 0) {
+            sh = uk_a_load_i64(&vm->sec_halt_state);
             if (sh != 0) {
                 vm_flush_sec_io(vm);
                 out.kind = UK_EXIT_HALT;
@@ -772,9 +876,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CLOCK_MONO: {
             uint64_t ns;
             if (ops->clock_monotonic) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ns = ops->clock_monotonic(ops->user_data);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 ns = native_clock_monotonic_ns();
             }
@@ -786,9 +890,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CLOCK_REAL: {
             uint64_t ns;
             if (ops->clock_realtime) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ns = ops->clock_realtime(ops->user_data);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 ns = native_clock_realtime_ns();
             }
@@ -800,9 +904,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_RANDOM: {
             int32_t r;
             if (ops->random_get) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->random_get(ops->user_data, req->basic.a0, req->basic.a1);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 r = native_random_get(a, req->basic.a0, req->basic.a1);
             }
@@ -815,9 +919,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             vm_flush_sec_io(vm);
             int64_t r = (int64_t)req->basic.a1;
             if (ops->console_write) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->console_write(ops->user_data, req->basic.a0, req->basic.a1);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = r;
             cpu0->ctx.yield_ret = r;
@@ -827,9 +931,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CON_READ: {
             int64_t r = 0;
             if (ops->console_read) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->console_read(ops->user_data, req->basic.a0, req->basic.a1);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = r;
             cpu0->ctx.yield_ret = r;
@@ -839,9 +943,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CON_SIZE: {
             uint32_t sz = (24U << 16) | 80U;
             if (ops->console_size) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 sz = ops->console_size(ops->user_data);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = (int64_t)sz;
             cpu0->ctx.yield_ret = (int64_t)sz;
@@ -851,9 +955,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_PANIC_MSG: {
             vm_flush_sec_io(vm);
             if (ops->panic_write) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ops->panic_write(ops->user_data, req->basic.a0, req->basic.a1);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = 0;
             cpu0->ctx.yield_ret = 0;
@@ -863,9 +967,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_DEVICE: {
             int32_t rc = -19; /* -ENODEV */
             if (ops->device_call) {
-                InterlockedExchange(&vm->state, UK_STATE_IN_CALLBACK);
+                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 rc = ops->device_call(ops->user_data, &req->device);
-                InterlockedExchange(&vm->state, UK_STATE_RUNNING);
+                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 req->device.result = -19;
             }
@@ -899,7 +1003,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             /* Fast re-entry if a secondary CPU or host set an IRQ bit right before idle */
             if (vm->nr_cpus > 1U &&
                 vm->host_irqs_gpa && validate_rw_range(a, vm->host_irqs_gpa, sizeof(uint32_t)) &&
-                ReadAcquire((volatile LONG *)(a->base + vm->host_irqs_gpa)) != 0) {
+                uk_a_load_acq_u32(a->base + vm->host_irqs_gpa) != 0) {
                 req->basic.ret = 0;
                 cpu0->ctx.yield_ret = 0;
                 continue;
@@ -943,7 +1047,7 @@ leave:
         vm_stop_secondaries(vm);
         vm_flush_sec_io(vm);
         if (!cpu0_halted) {
-            LONG64 sh = InterlockedCompareExchange64(&vm->sec_halt_state, 0, 0);
+            int64_t sh = uk_a_load_i64(&vm->sec_halt_state);
             if (sh != 0) {
                 out.kind = UK_EXIT_HALT;
                 out.exit_code = (int32_t)(uint32_t)sh;
@@ -951,11 +1055,11 @@ leave:
             }
         }
     }
-    if (InterlockedCompareExchange(&vm->destroy_deferred, 0, 0) != 0) {
-        InterlockedExchange(&vm->state, UK_STATE_DESTROYING);
+    if (uk_a_load_i32(&vm->destroy_deferred) != 0) {
+        uk_a_xchg_i32(&vm->state, UK_STATE_DESTROYING);
         vm_finalize_free(vm);
     } else {
-        InterlockedExchange(&vm->state, halted ? UK_STATE_HALTED : UK_STATE_IDLE);
+        uk_a_xchg_i32(&vm->state, halted ? UK_STATE_HALTED : UK_STATE_IDLE);
     }
     return out;
 }

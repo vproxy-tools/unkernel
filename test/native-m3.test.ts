@@ -189,14 +189,77 @@ async function detectWsl2Distro(): Promise<string | null> {
 }
 
 test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", async (t) => {
-	const wslDistro = await detectWsl2Distro();
-	if (!wslDistro) {
-		t.skip("no WSL2 distro found; set WSL_DISTRO to override");
+	// Verify the optional native WebTransport addon matches the current OS/arch
+	// (shared Windows/WSL2 checkouts may only have Windows webtransport.node in node_modules).
+	const quicheAddonPath = path.join(
+		rootDir,
+		"node_modules",
+		"@fails-components",
+		"webtransport-transport-http3-quiche",
+		"build",
+		"Release",
+		"webtransport.node",
+	);
+	if (!existsSync(quicheAddonPath)) {
+		t.skip("@fails-components/webtransport-transport-http3-quiche native addon not installed");
 		return;
 	}
-	const netServerBin = `/mnt/${rootDir[0]!.toLowerCase()}${rootDir.slice(2).replace(/\\/g, "/")}/vendor/build/unkernel-net-server`;
+	const hdr = readFileSync(quicheAddonPath).subarray(0, 4);
+	const isElf = hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46;
+	const isPe = hdr[0] === 0x4d && hdr[1] === 0x5a;
+	if ((process.platform === "linux" && !isElf) || (process.platform === "win32" && !isPe)) {
+		t.skip(`@fails-components/webtransport native addon (${quicheAddonPath}) is built for another OS, not ${process.platform}`);
+		return;
+	}
 
-	// Start vendor/build/unkernel-net-server + tiny HTTP server in WSL2 on TAP kwtap9 (10.19.0.1)
+	const isWin = process.platform === "win32";
+	const netServerBin = isWin
+		? `/mnt/${rootDir[0]!.toLowerCase()}${rootDir.slice(2).replace(/\\/g, "/")}/vendor/build/unkernel-net-server`
+		: path.join(rootDir, "vendor", "build", "unkernel-net-server");
+
+	let runRootCmd: (script: string) => ReturnType<typeof spawn>;
+	let runRootCleanup: (cmd: string) => Promise<unknown>;
+	if (isWin) {
+		const wslDistro = await detectWsl2Distro();
+		if (!wslDistro) {
+			t.skip("no WSL2 distro found; set WSL_DISTRO to override");
+			return;
+		}
+		runRootCmd = (script) => {
+			const p = spawn("wsl", ["-d", wslDistro, "-u", "root", "--", "bash", "-s"], {
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+			p.stdin!.end(script + "\n");
+			return p;
+		};
+		runRootCleanup = (cmd) =>
+			execFileP("wsl", ["-d", wslDistro, "-u", "root", "--", "bash", "-c", cmd], { timeout: 5000 });
+	} else {
+		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+		let useSudo = false;
+		if (!isRoot) {
+			try {
+				await execFileP("sudo", ["-n", "true"], { timeout: 3000 });
+				useSudo = true;
+			} catch {
+				t.skip("requires root or passwordless sudo to create TAP kwtap9");
+				return;
+			}
+		}
+		runRootCmd = (script) => {
+			const p = useSudo
+				? spawn("sudo", ["-n", "bash", "-s"], { stdio: ["pipe", "pipe", "pipe"] })
+				: spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] });
+			p.stdin!.end(script + "\n");
+			return p;
+		};
+		runRootCleanup = (cmd) =>
+			useSudo
+				? execFileP("sudo", ["-n", "bash", "-c", cmd], { timeout: 5000 })
+				: execFileP("bash", ["-c", cmd], { timeout: 5000 });
+	}
+
+	// Start vendor/build/unkernel-net-server + tiny HTTP server on TAP kwtap9 (10.19.0.1)
 	const wslScript = [
 		"rm -f /tmp/uk-m3-wt.json /tmp/uk-m3-wt.log",
 		`'${netServerBin.replace(/'/g, "'\\''")}' ` +
@@ -221,17 +284,14 @@ test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", 
 		"wait $WT_PID",
 	].join("\n");
 
-	const wslProc = spawn("wsl", ["-d", wslDistro, "-u", "root", "--", "bash", "-s"], {
-		stdio: ["pipe", "pipe", "pipe"],
-	});
-	wslProc.stdin!.end(wslScript + "\n");
+	const wslProc = runRootCmd(wslScript);
 	t.after(async () => {
 		try { wslProc.kill(); } catch {}
 		wslProc.stdout?.destroy();
 		wslProc.stderr?.destroy();
 		wslProc.unref();
 		try {
-			await execFileP("wsl", ["-d", wslDistro, "-u", "root", "--", "bash", "-c", "pkill -f 'kwtap9' || true; pkill -f '10.19.0.1.*18089' || true; ip link del kwtap9 2>/dev/null || true"], { timeout: 5000 });
+			await runRootCleanup("pkill -f 'kwtap9' || true; pkill -f '10.19.0.1.*18089' || true; ip link del kwtap9 2>/dev/null || true");
 		} catch {}
 	});
 
