@@ -49,6 +49,24 @@ func parsePortForwardSpec(spec string) (unkernel.PortForward, error) {
 	return unkernel.PortForward{HostAddr: hostPart, GuestPort: uint16(gport)}, nil
 }
 
+func parseMountSpec(spec string) (unkernel.MountConfig, error) {
+	ro := false
+	rest := spec
+	if strings.HasSuffix(rest, ":ro") {
+		ro = true
+		rest = strings.TrimSuffix(rest, ":ro")
+	}
+	idx := strings.LastIndex(rest, ":/")
+	if idx <= 0 {
+		return unkernel.MountConfig{}, fmt.Errorf("invalid --mount %q (expected HOST_DIR:/guest/path[:ro])", spec)
+	}
+	return unkernel.MountConfig{
+		HostPath:  rest[:idx],
+		GuestPath: rest[idx+1:],
+		ReadOnly:  ro,
+	}, nil
+}
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -77,9 +95,11 @@ func run(args []string) int {
 		allowLoop    = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
 		disks        multiFlag
 		ports        multiFlag
+		mounts       multiFlag
 	)
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
 	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
+	fs.Var(&mounts, "mount", "mount host directory into guest via 9P: HOST_DIR:/guest/path[:ro] (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -132,6 +152,16 @@ func run(args []string) int {
 		}
 	}
 
+	var mountCfgs []unkernel.MountConfig
+	for _, spec := range mounts {
+		mc, err := parseMountSpec(spec)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
+			return 2
+		}
+		mountCfgs = append(mountCfgs, mc)
+	}
+
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		DLLPath:      *dllPath,
 		KernelPath:   *kernelPath,
@@ -140,6 +170,7 @@ func run(args []string) int {
 		DataDisk:     *dataDisk,
 		DataTemplate: *dataTemplate,
 		Disks:        diskCfgs,
+		Mounts:       mountCfgs,
 		WebTransport: wtCfg,
 		NAT:          natCfg,
 		Cmdline:      *cmdline,

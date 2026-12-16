@@ -11,8 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"unkernel-host/internal/disk"
+	"unkernel-host/internal/fs9p"
 	"unkernel-host/internal/kwtty"
 	"unkernel-host/internal/netdev"
 	"unkernel-host/internal/netdev/nat"
@@ -28,6 +31,80 @@ type VM struct {
 	vsock  *vsock.Host
 	net    *netdev.Host
 	natDev *nat.Device
+
+	mountMu   sync.Mutex
+	p9Router  *fs9p.ExportRouter
+	mounts    map[string]*Mount
+}
+
+// Mount represents an active host directory mounted inside the guest via 9P2000.L.
+type Mount struct {
+	vm         *VM
+	exportName string
+	guestPath  string
+	hostPath   string
+	readOnly   bool
+
+	mu        sync.Mutex
+	unmounted bool
+}
+
+// ExportName returns the 9P aname assigned to this mount.
+func (m *Mount) ExportName() string { return m.exportName }
+
+// GuestPath returns the normalized mount path inside the guest.
+func (m *Mount) GuestPath() string { return m.guestPath }
+
+// HostPath returns the sandboxed host directory path.
+func (m *Mount) HostPath() string { return m.hostPath }
+
+// ReadOnly reports whether the mount is read-only (:ro).
+func (m *Mount) ReadOnly() bool { return m.readOnly }
+
+// Unmount unmounts the directory inside the guest via `umount` and releases the
+// 9P export and os.Root handle. Idempotent.
+func (m *Mount) Unmount(ctx context.Context) error {
+	m.mu.Lock()
+	if m.unmounted {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	if !m.vm.rt.IsClosing() {
+		res, err := m.vm.Exec(ctx, "umount", []string{m.guestPath}, ExecOptions{User: "root"})
+		if err != nil {
+			return fmt.Errorf("unkernel: umount %s: %w", m.guestPath, err)
+		}
+		if res.ExitCode != 0 {
+			msg := strings.TrimSpace(string(res.Stderr) + string(res.Stdout))
+			lower := strings.ToLower(msg)
+			if !strings.Contains(lower, "not mounted") && !strings.Contains(lower, "invalid argument") && !strings.Contains(lower, "no such file") {
+				return fmt.Errorf("unkernel: umount %s failed (exit=%d): %s", m.guestPath, res.ExitCode, msg)
+			}
+		}
+	}
+
+	m.mu.Lock()
+	m.unmounted = true
+	m.mu.Unlock()
+
+	m.vm.mountMu.Lock()
+	if m.vm.mounts[m.guestPath] == m {
+		delete(m.vm.mounts, m.guestPath)
+	}
+	router := m.vm.p9Router
+	m.vm.mountMu.Unlock()
+
+	if router != nil {
+		// Give guest v9fs a brief window to close the vsock session cleanly before force-closing.
+		dl := time.Now().Add(500 * time.Millisecond)
+		for router.IsAttached(m.exportName) && time.Now().Before(dl) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		return router.RemoveExport(m.exportName)
+	}
+	return nil
 }
 
 // Start boots a new native unkernel VM with configured disks and vsock transport.
@@ -128,7 +205,10 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		netDevice = nd
 	}
 
-	v := &VM{natDev: natDev}
+	v := &VM{
+		natDev: natDev,
+		mounts: make(map[string]*Mount),
+	}
 	rt, err := runtime.Start(ctx, runtime.Options{
 		DLLPath:         cfg.DLLPath,
 		KernelPath:      kernelPath,
@@ -163,6 +243,27 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		return nil, err
 	}
 	v.rt = rt
+
+	// Mount any initial 9P host directories configured in Config.Mounts.
+	if len(cfg.Mounts) > 0 {
+		mountCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			mountCtx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		}
+		for _, mc := range cfg.Mounts {
+			if _, err := v.Mount(mountCtx, mc); err != nil {
+				if cancel != nil {
+					cancel()
+				}
+				_ = v.Close()
+				return nil, err
+			}
+		}
+		if cancel != nil {
+			cancel()
+		}
+	}
 	return v, nil
 }
 
@@ -203,6 +304,97 @@ func (v *VM) ForwardedAddrs() []string {
 		return nil
 	}
 	return v.natDev.ForwardedAddrs()
+}
+
+func normalizeGuestMountPath(p string) (string, error) {
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\x00,") {
+		return "", fmt.Errorf("unkernel: invalid guest mount path %q", p)
+	}
+	var parts []string
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", fmt.Errorf("unkernel: guest mount path %q cannot contain '..'", p)
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		return "", errors.New("unkernel: guest mount path cannot be '/'")
+	}
+	return "/" + strings.Join(parts, "/"), nil
+}
+
+// Mount exposes a host directory inside the guest at cfg.GuestPath via 9P2000.L
+// over kwvsock:564 using a Go 1.26 os.Root sandbox.
+func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
+	if v.rt.IsClosing() {
+		return nil, ErrVMClosed
+	}
+	if v.vsock == nil {
+		return nil, errors.New("unkernel: 9P mounts require vsock (DisableVsock must be false)")
+	}
+	guestPath, err := normalizeGuestMountPath(cfg.GuestPath)
+	if err != nil {
+		return nil, err
+	}
+
+	rfs, err := fs9p.NewRootFS(cfg.HostPath, cfg.ReadOnly)
+	if err != nil {
+		return nil, err
+	}
+
+	v.mountMu.Lock()
+	if _, exists := v.mounts[guestPath]; exists {
+		v.mountMu.Unlock()
+		_ = rfs.Close()
+		return nil, fmt.Errorf("unkernel: %s is already mounted", guestPath)
+	}
+	if v.p9Router == nil {
+		router, err := fs9p.NewExportRouter(v.vsock, fs9p.DefaultPort)
+		if err != nil {
+			v.mountMu.Unlock()
+			_ = rfs.Close()
+			return nil, err
+		}
+		v.p9Router = router
+		v.rt.RegisterStopHook(router.Close)
+	}
+	expName, err := v.p9Router.AddExport("", rfs)
+	if err != nil {
+		v.mountMu.Unlock()
+		_ = rfs.Close()
+		return nil, err
+	}
+	m := &Mount{
+		vm:         v,
+		exportName: expName,
+		guestPath:  guestPath,
+		hostPath:   cfg.HostPath,
+		readOnly:   cfg.ReadOnly,
+	}
+	v.mounts[guestPath] = m
+	router := v.p9Router
+	v.mountMu.Unlock()
+
+	args := []string{"9p", expName, guestPath}
+	if cfg.ReadOnly {
+		args = append(args, "ro")
+	}
+	res, err := v.Exec(ctx, "/usr/bin/kwbox", args, ExecOptions{User: "root"})
+	if err != nil || res.ExitCode != 0 {
+		v.mountMu.Lock()
+		delete(v.mounts, guestPath)
+		v.mountMu.Unlock()
+		_ = router.RemoveExport(expName)
+		if err != nil {
+			return nil, fmt.Errorf("unkernel: mount %s: %w", guestPath, err)
+		}
+		msg := strings.TrimSpace(string(res.Stderr) + string(res.Stdout))
+		return nil, fmt.Errorf("unkernel: mount %s failed (exit=%d): %s", guestPath, res.ExitCode, msg)
+	}
+	return m, nil
 }
 
 // Exec runs a program in the guest over kwtty PIPES mode and returns its output and exit code.

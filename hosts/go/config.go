@@ -80,6 +80,14 @@ type DiskConfig struct {
 	ReadOnly bool
 }
 
+// MountConfig mounts a host directory into the guest via 9P2000.L over kwvsock:564
+// using a Go 1.26 os.Root sandbox.
+type MountConfig struct {
+	HostPath  string
+	GuestPath string
+	ReadOnly  bool
+}
+
 // Config configures a native unkernel VM instance.
 type Config struct {
 	// DLLPath optionally overrides the path to libunkernel.dll.
@@ -99,6 +107,8 @@ type Config struct {
 	DataTemplate string
 	// Disks attaches additional block devices in order.
 	Disks []DiskConfig
+	// Mounts configures host directories mounted into the guest via 9P2000.L (os.Root sandbox).
+	Mounts []MountConfig
 	// WebTransport attaches an HTTP/3 WebTransport L2 bridge as eth0.
 	WebTransport *WebTransportConfig
 	// NAT attaches the built-in pure-Go gVisor IPv4 NAT stack as eth0.
