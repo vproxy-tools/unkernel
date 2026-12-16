@@ -120,10 +120,12 @@ export class Virtqueue {
 		return typeof SharedArrayBuffer !== "undefined" && this.#mem().buffer instanceof SharedArrayBuffer;
 	}
 
-	/** avail->idx (the driver's), read with acquire semantics on a shared memory. */
+	/** avail->idx (the driver's), read with acquire semantics on a shared / native SMP memory. */
 	#availIdx(): number {
+		const mem = this.#mem();
 		const a = this.avail + 2;
-		if (this.#shared()) return Atomics.load(new Uint16Array(this.#mem().buffer, a, 1), 0);
+		if (mem.atomicLoadU16) return mem.atomicLoadU16(a);
+		if (this.#shared()) return Atomics.load(new Uint16Array(mem.buffer, a, 1), 0);
 		return this.#dv().getUint16(a, true);
 	}
 
@@ -134,7 +136,9 @@ export class Virtqueue {
 
 	/** The driver asked for no used-buffer interrupts (virtqueue_disable_cb). */
 	noInterrupt(): boolean {
-		return (this.#dv().getUint16(this.avail, true) & VIRTQ_AVAIL_F_NO_INTERRUPT) !== 0;
+		const mem = this.#mem();
+		const flags = mem.atomicLoadU16 ? mem.atomicLoadU16(this.avail) : this.#dv().getUint16(this.avail, true);
+		return (flags & VIRTQ_AVAIL_F_NO_INTERRUPT) !== 0;
 	}
 
 	/** Take the next available chain, or null. Throws on a malformed chain (the device is then broken). */
@@ -201,14 +205,16 @@ export class Virtqueue {
 	/** Return the chain to the driver with `len` bytes written, and tell the transport. */
 	push(chain: VirtqChain, len: number): void {
 		if (!this.alive) return;
+		const mem = this.#mem();
 		const dv = this.#dv();
-		const idx = dv.getUint16(this.used + 2, true);
+		const idx = mem.atomicLoadU16 ? mem.atomicLoadU16(this.used + 2) : dv.getUint16(this.used + 2, true);
 		const e = this.used + 4 + 8 * (idx % this.num);
 		dv.setUint32(e, chain.head, true);
 		dv.setUint32(e + 4, len, true);
 		const next = (idx + 1) & 0xffff;
-		// The element before the index: on a shared memory the store is a release.
-		if (this.#shared()) Atomics.store(new Uint16Array(this.#mem().buffer, this.used + 2, 1), 0, next);
+		// The element before the index: on a shared / native SMP memory the store is a release.
+		if (mem.atomicStoreU16) mem.atomicStoreU16(this.used + 2, next);
+		else if (this.#shared()) Atomics.store(new Uint16Array(mem.buffer, this.used + 2, 1), 0, next);
 		else dv.setUint16(this.used + 2, next, true);
 		this.#onPush(this);
 	}

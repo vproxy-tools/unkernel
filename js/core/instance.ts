@@ -1270,7 +1270,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		nativeRuntime = platform.native!();
 		const ksrc = opts.kernel;
 		if (ksrc === undefined) {
-			nativeKernelPath = nativeRuntime.defaultKernelPath();
+			nativeKernelPath = nativeRuntime.defaultKernelPath((opts.cpus ?? 1) > 1);
 		} else if (typeof ksrc === "string" || ksrc instanceof URL) {
 			nativeKernelPath = platform.localPath?.(ksrc) ?? String(ksrc);
 		} else {

@@ -256,7 +256,7 @@ fn storePair128(s: c.St, va: u64, old1: u64, old2: u64, v1: u64, v2: u64) c.Erro
 /// is never held across instructions, so a parked CPU or a snapshot never
 /// sees it taken. The one piece of global state in kwemu besides the code
 /// epoch (tier.zig).
-var pair_lock: u32 = 0;
+var pair_lock: u32 align(128) = 0;
 
 pub fn pairLock() void {
     while (@cmpxchgWeak(u32, &pair_lock, 0, 1, .seq_cst, .monotonic) != null) std.atomic.spinLoopHint();

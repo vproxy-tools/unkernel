@@ -166,15 +166,24 @@ pub const multi_cpu = c.smp or builtin.is_test;
 /// cores), so that polling it never waits for a neighbour's writer.
 var code_epoch: extern struct { v: u64 align(128) = 0, pad: [120]u8 = @splat(0) } = .{};
 
-/// A plain load, not an atomic one: every CPU polls this one word at every
-/// block end, and JavaScriptCore runs a wasm atomic load as a
-/// read-modify-write, which made the CPUs take the cache line from each
-/// other (iPhone 15 Pro, 2026-11-23: 4 CPUs ran user code at 0.35x of one).
-/// A CPU sees a bump at the latest at its next poll after the store reaches
-/// it; should an engine hoist the load out of a compiled self-loop, that is
-/// the loop's next exit (an interrupt, so within a tick).
+/// On wasm a plain volatile load avoids JavaScriptCore's atomic-load RMW
+/// contention across cache lines; on native targets an acquire load compiles
+/// to a plain load on x86-64 and provides proper acquire ordering on ARM64.
 inline fn epochNow() u64 {
+    if (comptime !builtin.cpu.arch.isWasm()) {
+        return @atomicLoad(u64, &code_epoch.v, .acquire);
+    }
     return @as(*const volatile u64, &code_epoch.v).*;
+}
+
+/// Poll `*irq_pending`: on native SMP use an acquire load so cross-thread
+/// writes from another CPU or the host have defined atomic ordering.
+pub inline fn irqPending(irq: ?*const volatile u32) bool {
+    const p = irq orelse return false;
+    if (comptime c.smp and !builtin.cpu.arch.isWasm()) {
+        return @atomicLoad(u32, @constCast(@volatileCast(p)), .acquire) != 0;
+    }
+    return p.* != 0;
 }
 
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
@@ -202,7 +211,7 @@ noinline fn epochCatchUp(cpu: *Cpu, e: u64) void {
 /// No interrupt pending and no code changed by another CPU (the poll at a
 /// block end inside a self-loop; runOps): the loop may go on.
 pub inline fn quiet(cpu: *Cpu) bool {
-    if (cpu.irq_pending) |p| if (p.* != 0) return false;
+    if (irqPending(cpu.irq_pending)) return false;
     return !epochCheck(cpu);
 }
 
@@ -274,7 +283,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     }
     _ = epochCheck(cpu); // an exception return: a context synchronisation
     const irq = cpu.irq_pending;
-    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
+    if (irqPending(irq)) return stopEvent(cpu, .interrupt, .entry, 0);
     const x: [*]u64 = @ptrCast(&regs.x);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
@@ -312,7 +321,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 .next => left -= 1,
                 .jump => {
                     left -= 1;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .reference, b.pc);
+                    if (irqPending(irq)) return stopEvent(cpu, .interrupt, .reference, b.pc);
                 },
                 .trap => {
                     if (h.trap == .counter) {
@@ -362,7 +371,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 if (code >= jc.code_done) {
                     if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
                     left_region = true;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    if (irqPending(irq)) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
                     _ = epochCheck(cpu);
                     continue;
                 }
@@ -394,7 +403,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
                 left += blk.ninsn - (k + 1);
             }
-            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+            if (irqPending(irq)) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
             _ = epochCheck(cpu);
             continue;
         }
@@ -424,7 +433,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 regs.pc = pcAt(cpu, blk, k + 1);
             },
         }
-        if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+        if (irqPending(irq)) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
         _ = epochCheck(cpu);
     }
 }

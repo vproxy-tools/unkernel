@@ -103,6 +103,13 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm);
 /* Thread-safe host IRQ bitmask injection (atomic OR + notify if needed) */
 UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask);
 
+/* Range-checked atomic guest-memory helpers for shared rings/queues in Native SMP */
+UK_API uint16_t uk_atomic_load_u16(uk_vm_t *vm, uint64_t gpa);
+UK_API void     uk_atomic_store_u16(uk_vm_t *vm, uint64_t gpa, uint16_t val);
+UK_API uint32_t uk_atomic_load_u32(uk_vm_t *vm, uint64_t gpa);
+UK_API void     uk_atomic_store_u32(uk_vm_t *vm, uint64_t gpa, uint32_t val);
+UK_API uint32_t uk_atomic_and_u32(uk_vm_t *vm, uint64_t gpa, uint32_t mask);
+
 #ifdef __cplusplus
 }
 #endif

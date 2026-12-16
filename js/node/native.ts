@@ -25,6 +25,11 @@ interface NativeAddon {
 	getIrqWordOffset(vm: RawNativeVm): number;
 	getLinuxBanner(vm: RawNativeVm): string | null;
 	retainRwSlice(vm: RawNativeVm, offset: number, len: number): ArrayBuffer | null;
+	atomicLoadU16(vm: RawNativeVm, offset: number): number;
+	atomicStoreU16(vm: RawNativeVm, offset: number, value: number): void;
+	atomicLoadU32(vm: RawNativeVm, offset: number): number;
+	atomicStoreU32(vm: RawNativeVm, offset: number, value: number): void;
+	atomicAndU32(vm: RawNativeVm, offset: number, mask: number): number;
 	debugStats(): NativeDebugStats;
 	readonly EXIT_IDLE: number;
 	readonly EXIT_YIELD: number;
@@ -74,6 +79,15 @@ function createNativeVmHandle(addon: NativeAddon, opts: NativeVmOptions): Native
 			if (destroyed) return null;
 			return addon.retainRwSlice(raw, offset, len);
 		},
+		atomicLoadU16: (offset: number): number => (destroyed ? 0 : addon.atomicLoadU16(raw, offset)),
+		atomicStoreU16: (offset: number, value: number): void => {
+			if (!destroyed) addon.atomicStoreU16(raw, offset, value & 0xffff);
+		},
+		atomicLoadU32: (offset: number): number => (destroyed ? 0 : addon.atomicLoadU32(raw, offset)),
+		atomicStoreU32: (offset: number, value: number): void => {
+			if (!destroyed) addon.atomicStoreU32(raw, offset, value >>> 0);
+		},
+		atomicAndU32: (offset: number, mask: number): number => (destroyed ? 0 : addon.atomicAndU32(raw, offset, mask >>> 0)),
 	};
 	return {
 		memory,
@@ -110,7 +124,11 @@ export function nodeNativeRuntime(): NativeRuntime {
 		create(opts: NativeVmOptions): NativeVmHandle {
 			return createNativeVmHandle(loadNativeAddon(), opts);
 		},
-		defaultKernelPath(): string {
+		defaultKernelPath(smp = false): string {
+			if (smp) {
+				if (process.env.UNKERNEL_NATIVE_SMP_KERNEL) return path.resolve(process.env.UNKERNEL_NATIVE_SMP_KERNEL);
+				return path.join(root, "native", "build", "vmlinux-smp.elf");
+			}
 			if (process.env.UNKERNEL_NATIVE_KERNEL) return path.resolve(process.env.UNKERNEL_NATIVE_KERNEL);
 			return path.join(root, "native", "build", "vmlinux.elf");
 		},

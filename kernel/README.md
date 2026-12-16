@@ -26,6 +26,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | `binaryen` | Binaryen 133 in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
 | `kernel` | the UP kernel `vendor/build/kernel/vmlinux` (wasm64) with kwemu from `zig-out/lib/libkwemu.a`, then `lower` and the bundle; the quick loop |
 | `native` | the Native UP x86_64 PIE kernel `native/build/vmlinux.elf` (with native `libkwemu.a`) and `native/build/base.cpio`; see [native/README.md](../native/README.md) |
+| `native-smp` | the Native SMP x86_64 PIE kernel `native/build/vmlinux-smp.elf` (with native `libkwemu.a` + atomics); see [native/README.md](../native/README.md) |
 | `smp` | the SMP kernel in `vendor/build/kernel-smp`, then the bundle with its patch |
 | `lower` | `vmlinux32.wasm`, the 32-bit-memory build every host runs |
 | `datadisk` | `vendor/build/disk/kwdata.kwsparse.gz`, the data disk template |

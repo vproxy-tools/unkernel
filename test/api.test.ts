@@ -40,13 +40,13 @@ type CameraPixelFormat = import("../js/node.ts").CameraPixelFormat;
 type CameraFormat = import("../js/node.ts").CameraFormat;
 const testNative = !!process.env.UNKERNEL_TEST_NATIVE;
 const nativeSkip = testNative ? "WASM/worker/snapshot-only test" : false;
+/** UNKERNEL_TEST_CPUS: CPUs to offer an SMP kernel under test. */
+const testCpus = Number(process.env.UNKERNEL_TEST_CPUS) || undefined;
 /** The kernel under test: UNKERNEL_TEST_KERNEL (a bundle, e.g. from a build of your own), else the bundled one. */
 const testKernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL)
-	: testNative ? fileURLToPath(new URL("../native/build/vmlinux.elf", import.meta.url)) : undefined;
+	: testNative ? fileURLToPath(new URL((testCpus ?? 1) > 1 ? "../native/build/vmlinux-smp.elf" : "../native/build/vmlinux.elf", import.meta.url)) : undefined;
 const nativeInitrd = testNative ? fileURLToPath(new URL("../native/build/base.cpio", import.meta.url)) : undefined;
 const kernelFile = testKernel ?? fileURLToPath(bundledKernelUrl);
-/** UNKERNEL_TEST_CPUS: CPUs to offer an SMP kernel under test. */
-const testCpus = testNative ? undefined : (Number(process.env.UNKERNEL_TEST_CPUS) || undefined);
 /** Kernel messages a restored machine must not show (a WARN, an RCU stall, an idle state out of balance, a hung task). */
 const KERNEL_TROUBLE = "WARNING|BUG|INFO: rcu| stall|not watching|blocked for more|Oops|Call trace|NOHZ";
 /** The kernel under test compiled once by the test (a Module skips the SMP patch, so this applies it for UNKERNEL_TEST_CPUS > 1). */
@@ -90,7 +90,7 @@ const smpTestKernel = !testNative && (testCpus ?? 1) > 1 ? await compileTestKern
 const boot = async (t: { after(fn: () => unknown): void }, opts: BootOptions) => {
 	const kernel = smpTestKernel && (opts.cpus ?? testCpus ?? 1) > 1 ? smpTestKernel : testKernel;
 	const vm = await createKernel(testNative
-		? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 256, ...opts }
+		? { native: true, kernel: testKernel, initrd: nativeInitrd, cpus: testCpus, memoryMiB: 256, ...opts }
 		: { kernel, cpus: testCpus, ...opts });
 	t.after(() => vm.stop({ reason: "test cleanup" }));
 	return vm;
@@ -100,7 +100,7 @@ function sharedKernel(opts: () => BootOptions) {
 	const k = {} as { vm: Instance } & ReturnType<typeof screen>;
 	before(async () => {
 		k.vm = await createKernel(testNative
-			? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 256, ...opts() }
+			? { native: true, kernel: testKernel, initrd: nativeInitrd, cpus: testCpus, memoryMiB: 256, ...opts() }
 			: { kernel: testKernel, cpus: testCpus, ...opts() });
 		Object.assign(k, screen(k.vm));
 	});
@@ -302,7 +302,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		const gc = runInNewContext("gc") as () => void;
 		const memory = await (async () => {
 			const vm = await createKernel(testNative
-				? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 128, log: () => {}, onProgress: () => {} }
+				? { native: true, kernel: testKernel, initrd: nativeInitrd, cpus: testCpus, memoryMiB: 128, log: () => {}, onProgress: () => {} }
 				: { kernel: testKernel, cpus: testCpus, log: () => {}, onProgress: () => {} });
 			try {
 				await screen(vm).waitFor(PROMPT);
@@ -340,7 +340,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			// Aborted as the kernel is set up, before it has started: rejected.
 			const ac = new AbortController();
 			const err = await createKernel(testNative ? {
-				native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 128, log: () => {}, signal: ac.signal,
+				native: true, kernel: testKernel, initrd: nativeInitrd, cpus: testCpus, memoryMiB: 128, log: () => {}, signal: ac.signal,
 				onProgress: (p) => { if (p.stage === "instantiate" || p.stage === "start") ac.abort(); },
 			} : {
 				kernel: testKernel, cpus: testCpus, worker, log: () => {}, signal: ac.signal,

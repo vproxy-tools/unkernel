@@ -342,7 +342,6 @@ const diskBoot = diskSpecs.length > 0 && !distroOpt;
 const initrdOpt = initrdArg ?? (diskBoot ? "none" : "bundled");
 const nativeMode = flag("native");
 const kernelOpt = positional ?? opt("kernel");
-const kernelPath = kernelOpt ?? (nativeMode ? path.join(root, "native/build/vmlinux.elf") : fileURLToPath(bundledKernelUrl));
 const memoryMiB = Number(opt("mem", nativeMode ? "512" : "2048"));
 const timeout = Number(opt("timeout", "0"));
 const scripted = opt("input");
@@ -364,6 +363,9 @@ if (!Number.isInteger(smpCpus) || smpCpus < 1 || smpCpus > 32) {
 	process.stderr.write("[host] --cpus N: 1 to 32 CPUs\n");
 	process.exit(1);
 }
+const kernelPath = kernelOpt ?? (nativeMode
+	? path.join(root, smpCpus > 1 ? "native/build/vmlinux-smp.elf" : "native/build/vmlinux.elf")
+	: fileURLToPath(bundledKernelUrl));
 // More CPUs than host threads (--cpus, or a snapshot's count) still boots, but
 // the CPU threads take turns, and a CPU that waits for another (an IPI, a TLB
 // shootdown) waits until the host runs that one.
@@ -371,16 +373,16 @@ const hostThreads = availableParallelism();
 if (smpCpus > hostThreads) {
 	process.stderr.write(`[host] warning: ${smpCpus} CPUs on ${hostThreads} host CPU thread${hostThreads === 1 ? "" : "s"} (os.availableParallelism()): the CPUs take turns, and waits for another CPU (IPIs, TLB shootdowns) get slow\n`);
 }
-// SMP: every CPU in a worker, CPU 0 in the kernel worker.
-const worker = !!workerArg || smpCpus > 1;
+// SMP: every CPU in a worker in Wasm mode; Native mode runs SMP on native OS threads.
+const worker = !nativeMode && (!!workerArg || smpCpus > 1);
 const workerTransport = workerArg?.slice(9);
 if (workerTransport && workerTransport !== "shared" && workerTransport !== "messages") {
 	process.stderr.write("[host] --worker=shared|messages\n");
 	process.exit(1);
 }
 
-if (nativeMode && worker) {
-	process.stderr.write("[host] --native does not support --worker or --cpus > 1 yet\n");
+if (nativeMode && workerArg) {
+	process.stderr.write("[host] --native does not support --worker\n");
 	process.exit(1);
 }
 const t0 = performance.now();
@@ -393,7 +395,9 @@ if (nativeMode) {
 		kernelHasErofs = bytes.includes("cannot find valid erofs superblock");
 	} catch (e) {
 		const err = e as NodeJS.ErrnoException;
-		const hint = err.code === "ENOENT" && !kernelOpt ? " (build it with kernel/build.sh native, or pass --kernel)" : "";
+		const hint = err.code === "ENOENT" && !kernelOpt
+			? ` (build it with kernel/build.sh ${smpCpus > 1 ? "native-smp" : "native"}, or pass --kernel)`
+			: "";
 		process.stderr.write(`[host] cannot load the native kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
 		process.exit(1);
 	}

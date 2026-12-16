@@ -112,7 +112,7 @@ set -euo pipefail
 . "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
 jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
-if [ "$what" != native ]; then use_real_host_tools; fi
+if [ "$what" != native ] && [ "$what" != native-smp ]; then use_real_host_tools; fi
 
 # Kernel base: Linux v7.3.4 from kernel.org, fetched by exact commit (shallow).
 # arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
@@ -332,28 +332,45 @@ check_config() {
 }
 
 build_native() {
-	local out="$build/native" dest="$root/native/build"
+	local variant="${1:-up}" out="$build/native" dest="$root/native/build"
+	local zig_flags=() frags=(kw_defconfig) out_elf="vmlinux.elf"
+	if [ "$variant" = smp ]; then
+		out="$build/native-smp"
+		zig_flags=(-Dkwemu-atomics=true)
+		frags+=(kw_smp.config)
+		out_elf="vmlinux-smp.elf"
+	fi
 	if [[ "$root" == /mnt/[a-z]/* ]]; then
 		local cache="${XDG_CACHE_HOME:-$HOME/.cache}/unkernel"
 		ksrc="${KSRC:-$cache/src/linux-wasm-kernel}"
-		out="${KW_BUILD:-$cache/build}/native"
+		if [ "$variant" = smp ]; then
+			out="${KW_BUILD:-$cache/build}/native-smp"
+		else
+			out="${KW_BUILD:-$cache/build}/native"
+		fi
 	fi
 	need_zig
 	prepare_kernel_tree
 	mkdir -p "$out" "$dest"
-	(cd "$root" && "$zig" build kwemu-native --cache-dir "$out/zig-cache" -p "$out")
+	(cd "$root" && "$zig" build kwemu-native "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE=x86_64
 		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
-	"${k[@]}" kw_defconfig
-	check_config "$out" kw_defconfig
+	"${k[@]}" "${frags[@]}"
+	check_config "$out" "${frags[@]}"
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
+	if [ "$variant" = smp ]; then
+		grep -qx CONFIG_SMP=y "$out/.config"
+	fi
 	"${k[@]}" vmlinux 2>&1 | tee "$out/build.log"
 	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
-	KW_BASE_OUT="$out/initramfs" KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
-	cp "$out/vmlinux" "$dest/vmlinux.elf"
-	cp "$out/initramfs/base.cpio" "$dest/"
+	if [ "$variant" != smp ]; then
+		KW_BASE_OUT="$out/initramfs" KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
+		cp "$out/initramfs/base.cpio" "$dest/"
+	fi
+	cp "$out/vmlinux" "$dest/$out_elf"
+	echo "native kernel ($variant): $dest/$out_elf"
 }
 
 # build_kernel [up|smp]: the UP kernel (kw_defconfig) into KOUT, or the SMP
@@ -572,7 +589,8 @@ case "$what" in
 patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
 toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
-native) build_native ;;
+native) build_native up ;;
+native-smp) build_native smp ;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
 lower)
@@ -600,5 +618,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|native|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
 esac

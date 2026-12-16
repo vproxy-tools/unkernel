@@ -568,12 +568,18 @@ export class Kernel {
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
 		const isNative = !!opts.native;
-		const smp = !isNative && opts.module ? WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start") : false;
+		const smp = isNative || (opts.module ? WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start") : false);
 		const cpus = Math.max(1, Math.floor(opts.cpus ?? 1));
 		let limit: CpuLimitReason | undefined;
-		if (cpus > 1 && !smp) {
+		if (isNative) {
+			if (cpus > MAX_CPUS) {
+				limit = "max";
+				this.cpus = MAX_CPUS;
+				this.log(`[host] ${cpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
+			} else this.cpus = cpus;
+		} else if (cpus > 1 && !smp) {
 			// A bundle's UP kernel whose SMP patch was not applied (a Module given as it is), or no SMP kernel at all.
-			const patched = !isNative && opts.module ? WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0 : false;
+			const patched = opts.module ? WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0 : false;
 			limit = patched ? "module-not-smp" : "kernel-not-smp";
 			this.log(`[host] this kernel is not SMP: ${cpus} CPUs asked, it runs on one` +
 				(patched ? " (its bundle carries the SMP kernel: compile it with loadKernelModule(source, { smp: true }))" : ""));
@@ -592,7 +598,7 @@ export class Kernel {
 			} else this.cpus = cpus;
 		}
 		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
-		if (this.cpus > 1) this.initConsoleRing();
+		if (!isNative && this.cpus > 1) this.initConsoleRing();
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
@@ -681,7 +687,10 @@ export class Kernel {
 	/** Clear `bits` in wasm_host_irqs, as setIrqBits() sets them. */
 	clearIrqBits(bits: number): void {
 		if (this.irqAddr === undefined) return;
-		if (this.nativeVm && this.result) return;
+		if (this.nativeVm) {
+			if (!this.result && this.memory.atomicAndU32) this.memory.atomicAndU32(this.irqAddr, (~bits) >>> 0);
+			return;
+		}
 		if (this.sharedMemory) Atomics.and(new Int32Array(this.memory.buffer), this.irqAddr >> 2, ~bits);
 		else {
 			const dv = this.dv();
@@ -1496,7 +1505,7 @@ export class Kernel {
 				initrdBytes: this.opts.initrd ?? undefined,
 				cmdline,
 				memoryBytes,
-				nrCpus: 1,
+				nrCpus: this.cpus,
 				forceHighArena: nat.forceHighArena,
 				onNotify: () => {
 					if (!this.result && this.nativeVm) this.#scheduleNative();

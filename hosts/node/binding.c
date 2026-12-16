@@ -1152,6 +1152,116 @@ static napi_value fn_retain_rw_slice(napi_env env, napi_callback_info info)
     return ab;
 }
 
+static napi_value fn_atomic_load_u16(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        throw_err(env, "atomicLoadU16(vm, gpa) requires 2 arguments");
+        return NULL;
+    }
+    node_vm_t *nvm = unwrap_vm(env, argv[0]);
+    double d_gpa = 0.0;
+    if (!nvm || napi_get_value_double(env, argv[1], &d_gpa) != napi_ok || d_gpa < 0.0) {
+        throw_err(env, "atomicLoadU16: invalid arguments");
+        return NULL;
+    }
+    uint32_t v = (nvm->vm && !nvm->destroyed) ? uk_atomic_load_u16(nvm->vm, (uint64_t)d_gpa) : 0U;
+    napi_value out = NULL;
+    napi_create_uint32(env, v, &out);
+    return out;
+}
+
+static napi_value fn_atomic_store_u16(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        throw_err(env, "atomicStoreU16(vm, gpa, val) requires 3 arguments");
+        return NULL;
+    }
+    node_vm_t *nvm = unwrap_vm(env, argv[0]);
+    double d_gpa = 0.0;
+    uint32_t val = 0;
+    if (!nvm || napi_get_value_double(env, argv[1], &d_gpa) != napi_ok || d_gpa < 0.0 ||
+        napi_get_value_uint32(env, argv[2], &val) != napi_ok) {
+        throw_err(env, "atomicStoreU16: invalid arguments");
+        return NULL;
+    }
+    if (nvm->vm && !nvm->destroyed) {
+        uk_atomic_store_u16(nvm->vm, (uint64_t)d_gpa, (uint16_t)(val & 0xffffU));
+    }
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_atomic_load_u32(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        throw_err(env, "atomicLoadU32(vm, gpa) requires 2 arguments");
+        return NULL;
+    }
+    node_vm_t *nvm = unwrap_vm(env, argv[0]);
+    double d_gpa = 0.0;
+    if (!nvm || napi_get_value_double(env, argv[1], &d_gpa) != napi_ok || d_gpa < 0.0) {
+        throw_err(env, "atomicLoadU32: invalid arguments");
+        return NULL;
+    }
+    uint32_t v = (nvm->vm && !nvm->destroyed) ? uk_atomic_load_u32(nvm->vm, (uint64_t)d_gpa) : 0U;
+    napi_value out = NULL;
+    napi_create_uint32(env, v, &out);
+    return out;
+}
+
+static napi_value fn_atomic_store_u32(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        throw_err(env, "atomicStoreU32(vm, gpa, val) requires 3 arguments");
+        return NULL;
+    }
+    node_vm_t *nvm = unwrap_vm(env, argv[0]);
+    double d_gpa = 0.0;
+    uint32_t val = 0;
+    if (!nvm || napi_get_value_double(env, argv[1], &d_gpa) != napi_ok || d_gpa < 0.0 ||
+        napi_get_value_uint32(env, argv[2], &val) != napi_ok) {
+        throw_err(env, "atomicStoreU32: invalid arguments");
+        return NULL;
+    }
+    if (nvm->vm && !nvm->destroyed) {
+        uk_atomic_store_u32(nvm->vm, (uint64_t)d_gpa, val);
+    }
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_atomic_and_u32(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        throw_err(env, "atomicAndU32(vm, gpa, mask) requires 3 arguments");
+        return NULL;
+    }
+    node_vm_t *nvm = unwrap_vm(env, argv[0]);
+    double d_gpa = 0.0;
+    uint32_t mask = 0;
+    if (!nvm || napi_get_value_double(env, argv[1], &d_gpa) != napi_ok || d_gpa < 0.0 ||
+        napi_get_value_uint32(env, argv[2], &mask) != napi_ok) {
+        throw_err(env, "atomicAndU32: invalid arguments");
+        return NULL;
+    }
+    uint32_t prev = (nvm->vm && !nvm->destroyed) ? uk_atomic_and_u32(nvm->vm, (uint64_t)d_gpa, mask) : 0U;
+    napi_value out = NULL;
+    napi_create_uint32(env, prev, &out);
+    return out;
+}
+
 static napi_value fn_debug_stats(napi_env env, napi_callback_info info)
 {
     (void)info;
@@ -1207,6 +1317,11 @@ static napi_value init_addon(napi_env env, napi_value exports)
     set_fn(env, exports, "getIrqWordOffset", fn_get_irq_word_offset);
     set_fn(env, exports, "getLinuxBanner", fn_get_linux_banner);
     set_fn(env, exports, "retainRwSlice", fn_retain_rw_slice);
+    set_fn(env, exports, "atomicLoadU16", fn_atomic_load_u16);
+    set_fn(env, exports, "atomicStoreU16", fn_atomic_store_u16);
+    set_fn(env, exports, "atomicLoadU32", fn_atomic_load_u32);
+    set_fn(env, exports, "atomicStoreU32", fn_atomic_store_u32);
+    set_fn(env, exports, "atomicAndU32", fn_atomic_and_u32);
     set_fn(env, exports, "debugStats", fn_debug_stats);
 
     set_u32(env, exports, "EXIT_IDLE",  UK_EXIT_IDLE);

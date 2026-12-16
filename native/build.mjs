@@ -4,7 +4,7 @@
 // Build and check the Native host artifacts (libunkernel.dll, unkernel_node.node)
 // and the Native Linux kernel (vmlinux.elf + base.cpio via kernel/build.sh native).
 //
-//   node native/build.mjs [check|abi|dll|node|kernel|all|test]   (default: all)
+//   node native/build.mjs [check|abi|dll|node|kernel|kernel-smp|all|test]   (default: all)
 //
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
@@ -217,7 +217,7 @@ function buildNode() {
 	run(cmake, ["--build", buildDir, "--config", config]);
 }
 
-function buildKernel() {
+function buildKernel(target = "native") {
 	if (isWin) {
 		const wslDistro = detectWsl2Distro();
 		if (!wslDistro) {
@@ -229,11 +229,11 @@ function buildKernel() {
 		if (process.env.KSRC) envParts.push(`KSRC=${shPath(process.env.KSRC)}`);
 		if (process.env.KW_BUILD) envParts.push(`KW_BUILD=${shPath(process.env.KW_BUILD)}`);
 		const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
-		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}kernel/build.sh native`;
+		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}kernel/build.sh ${target}`;
 		console.log(`Running in WSL2 (${wslDistro}): ${cmd}`);
 		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd]);
 	} else {
-		run("bash", [path.join(rootDir, "kernel", "build.sh"), "native"]);
+		run("bash", [path.join(rootDir, "kernel", "build.sh"), target]);
 	}
 }
 
@@ -241,6 +241,7 @@ function runTests() {
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m2.test.ts"]);
 	run(process.execPath, ["--test", "--test-force-exit", "test/native-m3.test.ts"]);
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m4.test.ts"]);
+	run(process.execPath, ["--expose-gc", "--test", "test/native-m5.test.ts"]);
 	run(process.execPath, ["--expose-gc", "--test", "test/api.test.ts"], {
 		env: { ...process.env, UNKERNEL_TEST_NATIVE: "1", UNKERNEL_TEST_CONCURRENCY: "4" },
 	});
@@ -261,17 +262,21 @@ switch (cmd) {
 		buildNode();
 		break;
 	case "kernel":
-		buildKernel();
+		buildKernel("native");
+		break;
+	case "kernel-smp":
+		buildKernel("native-smp");
 		break;
 	case "all":
 		buildDll();
 		buildNode();
-		buildKernel();
+		buildKernel("native");
+		buildKernel("native-smp");
 		break;
 	case "test":
 		runTests();
 		break;
 	default:
-		console.error("usage: node native/build.mjs [check|abi|dll|node|kernel|all|test]");
+		console.error("usage: node native/build.mjs [check|abi|dll|node|kernel|kernel-smp|all|test]");
 		process.exit(2);
 }

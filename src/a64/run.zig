@@ -65,7 +65,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
         cpu.icount +%= start - left;
     }
     const irq = cpu.irq_pending;
-    if (irq) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .entry, 0);
+    if (tier.irqPending(irq)) return tier.stopEvent(cpu, .interrupt, .entry, 0);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
     var since_poll: u32 = 0;
@@ -104,7 +104,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
             },
         }
         since_poll = 0;
-        if (irq) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .reference, 0);
+        if (tier.irqPending(irq)) return tier.stopEvent(cpu, .interrupt, .reference, 0);
     }
 }
 

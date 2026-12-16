@@ -1,0 +1,870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wkgcass <wkgcass@hotmail.com>
+Date: Wed, 16 Dec 2026 20:15:08 +0800
+Subject: [PATCH] wasm: add native x86-64 SMP support
+
+---
+ arch/wasm/Kconfig                    |   4 +-
+ arch/wasm/include/asm/current.h      |  10 ++
+ arch/wasm/include/asm/entry-common.h |   2 +-
+ arch/wasm/include/asm/irqflags.h     |  46 ++++++++-
+ arch/wasm/include/asm/native.h       |   4 +
+ arch/wasm/include/asm/topology.h     |  18 ++++
+ arch/wasm/kernel/asm-offsets.c       |   1 +
+ arch/wasm/kernel/irq.c               |  30 +++++-
+ arch/wasm/kernel/native.c            | 144 +++++++++++++++++++++++++--
+ arch/wasm/kernel/process.c           |  61 +++++++++---
+ arch/wasm/kernel/smp.c               |  29 +++++-
+ arch/wasm/kernel/switch.S            |  22 ++++
+ arch/wasm/kernel/traps.c             |   4 +-
+ arch/wasm/kernel/wait.c              |  11 ++
+ drivers/tty/hvc/hvc_wasm.c           |   5 +
+ 15 files changed, 357 insertions(+), 34 deletions(-)
+ create mode 100644 arch/wasm/include/asm/topology.h
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -45,7 +45,8 @@ config WASM
+ 	select LOCK_MM_AND_FIND_VMA
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+-	select ARCH_TASKS_STAY_ON_CPU if SMP
++	select ARCH_TASKS_STAY_ON_CPU if SMP && !KW_NATIVE
++	select ARCH_SUPPORTS_SCHED_MC if SMP && KW_NATIVE
+ 
+ # arm64 ELF userspace runs on the kwemu software CPU with real page tables
+ # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
+@@ -66,7 +67,6 @@ config KW_NATIVE
+ # polled at user slice ends, in idle, when interrupts are enabled and in
+ # cpu_relax(). Host devices stay on CPU 0.
+ config SMP
+-	depends on !KW_NATIVE
+ 	bool "Symmetric multi-processing (experimental)"
+ 	help
+ 	  Build a kernel that runs on as many CPUs as the host offers
+diff --git a/arch/wasm/include/asm/current.h b/arch/wasm/include/asm/current.h
+--- a/arch/wasm/include/asm/current.h
++++ b/arch/wasm/include/asm/current.h
+@@ -12,8 +12,18 @@
+ struct task_struct;
+ 
+ #ifdef CONFIG_KW_NATIVE
++#ifdef CONFIG_SMP
++static __always_inline struct task_struct *get_current(void)
++{
++	unsigned long sp;
++
++	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
++	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
++}
++#else
+ extern struct task_struct *uk_boot_cpu;
+ #define get_current() (uk_boot_cpu)
++#endif
+ #else
+ static __always_inline struct task_struct *get_current(void)
+ {
+diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-common.h
+--- a/arch/wasm/include/asm/entry-common.h
++++ b/arch/wasm/include/asm/entry-common.h
+@@ -5,7 +5,7 @@
+ 
+ #include <asm/stacktrace.h>
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ /*
+  * A user task's stack lives in the host thread of its CPU; it may move to
+  * another CPU only at the reschedule on its way to user mode, and starts
+diff --git a/arch/wasm/include/asm/irqflags.h b/arch/wasm/include/asm/irqflags.h
+--- a/arch/wasm/include/asm/irqflags.h
++++ b/arch/wasm/include/asm/irqflags.h
+@@ -27,6 +27,49 @@ static inline void arch_local_irq_restore(unsigned long flags)
+ 	*(volatile unsigned long *)&wasm_irq_flags = flags;
+ }
+ #else
++#ifdef CONFIG_KW_NATIVE
++/*
++ * Native SMP: per-CPU IRQ flag and pending-word pointer indexed by the
++ * current CPU id stored at stack bottom + 24 (switch.S). Cache-line padded
++ * to avoid false sharing across CPUs.
++ */
++struct uk_cpu_irq_state {
++	unsigned long flags;
++	unsigned int *word;
++} __attribute__((aligned(128)));
++
++extern struct uk_cpu_irq_state uk_cpu_irqs[];
++
++static __always_inline unsigned int uk_raw_cpu(void)
++{
++	unsigned long sp;
++
++	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
++	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
++}
++
++#define arch_local_save_flags arch_local_save_flags
++static __always_inline unsigned long arch_local_save_flags(void)
++{
++	return *(const volatile unsigned long *)&uk_cpu_irqs[uk_raw_cpu()].flags;
++}
++
++static __always_inline void kw_irq_flags_set(unsigned long flags)
++{
++	*(volatile unsigned long *)&uk_cpu_irqs[uk_raw_cpu()].flags = flags;
++	__asm__ volatile("" ::: "memory");
++}
++
++static __always_inline unsigned int *kw_this_irq_word_ptr(void)
++{
++	return uk_cpu_irqs[uk_raw_cpu()].word;
++}
++
++static __always_inline unsigned int kw_irq_pending(void)
++{
++	return *(const volatile unsigned int *)kw_this_irq_word_ptr();
++}
++#else
+ #include <asm/asm.h>
+ 
+ /*
+@@ -64,6 +107,7 @@ static __always_inline unsigned int kw_irq_pending(void)
+ 			 "local.set %0" : "=r"(word));
+ 	return *word;
+ }
++#endif /* CONFIG_KW_NATIVE */
+ 
+ void kw_irq_enable_pending(void);
+ 
+@@ -91,7 +135,7 @@ static __always_inline void arch_local_irq_disable(void)
+ 	kw_irq_flags_set(ARCH_IRQ_DISABLED);
+ }
+ #endif /* CONFIG_SMP */
+-#endif /* __ASSEMBLER__ */
++#endif /* !__ASSEMBLER__ */
+ 
+ #include <asm-generic/irqflags.h>
+ 
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -11,6 +11,10 @@ struct uk_yield_req;
+ void uk_prepare_stack(struct task_struct *task);
+ void uk_check_stack(struct task_struct *task);
+ s64 uk_host_device(struct uk_yield_req *req);
++#ifdef CONFIG_SMP
++void uk_futex_wait(u32 *word, u32 expected, s64 timeout_ns);
++void uk_futex_wake(u32 *word);
++#endif
+ 
+ static inline void *uk_gpa_to_ptr(unsigned long gpa, unsigned long len)
+ {
+diff --git a/arch/wasm/include/asm/topology.h b/arch/wasm/include/asm/topology.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/topology.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_WASM_TOPOLOGY_H
++#define _ASM_WASM_TOPOLOGY_H
++
++#if defined(CONFIG_SMP) && defined(CONFIG_KW_NATIVE)
++#include <linux/cpumask.h>
++#define topology_core_cpumask(cpu)		(cpu_online_mask)
++#define topology_physical_package_id(cpu)	(0)
++#define topology_core_id(cpu)			(cpu)
++static inline const struct cpumask *cpu_coregroup_mask(int cpu)
++{
++	return cpu_online_mask;
++}
++#endif
++
++#include <asm-generic/topology.h>
++
++#endif /* _ASM_WASM_TOPOLOGY_H */
+diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
+--- a/arch/wasm/kernel/asm-offsets.c
++++ b/arch/wasm/kernel/asm-offsets.c
+@@ -16,6 +16,7 @@ void asm_offsets(void)
+ 	OFFSET(TASK_STRUCT_STACK, task_struct, stack);
+ #ifdef CONFIG_KW_NATIVE
+ 	OFFSET(TASK_SP, task_struct, thread.sp);
++	DEFINE(_THREAD_SIZE, THREAD_SIZE);
+ #endif
+ 	/* Kernel C stack starts below pt_regs at the top of the stack area. */
+ 	DEFINE(THREAD_STACK_START,
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -22,6 +22,9 @@
+ #include <asm/kwprof.h>
+ #include <asm/park.h>
+ #include <asm/time.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <asm/wasm.h>
+ 
+ /*
+@@ -38,6 +41,13 @@ u32 wasm_host_irqs __aligned(KW_IRQ_WORD_ALIGN) __section(".data..kw_irq0");
+ static u8 kw_irq0_pad[KW_IRQ_WORD_ALIGN - sizeof(u32)] __used __section(".data..kw_irq0");
+ 
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_KW_NATIVE
++struct uk_cpu_irq_state uk_cpu_irqs[NR_CPUS] = {
++	[0] = { .flags = ARCH_IRQ_DISABLED, .word = &wasm_host_irqs },
++};
++EXPORT_SYMBOL(uk_cpu_irqs);
++#endif
++
+ /* The other CPUs' words (index 0 is unused: CPU 0's is wasm_host_irqs). */
+ static struct {
+ 	u32 pending;
+@@ -53,8 +63,12 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	u32 *word = kw_irq_word_of(cpu);
+ 
+ 	atomic_or(bits, (atomic_t *)word);
++#ifdef CONFIG_KW_NATIVE
++	uk_futex_wake(word);
++#else
+ 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++#endif
+ }
+ 
+ /*
+@@ -72,11 +86,15 @@ void kw_irq_words_reset(void)
+ 
+ static u32 *kw_this_irq_word(void)
+ {
++#ifdef CONFIG_KW_NATIVE
++	return kw_this_irq_word_ptr();
++#else
+ 	u32 *word;
+ 
+ 	__asm__ volatile("global.get kw_irq_word\n\t"
+ 			 "local.set %0" : "=r"(word));
+ 	return word;
++#endif
+ }
+ #endif
+ 
+@@ -247,15 +265,21 @@ void arch_cpu_idle(void)
+ 	}
+ 
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	/* Stacks of tasks that moved away: dropped before this CPU sleeps. */
+ 	kw_stack_drain();
++#endif
+ 	if (!kw_irq_pending() && timeout != 0) {
+ 		if (smp_processor_id() == 0)
+ 			wasm_idle(timeout);	/* the host's devices may wake it too */
+ 		else
++#ifdef CONFIG_KW_NATIVE
++			uk_futex_wait(kw_this_irq_word(), 0, timeout);
++#else
+ 			/* Until an IPI (kw_irq_raise()) or the timer; no JSPI needed. */
+ 			__builtin_wasm_memory_atomic_wait32((int *)kw_this_irq_word(),
+ 							    0, timeout);
++#endif
+ 	}
+ #else
+ 	if (!READ_ONCE(wasm_host_irqs) && timeout != 0)
+@@ -291,8 +315,12 @@ void kw_cpu_relax(void)
+ {
+ 	unsigned int pending = kw_irq_pending();
+ 
+-	if (likely(!pending))
++	if (likely(!pending)) {
++#ifdef CONFIG_KW_NATIVE
++		__asm__ volatile("pause" ::: "memory");
++#endif
+ 		return;
++	}
+ 	if (arch_local_save_flags() == ARCH_IRQ_ENABLED) {
+ 		kw_irq_flags_set(ARCH_IRQ_DISABLED);
+ 		kw_irq_enable_pending();
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -6,7 +6,11 @@
+ #include <linux/memblock.h>
+ #include <linux/random.h>
+ #include <linux/sched/task_stack.h>
++#include <linux/preempt.h>
++#include <linux/smp.h>
+ #include <linux/start_kernel.h>
++#include <asm/irq.h>
++#include <asm/irqflags.h>
+ #include <asm/kwprof.h>
+ #include <asm/native.h>
+ #include <asm/random.h>
+@@ -20,13 +24,25 @@ static const struct {
+ } image_note __used __aligned(4) __section(".note.unkernel") = {
+ 	sizeof(UK_ELF_NOTE_NAME), sizeof(struct uk_image_info), UK_ELF_NOTE_TYPE_INFO,
+ 	UK_ELF_NOTE_NAME,
+-	{ UK_RUNTIME_ABI_VERSION, UK_DEVICE_ABI_VERSION, UK_ARCH_X86_64, 0, THREAD_SIZE }
++	{
++		UK_RUNTIME_ABI_VERSION,
++		UK_DEVICE_ABI_VERSION,
++		UK_ARCH_X86_64,
++		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
++		THREAD_SIZE,
++	}
+ };
+ 
+ unsigned long uk_phys_base;
++#ifndef CONFIG_SMP
+ struct task_struct *uk_boot_cpu = &init_task;
++#else
++static u64 uk_host_vcpus[NR_CPUS];
++extern void kw_secondary_entry(struct task_struct *idle);
++#endif
+ static struct uk_boot_info boot;
+ static unsigned long peak;
++static u8 uk_host_stage[4096] __aligned(64);
+ 
+ #define UK_CANARY 0x6b77537461636b21UL
+ #define UK_PAINT  0xa5a5a5a5a5a5a5a5UL
+@@ -35,6 +51,7 @@ static void stack_header(struct task_struct *p)
+ {
+ 	unsigned long *base = task_stack_page(p);
+ 
++	BUG_ON(!IS_ALIGNED((unsigned long)base, THREAD_SIZE));
+ 	/* Word zero belongs to STACK_END_MAGIC. */
+ 	base[1] = (unsigned long)p;
+ 	base[2] = UK_CANARY;
+@@ -55,16 +72,51 @@ void uk_prepare_stack(struct task_struct *p)
+ 	p->thread.sp = (unsigned long)sp;
+ }
+ 
+-static s64 host(u32 kind, u64 a0, u64 a1)
++static inline u64 current_host_vcpu(void)
++{
++#ifdef CONFIG_SMP
++	return uk_host_vcpus[uk_raw_cpu()];
++#else
++	return boot.host_vcpu;
++#endif
++}
++
++static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
++{
++	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1, a2 } };
++
++	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
++}
++
++static inline s64 host(u32 kind, u64 a0, u64 a1)
+ {
+-	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1 } };
++	return host3(kind, a0, a1, 0);
++}
++
++#ifdef CONFIG_SMP
++static long uk_host_device_cpu0(void *arg)
++{
++	struct uk_yield_req *req = arg;
++
++	return ((uk_yield_fn_t)boot.yield_entry)(uk_host_vcpus[0], req);
++}
+ 
+-	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, &req);
++static long uk_console_size_cpu0(void *arg)
++{
++	return (long)host(UK_YIELD_CON_SIZE, 0, 0);
+ }
++#endif
+ 
+ s64 uk_host_device(struct uk_yield_req *req)
+ {
+-	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, req);
++#ifdef CONFIG_SMP
++	if (unlikely(uk_raw_cpu() != 0)) {
++		if (!in_atomic() && !irqs_disabled())
++			return kw_host_call(uk_host_device_cpu0, req);
++		WARN_ON_ONCE(1);
++	}
++#endif
++	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), req);
+ }
+ 
+ void uk_check_stack(struct task_struct *p)
+@@ -72,6 +124,7 @@ void uk_check_stack(struct task_struct *p)
+ 	unsigned long *base = task_stack_page(p);
+ 	unsigned long *top = (unsigned long *)task_pt_regs(p);
+ 	unsigned long *q = base + 4;
++	unsigned long used, cur;
+ 
+ 	if (unlikely(base[1] != (unsigned long)p || base[2] != UK_CANARY)) {
+ 		host(UK_YIELD_HALT, 253, 0);
+@@ -80,7 +133,15 @@ void uk_check_stack(struct task_struct *p)
+ 	/* At switch-out (including TASK_DEAD), count touched words below pt_regs. */
+ 	while (q < top && *q == UK_PAINT)
+ 		q++;
+-	peak = max(peak, (unsigned long)(top - q) * sizeof(*q));
++	used = (unsigned long)(top - q) * sizeof(*q);
++	cur = READ_ONCE(peak);
++	while (used > cur) {
++		unsigned long prev = cmpxchg(&peak, cur, used);
++
++		if (prev == cur)
++			break;
++		cur = prev;
++	}
+ }
+ 
+ void __init __noreturn uk_start(const struct uk_boot_info *info);
+@@ -92,21 +153,82 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
+ 	uk_phys_base = boot.arena_base;
+ 	memory_start = CONFIG_KERNEL_START;
+ 	memory_end = boot.ram_size;
++#ifdef CONFIG_SMP
++	uk_host_vcpus[0] = boot.host_vcpu;
++#endif
+ 	stack_header(current);
+ 	if (boot.runtime_abi_version != UK_RUNTIME_ABI_VERSION ||
+-	    boot.struct_size != sizeof(boot) || boot.nr_cpus != 1 ||
++	    boot.struct_size != sizeof(boot) ||
++#ifdef CONFIG_SMP
++	    boot.nr_cpus < 1 || boot.nr_cpus > NR_CPUS ||
++#else
++	    boot.nr_cpus != 1 ||
++#endif
+ 	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, THREAD_SIZE))
+ 		wasm_halt(1);
+ 
+ 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
+ 	reg.linux_banner_gpa = uk_ptr_to_gpa(linux_banner, 1);
+ 	reg.prof_gpa = uk_ptr_to_gpa(&kw_prof, sizeof(kw_prof));
++#ifdef CONFIG_SMP
++	reg.secondary_entry_va = (u64)(unsigned long)kw_secondary_entry;
++#else
+ 	reg.secondary_entry_va = 0;
+-	if (host(UK_YIELD_REGISTER, uk_ptr_to_gpa(&reg, sizeof(reg)), 0))
++#endif
++	if (host3(UK_YIELD_REGISTER, uk_ptr_to_gpa(&reg, sizeof(reg)),
++		  uk_ptr_to_gpa(uk_host_stage, sizeof(uk_host_stage)),
++		  sizeof(uk_host_stage)))
+ 		wasm_halt(1);
+ 	start_kernel();
+ }
+ 
++#ifdef CONFIG_SMP
++void uk_futex_wait(u32 *word, u32 expected, s64 timeout_ns)
++{
++	host3(UK_YIELD_FUTEX_WAIT, uk_ptr_to_gpa(word, sizeof(*word)),
++	      (u64)expected, (u64)timeout_ns);
++}
++
++void uk_futex_wake(u32 *word)
++{
++	host(UK_YIELD_FUTEX_WAKE, uk_ptr_to_gpa(word, sizeof(*word)), 0);
++}
++
++unsigned long wasm_init_flag(void)
++{
++	return 0;
++}
++
++int wasm_cpu_count(void)
++{
++	return (int)boot.nr_cpus;
++}
++
++int wasm_cpu_start(int cpu, struct task_struct *idle)
++{
++	unsigned long *base = task_stack_page(idle);
++	unsigned long *top = (unsigned long *)task_pt_regs(idle);
++	unsigned long stack_top = ALIGN_DOWN((unsigned long)base + THREAD_SIZE - sizeof(struct pt_regs), 16);
++	struct uk_cpu_start_arg arg;
++
++	if (cpu <= 0 || cpu >= NR_CPUS)
++		return -EINVAL;
++	stack_header(idle);
++	((u32 *)base)[6] = (u32)cpu;
++	memset(base + 4, 0xa5, (char *)top - (char *)(base + 4));
++	uk_cpu_irqs[cpu].flags = ARCH_IRQ_DISABLED;
++	uk_cpu_irqs[cpu].word = kw_irq_word_of(cpu);
++
++	arg.cpu = (u32)cpu;
++	arg._pad = 0;
++	arg.idle_va = (u64)(unsigned long)idle;
++	arg.stack_top_va = (u64)stack_top;
++	arg.vcpu_slot_gpa = uk_ptr_to_gpa(&uk_host_vcpus[cpu], sizeof(uk_host_vcpus[cpu]));
++	arg.irq_word_gpa = uk_ptr_to_gpa(kw_irq_word_of(cpu), sizeof(u32));
++	return (int)host(UK_YIELD_CPU_START, uk_ptr_to_gpa(&arg, sizeof(arg)), 0);
++}
++#endif
++
+ void __init wasm_setup_cmdline(void)
+ {
+ 	const char *cmd;
+@@ -171,6 +293,10 @@ ssize_t wasm_console_read(u8 *buf, size_t count)
+ 
+ u32 wasm_driver_console_size(void)
+ {
++#ifdef CONFIG_SMP
++	if (unlikely(uk_raw_cpu() != 0) && !in_atomic() && !irqs_disabled())
++		return (u32)kw_host_call(uk_console_size_cpu0, NULL);
++#endif
+ 	return host(UK_YIELD_CON_SIZE, 0, 0);
+ }
+ 
+@@ -188,7 +314,7 @@ void __noreturn wasm_halt(int code)
+ 	uk_check_stack(current);
+ 	n = scnprintf(buf, sizeof(buf),
+ 		      "native stack peak %lu/%zu bytes below pt_regs, canary OK\n",
+-		      peak, THREAD_SIZE - sizeof(struct pt_regs) - 32);
++		      READ_ONCE(peak), THREAD_SIZE - sizeof(struct pt_regs) - 32);
+ 	wasm_console_write(buf, n);
+ 	host(UK_YIELD_HALT, code, 0);
+ 	BUG();
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -60,18 +60,6 @@
+  * and the exit work (asm/entry-common.h) then releases the task, which the
+  * stopper moves as soon as it is off the CPU.
+  */
+-#define KW_STACK_DROPS	32
+-
+-struct kw_stack_drops {
+-	raw_spinlock_t lock;
+-	unsigned int n;
+-	struct task_struct *task[KW_STACK_DROPS];
+-};
+-
+-static DEFINE_PER_CPU(struct kw_stack_drops, kw_stack_drops) = {
+-	.lock = __RAW_SPIN_LOCK_UNLOCKED(kw_stack_drops.lock),
+-};
+-
+ /* /proc/kwmove */
+ struct kw_move_stats {
+ 	unsigned long released;		/* user tasks switched out where they may move */
+@@ -86,6 +74,19 @@ struct kw_move_stats {
+ 
+ static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++#define KW_STACK_DROPS	32
++
++struct kw_stack_drops {
++	raw_spinlock_t lock;
++	unsigned int n;
++	struct task_struct *task[KW_STACK_DROPS];
++};
++
++static DEFINE_PER_CPU(struct kw_stack_drops, kw_stack_drops) = {
++	.lock = __RAW_SPIN_LOCK_UNLOCKED(kw_stack_drops.lock),
++};
++
+ /* @t started on a fresh stack here: @cpu's host must drop its old one. */
+ static void kw_stack_drop(int cpu, struct task_struct *t)
+ {
+@@ -135,6 +136,7 @@ void kw_stack_drops_reset(void)
+ 	for_each_possible_cpu(cpu)
+ 		WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
+ }
++#endif /* CONFIG_ARCH_TASKS_STAY_ON_CPU */
+ 
+ static int kw_move_show(struct seq_file *m, void *v)
+ {
+@@ -171,7 +173,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ {
+ 	int is_new = 0;
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	int cpu = smp_processor_id();
+ 
+ 	kw_stack_drain();
+@@ -203,6 +205,18 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	}
+ 	if (is_new)
+ 		next->thread.stack_cpu = cpu;
++#elif defined(CONFIG_SMP)
++	int cpu = smp_processor_id();
++
++	/* Native SMP: task stacks live in shared RAM and migrate freely across CPUs. */
++	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
++		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
++		next->thread.stack_cpu = cpu;
++		is_new = 1;
++	} else if (unlikely(next->thread.stack_cpu != cpu)) {
++		next->thread.stack_cpu = cpu;
++		this_cpu_inc(kw_move_stats.moved);
++	}
+ #else
+ 	if (task_thread_info(next)->flags & _TIF_NEVER_RUN) {
+ 		task_thread_info(next)->flags &= ~_TIF_NEVER_RUN;
+@@ -219,7 +233,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 				READ_ONCE(prev->__state) == TASK_DEAD);
+ }
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ /*
+  * A kthread is about to sleep with nothing on its stack that it needs
+  * again (a new one waiting for its first wakeup, a park before its
+@@ -379,7 +393,7 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	/* A parked task is still held here from before it parked (park.c). */
+ 	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
+ 		kw_park_resume(prev);
+@@ -410,8 +424,18 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 
+ 	if (current->thread.fn) {
+ 		/* Kernel thread. Returns only after a successful kernel_execve(). */
++#if defined(CONFIG_SMP) && !defined(CONFIG_ARCH_TASKS_STAY_ON_CPU)
++		bool pin_init = (current->pid == 1);
++
++		if (pin_init)
++			migrate_disable();
++#endif
+ 		current->thread.fn(current->thread.fn_arg);
+ 		current->thread.fn = NULL;
++#if defined(CONFIG_SMP) && !defined(CONFIG_ARCH_TASKS_STAY_ON_CPU)
++		if (pin_init)
++			migrate_enable();
++#endif
+ 	}
+ 
+ 	syscall_exit_to_user_mode(regs);
+@@ -449,7 +473,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	p->thread.park_fn = NULL;
+ 	p->thread.park_arg = NULL;
+ 	p->thread.park_state = KW_PARK_NONE;
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	p->thread.restart_fn = NULL;
+ 	p->thread.movable = 0;
+ 	p->thread.move_to = 0;
+@@ -461,6 +485,11 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	 */
+ 	p->migration_disabled = 0;
+ 	p->cpus_ptr = &p->cpus_mask;
++#elif defined(CONFIG_SMP)
++	p->thread.restart_fn = NULL;
++	p->thread.movable = 0;
++	p->thread.move_to = 0;
++	clear_ti_thread_flag(task_thread_info(p), TIF_KW_MOVE);
+ #endif
+ 
+ 	return 0;
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -29,6 +29,9 @@
+ #include <asm/kwcpu.h>
+ #include <asm/park.h>
+ #include <asm/time.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <asm/wasm.h>
+ 
+ static DECLARE_COMPLETION(cpu_running);
+@@ -76,18 +79,22 @@ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
+ 	return 0;
+ }
+ 
++#ifndef CONFIG_KW_NATIVE
+ static void kw_irq_word_set(u32 *word)
+ {
+ 	__asm__ volatile("local.get %0\n\t"
+ 			 "global.set kw_irq_word" : : "r"(word) : "memory");
+ }
++#endif
+ 
+ asmlinkage void __noreturn kw_secondary_start(void)
+ {
+ 	unsigned int cpu = smp_processor_id();
+ 	struct mm_struct *mm = &init_mm;
+ 
++#ifndef CONFIG_KW_NATIVE
+ 	kw_irq_word_set(kw_irq_word_of(cpu));
++#endif
+ 	/* The idle task runs on this, the thread's first stack. */
+ 	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
+ 	current->thread.stack_cpu = cpu;
+@@ -144,7 +151,7 @@ void arch_send_call_function_ipi_mask(const struct cpumask *mask)
+ 
+ static void __noreturn kw_ipi_stop(void)
+ {
+-	static int never;
++	static u32 never;
+ 
+ 	set_cpu_online(smp_processor_id(), false);
+ 	local_irq_disable();
+@@ -162,7 +169,11 @@ static void __noreturn kw_ipi_stop(void)
+ 			xchg(kw_irq_word_of(0), 0);
+ 			wasm_idle(-1);
+ 		} else
+-			__builtin_wasm_memory_atomic_wait32(&never, 0, -1);
++#ifdef CONFIG_KW_NATIVE
++			uk_futex_wait(&never, 0, -1);
++#else
++			__builtin_wasm_memory_atomic_wait32((int *)&never, 0, -1);
++#endif
+ 	}
+ }
+ 
+@@ -179,9 +190,23 @@ void kw_handle_ipis(u32 bits)
+ long kw_host_call(long (*fn)(void *), void *arg)
+ {
+ 	might_sleep();
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	/* A task in the kernel stays on its CPU (ARCH_TASKS_STAY_ON_CPU). */
+ 	if (!raw_smp_processor_id())
+ 		return fn(arg);
++#else
++	if (!raw_smp_processor_id()) {
++		long ret;
++
++		migrate_disable();
++		if (!raw_smp_processor_id()) {
++			ret = fn(arg);
++			migrate_enable();
++			return ret;
++		}
++		migrate_enable();
++	}
++#endif
+ 	return work_on_cpu(0, fn, arg);
+ }
+ 
+diff --git a/arch/wasm/kernel/switch.S b/arch/wasm/kernel/switch.S
+--- a/arch/wasm/kernel/switch.S
++++ b/arch/wasm/kernel/switch.S
+@@ -8,6 +8,10 @@ _start:
+ 	/* Leave the loader stack before memblock can recycle it. */
+ 	leaq init_stack+THREAD_STACK_START(%rip), %rsp
+ 	movq %rdi, %rdx
++	leaq init_stack(%rip), %rax
++	leaq init_task(%rip), %rcx
++	movq %rcx, 8(%rax)
++	movl $0, 24(%rax)
+ 	leaq init_stack+32(%rip), %rdi
+ 	movl $((THREAD_STACK_START - 32) / 8), %ecx
+ 	movabsq $0xa5a5a5a5a5a5a5a5, %rax
+@@ -25,9 +29,20 @@ wasm_arch_switch:
+ 	pushq %r13
+ 	pushq %r14
+ 	pushq %r15
++#ifdef CONFIG_SMP
++	movq %rsp, %rcx
++	andq $-_THREAD_SIZE, %rcx
++	movl 24(%rcx), %edx
++	movq %rsp, TASK_SP(%rdi)
++	movq TASK_SP(%rsi), %rsp
++	movq %rsp, %rcx
++	andq $-_THREAD_SIZE, %rcx
++	movl %edx, 24(%rcx)
++#else
+ 	movq %rsp, TASK_SP(%rdi)
+ 	movq %rsi, uk_boot_cpu(%rip)
+ 	movq TASK_SP(%rsi), %rsp
++#endif
+ 	movq %rdi, %rax
+ 	popq %r15
+ 	popq %r14
+@@ -42,3 +57,10 @@ ret_from_fork_asm:
+ 	/* %rdi still names prev. The new stack ends just below pt_regs. */
+ 	call __ret_from_fork
+ 	ud2
++
++#ifdef CONFIG_SMP
++	.globl kw_secondary_entry
++kw_secondary_entry:
++	/* Host entered with %rsp % 16 == 8 (SysV function entry ABI) on idle's stack. */
++	jmp kw_secondary_start
++#endif
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -144,10 +144,10 @@ static void do_user_interrupt(struct pt_regs *regs)
+ 
+ void __noreturn user_mode_loop(struct pt_regs *regs)
+ {
+-	struct kw_cpu *cpu = wasm_kw_cpu;
+ 	unsigned int ev;
+ 
+ 	for (;;) {
++		struct kw_cpu *cpu = wasm_kw_cpu;
+ 		u64 prof_rest, step_rest = 0;
+ 		bool prof, step;
+ 
+@@ -248,7 +248,7 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		case KW_EV_BUDGET:
+ 		case KW_EV_INTERRUPT:
+ 			do_user_interrupt(regs);
+-			cpu->budget = KW_SLICE;
++			wasm_kw_cpu->budget = KW_SLICE;
+ 			break;
+ 		default:
+ 			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
+diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
+--- a/arch/wasm/kernel/wait.c
++++ b/arch/wasm/kernel/wait.c
+@@ -40,6 +40,9 @@
+ #include <linux/smp.h>
+ #include <linux/spinlock.h>
+ #include <asm/irq.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <asm/wasm.h>
+ 
+ bool kw_spin_unfair __read_mostly = true;
+@@ -68,11 +71,15 @@ static DEFINE_PER_CPU(void *, kw_csd_waiting);
+ 
+ static __always_inline u32 *kw_word(void)
+ {
++#ifdef CONFIG_KW_NATIVE
++	return kw_this_irq_word_ptr();
++#else
+ 	u32 *word;
+ 
+ 	__asm__ volatile("global.get kw_irq_word\n\t"
+ 			 "local.set %0" : "=r"(word));
+ 	return word;
++#endif
+ }
+ 
+ static __always_inline u64 kw_now(void)
+@@ -135,8 +142,12 @@ static void kw_block(u32 *word)
+ 		return;
+ 	if (cur && arch_local_save_flags() == ARCH_IRQ_ENABLED)
+ 		return;
++#ifdef CONFIG_KW_NATIVE
++	uk_futex_wait(word, cur, (s64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
++#else
+ 	__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
+ 			(u64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
++#endif
+ }
+ 
+ /*
+diff --git a/drivers/tty/hvc/hvc_wasm.c b/drivers/tty/hvc/hvc_wasm.c
+--- a/drivers/tty/hvc/hvc_wasm.c
++++ b/drivers/tty/hvc/hvc_wasm.c
+@@ -160,6 +160,11 @@ static int __init hvc_wasm_init(void)
+ 	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
+ 			NULL))
+ 		pr_warn("hvc_wasm: no input interrupt, polling\n");
++#ifdef CONFIG_SMP
++	local_irq_disable();
++	hvc_wasm_pull();
++	local_irq_enable();
++#endif
+ #endif
+ 	return 0;
+ }

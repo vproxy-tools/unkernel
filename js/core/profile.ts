@@ -410,20 +410,24 @@ export class Profiler {
 	drain(): void {
 		const k = this.k;
 		if (!k || this.tEnd) return;
-		const buf = k.memory.buffer;
+		const mem = k.memory;
+		const buf = mem.buffer;
 		const dv = new DataView(buf);
 		const i32 = k.sharedMemory ? new Int32Array(buf) : null;
 		const u8 = new Uint8Array(buf);
 		for (let c = 0; c < this.perCpu.length; c++) {
 			const r = this.rings + c * this.stride;
-			const head = (i32 ? Atomics.load(i32, (r + R_HEAD) >> 2) : dv.getUint32(r + R_HEAD, true)) >>> 0;
+			const head = (mem.atomicLoadU32
+				? mem.atomicLoadU32(r + R_HEAD)
+				: i32 ? Atomics.load(i32, (r + R_HEAD) >> 2) : dv.getUint32(r + R_HEAD, true)) >>> 0;
 			let tail = dv.getUint32(r + R_TAIL, true);
 			if (head === tail) continue;
 			for (; tail !== head; tail = (tail + 1) >>> 0) {
 				const s = r + R_SAMPLES + (tail % this.ringSize) * this.rec;
 				this.add(dv, u8, s);
 			}
-			if (i32) Atomics.store(i32, (r + R_TAIL) >> 2, tail | 0);
+			if (mem.atomicStoreU32) mem.atomicStoreU32(r + R_TAIL, tail >>> 0);
+			else if (i32) Atomics.store(i32, (r + R_TAIL) >> 2, tail | 0);
 			else dv.setUint32(r + R_TAIL, tail, true);
 		}
 	}
@@ -433,7 +437,10 @@ export class Profiler {
 		if (id > this.paths.length) {
 			const k = this.k!;
 			const nrAt = this.addr + P_NR_FILES;
-			const n = Math.min(this.maxFiles, k.sharedMemory ? Atomics.load(new Int32Array(dv.buffer), nrAt >> 2) >>> 0 : dv.getUint32(nrAt, true));
+			const nrRaw = k.memory.atomicLoadU32
+				? k.memory.atomicLoadU32(nrAt)
+				: k.sharedMemory ? Atomics.load(new Int32Array(dv.buffer), nrAt >> 2) >>> 0 : dv.getUint32(nrAt, true);
+			const n = Math.min(this.maxFiles, nrRaw);
 			// The kernel fills the address at boot, after attach().
 			const files = dv.getUint32(this.addr + P_FILES, true);
 			for (let i = this.paths.length; i < n && files; i++) {

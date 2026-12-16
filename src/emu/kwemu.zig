@@ -19,6 +19,7 @@
 //! runs them, and implements the C ABI (src/a64/run.zig).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
@@ -491,7 +492,11 @@ pub const Cpu = extern struct {
         var level: u6 = 3;
         const pte: u64 = while (true) : (level -= 1) {
             const idx = (va >> (page_shift + 9 * @as(u6, level))) & 511;
-            const e = hostLoad(u64, self.phys_base +% table +% idx * 8);
+            const pte_addr = self.phys_base +% table +% idx * 8;
+            const e = if (comptime core.smp and !builtin.cpu.arch.isWasm())
+                @atomicLoad(u64, @as(*const u64, @ptrFromInt(pte_addr)), .acquire)
+            else
+                hostLoad(u64, pte_addr);
             if (e & pte_v == 0) return self.fault(va, access);
             if (e & (pte_r | pte_w | pte_x) != 0) {
                 if (level != 0) return self.fault(va, access); // no superpages

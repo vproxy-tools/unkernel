@@ -60,6 +60,18 @@ struct uk_kernel_reg {
 
 UK_STATIC_ASSERT(sizeof(struct uk_kernel_reg) == 32, "uk_kernel_reg must be 32 bytes");
 
+/* Argument block passed by GPA in UK_YIELD_CPU_START (req->basic.a0) */
+struct uk_cpu_start_arg {
+    uint32_t cpu;                 /* 1 .. nr_cpus - 1 */
+    uint32_t _pad;
+    uint64_t idle_va;             /* struct task_struct *idle (passed as arg0 to secondary_entry_va) */
+    uint64_t stack_top_va;        /* 16-byte aligned kernel stack top inside idle's stack */
+    uint64_t vcpu_slot_gpa;       /* GPA of u64 slot where libunkernel writes secondary host_vcpu */
+    uint64_t irq_word_gpa;        /* GPA of kw_irq_words[cpu] for host stop/wakeup */
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_cpu_start_arg) == 40, "uk_cpu_start_arg must be 40 bytes");
+
 struct uk_yield_req {
     uint32_t kind;                /* enum uk_yield_kind */
     uint32_t flags;               /* Reserved */

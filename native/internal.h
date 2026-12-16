@@ -44,6 +44,21 @@ typedef struct uk_arena {
     struct uk_arena *next;
 } uk_arena_t;
 
+#define UK_MAX_CPUS 32U
+
+typedef struct uk_vcpu {
+    uk_vcpu_ctx_t   ctx;          /* MUST be offset 0 (aliased as uk_vcpu_ctx_t*) */
+    struct uk_vm   *vm;
+    uint32_t        cpu_id;
+    uint32_t        _pad;
+    uint64_t        irq_word_gpa;
+    HANDLE          thread;
+    volatile LONG   running;
+    volatile void  *wait_addr;
+} uk_vcpu_t;
+
+UK_STATIC_ASSERT(offsetof(uk_vcpu_t, ctx) == 0, "uk_vcpu_t.ctx must be at offset 0");
+
 typedef enum uk_vm_state {
     UK_STATE_IDLE        = 0,
     UK_STATE_RUNNING     = 1,
@@ -54,16 +69,31 @@ typedef enum uk_vm_state {
 
 struct uk_vm {
     uk_arena_t    *arena;
-    uk_vcpu_ctx_t  cpu0;
+    uk_vcpu_t      vcpus[UK_MAX_CPUS];
+    uint32_t       nr_cpus;
+    uint32_t       image_flags;
     uk_host_ops_t  ops;
     volatile LONG  state;
     volatile LONG  stop_requested;
     volatile LONG  destroy_deferred;
+    volatile LONG  sec_halted;
+    int32_t        sec_halt_code;
     uint64_t       host_irqs_gpa;
     uint64_t       linux_banner_gpa;
     uint64_t       prof_gpa;
     uint64_t       secondary_entry_va;
+    uint64_t       host_stage_gpa;
+    uint64_t       host_stage_size;
     int32_t        halt_code;
+
+    /* Secondary CPU console/panic output buffers drained on CPU 0 Central Stack */
+    SRWLOCK        sec_io_lock;
+    uint8_t       *sec_con_buf;
+    size_t         sec_con_len;
+    size_t         sec_con_cap;
+    uint8_t       *sec_panic_buf;
+    size_t         sec_panic_len;
+    size_t         sec_panic_cap;
 };
 
 /* Error formatting helper */

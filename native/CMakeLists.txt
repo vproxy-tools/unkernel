@@ -24,7 +24,7 @@ target_include_directories(libunkernel
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 )
-target_link_libraries(libunkernel PRIVATE bcrypt)
+target_link_libraries(libunkernel PRIVATE bcrypt Synchronization)
 set_target_properties(libunkernel PROPERTIES
     OUTPUT_NAME "libunkernel"
     PREFIX ""

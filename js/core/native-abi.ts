@@ -15,6 +15,12 @@ export interface KernelMemory {
 	 * Guard, RX, or RO pages.
 	 */
 	readonly rwSlice?: (offset: number, len: number) => ArrayBuffer | null;
+	/** Native SMP atomic guest-memory helpers for cross-thread rings/queues. */
+	readonly atomicLoadU16?: (offset: number) => number;
+	readonly atomicStoreU16?: (offset: number, value: number) => void;
+	readonly atomicLoadU32?: (offset: number) => number;
+	readonly atomicStoreU32?: (offset: number, value: number) => void;
+	readonly atomicAndU32?: (offset: number, mask: number) => number;
 }
 
 export const UK_EXIT_IDLE = 1;
@@ -72,7 +78,7 @@ export interface NativeDebugStats {
 
 export interface NativeRuntime {
 	create(opts: NativeVmOptions): NativeVmHandle;
-	defaultKernelPath(): string;
+	defaultKernelPath(smp?: boolean): string;
 	defaultInitrdPath(): string;
 	defaultDataTemplatePath(): string | undefined;
 	debugStats(): NativeDebugStats;

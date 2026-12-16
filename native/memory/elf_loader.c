@@ -271,6 +271,11 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         uk_set_err(err, err_cap, "invalid image thread_size=%u", img_info.thread_size);
         goto cleanup;
     }
+    uint32_t req_cpus = cfg->nr_cpus ? cfg->nr_cpus : 1U;
+    if (req_cpus > 1U && (img_info.flags & UK_IMG_FLAG_SMP) == 0) {
+        uk_set_err(err, err_cap, "kernel image was not built with CONFIG_SMP (nr_cpus=%u)", req_cpus);
+        goto cleanup;
+    }
 
     int force_high = (cfg->flags & UK_CFG_FLAG_FORCE_HIGH_ARENA) != 0;
     arena = uk_arena_alloc(cfg->memory_bytes, img_info.thread_size, force_high, err, err_cap);

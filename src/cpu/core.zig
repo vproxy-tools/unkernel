@@ -8,14 +8,15 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const kwemu_options = @import("kwemu_options");
 pub const fpu = @import("fpu.zig");
 
-/// Several CPUs share the memory (a wasm build with atomics, for an SMP
-/// kernel: zig build -Dkwemu-atomics): exclusives and LSE atomics are
-/// atomic read-modify-writes, a store-exclusive is a compare-and-swap
-/// against the value the load-exclusive read, and barriers are full
-/// barriers. Otherwise one CPU owns the memory and plain accesses suffice.
-pub const smp = builtin.cpu.arch.isWasm() and std.Target.wasm.featureSetHas(builtin.cpu.features, .atomics);
+/// Several CPUs share the memory (a wasm or native build with -Dkwemu-atomics,
+/// for an SMP kernel): exclusives and LSE atomics are atomic read-modify-writes,
+/// a store-exclusive is a compare-and-swap against the value the load-exclusive
+/// read, and barriers are full barriers. Otherwise one CPU owns the memory and
+/// plain accesses suffice.
+pub const smp = (builtin.cpu.arch.isWasm() and std.Target.wasm.featureSetHas(builtin.cpu.features, .atomics)) or kwemu_options.smp;
 
 /// Values match `enum kw_event_kind`.
 pub const Kind = enum(u32) {
