@@ -318,7 +318,7 @@ func main() {
 	mux := http.NewServeMux()
 	wtServer := &webtransport.Server{
 		CheckOrigin: func(r *http.Request) bool { return true },
-		H3: http3.Server{
+		H3: &http3.Server{
 			Addr:            *listenAddr,
 			Handler:         mux,
 			EnableDatagrams: true,
@@ -327,11 +327,12 @@ func main() {
 				NextProtos:   []string{"h3"},
 			},
 			QUICConfig: &quic.Config{
-				EnableDatagrams:       true,
-				MaxIdleTimeout:        60 * time.Second,
-				KeepAlivePeriod:       15 * time.Second,
-				MaxIncomingStreams:    100,
-				MaxIncomingUniStreams: 100,
+				EnableDatagrams:                  true,
+				EnableStreamResetPartialDelivery: true,
+				MaxIdleTimeout:                   60 * time.Second,
+				KeepAlivePeriod:                  15 * time.Second,
+				MaxIncomingStreams:               100,
+				MaxIncomingUniStreams:            100,
 			},
 		},
 	}

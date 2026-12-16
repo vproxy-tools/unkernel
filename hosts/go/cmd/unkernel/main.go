@@ -53,6 +53,9 @@ func run(args []string) int {
 		consoleMode  = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
 		showBootLog  = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
 		timeout      = fs.Duration("timeout", 0, "optional overall timeout (e.g. 60s)")
+		wtURL        = fs.String("wt", "", "WebTransport L2 bridge URL (e.g. https://172.x.x.x:4433/net)")
+		wtHash       = fs.String("wt-hash", "", "SHA-256 cert hash for self-signed WebTransport server (base64 or hex)")
+		wtInsecure   = fs.Bool("wt-insecure", false, "skip TLS verification for WebTransport server (dev only)")
 		disks        multiFlag
 	)
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
@@ -84,6 +87,15 @@ func run(args []string) int {
 		conOut = os.Stderr
 	}
 
+	var wtCfg *unkernel.WebTransportConfig
+	if *wtURL != "" {
+		wtCfg = &unkernel.WebTransportConfig{
+			URL:      *wtURL,
+			CertHash: *wtHash,
+			Insecure: *wtInsecure,
+		}
+	}
+
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		DLLPath:      *dllPath,
 		KernelPath:   *kernelPath,
@@ -92,6 +104,7 @@ func run(args []string) int {
 		DataDisk:     *dataDisk,
 		DataTemplate: *dataTemplate,
 		Disks:        diskCfgs,
+		WebTransport: wtCfg,
 		Cmdline:      *cmdline,
 		MemoryMiB:    *memoryMiB,
 		CPUs:         uint32(*cpus),

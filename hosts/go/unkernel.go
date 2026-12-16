@@ -14,6 +14,8 @@ import (
 
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/kwtty"
+	"unkernel-host/internal/netdev"
+	"unkernel-host/internal/netdev/webtransport"
 	"unkernel-host/internal/runtime"
 	"unkernel-host/internal/vsock"
 )
@@ -23,6 +25,7 @@ type VM struct {
 	rt    *runtime.VM
 	blk   *disk.Host
 	vsock *vsock.Host
+	net   *netdev.Host
 }
 
 // Start boots a new native unkernel VM with configured disks and vsock transport.
@@ -104,6 +107,16 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		openedDisks = append(openedDisks, d)
 	}
 
+	netDevice := cfg.NetDevice
+	if netDevice == nil && cfg.WebTransport != nil {
+		wtDev, err := webtransport.New(*cfg.WebTransport)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("unkernel: configure webtransport: %w", err)
+		}
+		netDevice = wtDev
+	}
+
 	v := &VM{}
 	rt, err := runtime.Start(ctx, runtime.Options{
 		DLLPath:         cfg.DLLPath,
@@ -123,6 +136,9 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 			if len(openedDisks) > 0 {
 				v.blk = disk.NewHost(r, openedDisks)
 			}
+			if netDevice != nil {
+				v.net = netdev.NewHost(r, netDevice)
+			}
 			if !cfg.DisableVsock {
 				v.vsock = vsock.NewHost(r)
 			}
@@ -130,6 +146,9 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	})
 	if err != nil {
 		closeOpened()
+		if netDevice != nil {
+			_ = netDevice.Close()
+		}
 		return nil, err
 	}
 	v.rt = rt
@@ -157,6 +176,14 @@ func (v *VM) BlockStats() BlockStats {
 		return BlockStats{}
 	}
 	return v.blk.Stats()
+}
+
+// NetStats returns kwnet frame counters (zero value if networking is disabled).
+func (v *VM) NetStats() NetStats {
+	if v.net == nil {
+		return NetStats{}
+	}
+	return v.net.Stats()
 }
 
 // Exec runs a program in the guest over kwtty PIPES mode and returns its output and exit code.

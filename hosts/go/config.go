@@ -8,6 +8,8 @@ import (
 
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/kwtty"
+	"unkernel-host/internal/netdev"
+	"unkernel-host/internal/netdev/webtransport"
 	"unkernel-host/internal/runtime"
 )
 
@@ -28,6 +30,15 @@ type ExitResult = runtime.ExitResult
 
 // BlockStats reports block I/O statistics.
 type BlockStats = disk.Stats
+
+// NetStats reports kwnet frame statistics.
+type NetStats = netdev.Stats
+
+// NetDevice is a pluggable L2 Ethernet device backend for kwnet (eth0).
+type NetDevice = netdev.Device
+
+// WebTransportConfig configures an HTTP/3 WebTransport L2 Ethernet bridge.
+type WebTransportConfig = webtransport.Options
 
 // ExecOptions configures a VM.Exec invocation.
 type ExecOptions struct {
@@ -81,6 +92,10 @@ type Config struct {
 	DataTemplate string
 	// Disks attaches additional block devices in order.
 	Disks []DiskConfig
+	// WebTransport attaches an HTTP/3 WebTransport L2 bridge as eth0.
+	WebTransport *WebTransportConfig
+	// NetDevice attaches a custom L2 Ethernet NetDevice as eth0 (takes precedence over WebTransport).
+	NetDevice NetDevice
 	// DisableVsock disables kwvsock (default false: vsock is enabled for kwtty/Exec/9P).
 	DisableVsock bool
 	// Cmdline is the Linux kernel command line (default "console=hvc0 rdinit=/init").
