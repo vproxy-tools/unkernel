@@ -88,6 +88,11 @@ type MountConfig struct {
 	ReadOnly  bool
 }
 
+// DefaultCmdline is the default Linux kernel command line when Config.Cmdline is empty.
+// It matches the bundled WASM kernel command line and disables fallback virtual/tunnel
+// interfaces (bond0, ifb0/1, tunl0, gre0, sit0, ip6tnl0, etc.).
+const DefaultCmdline = "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
+
 // Config configures a native unkernel VM instance.
 type Config struct {
 	// DLLPath optionally overrides the path to libunkernel.dll.
@@ -117,7 +122,7 @@ type Config struct {
 	NetDevice NetDevice
 	// DisableVsock disables kwvsock (default false: vsock is enabled for kwtty/Exec/9P).
 	DisableVsock bool
-	// Cmdline is the Linux kernel command line (default "console=hvc0 rdinit=/init").
+	// Cmdline is the Linux kernel command line (default DefaultCmdline).
 	Cmdline string
 	// MemoryMiB sets guest RAM size in MiB (default 256, max 4096).
 	MemoryMiB uint64

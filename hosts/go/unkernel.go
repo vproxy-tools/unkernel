@@ -137,7 +137,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	}
 	cmdline := cfg.Cmdline
 	if cmdline == "" {
-		cmdline = "console=hvc0 rdinit=/init"
+		cmdline = DefaultCmdline
 	}
 
 	// Open configured block devices before starting CPU 0.

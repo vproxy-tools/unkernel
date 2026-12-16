@@ -1494,7 +1494,7 @@ export class Kernel {
 		if (this.opts.restore) throw new Error("snapshot restore is not supported in native mode yet");
 		const memoryMiB = this.opts.memoryMiB ?? 512;
 		const memoryBytes = Math.ceil((memoryMiB * 1024 * 1024) / 65536) * 65536;
-		const cmdline = this.opts.cmdline ?? "console=hvc0 rdinit=/init";
+		const cmdline = this.opts.cmdline ?? "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none";
 		let deviceHandler: ((deviceId: number, opId: number, argc: number) => number | bigint) | undefined;
 
 		let vm: NativeVmHandle;
