@@ -29,6 +29,7 @@ import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from 
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+import type { NativeRuntime } from "./native-abi.ts";
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import { WebTransportNetDevice } from "./net-webtransport.ts";
@@ -81,6 +82,13 @@ export interface CreateKernelOptions {
 	 * another count rejects (every task resumes on the CPU it ran on).
 	 */
 	restore?: KernelSnapshot;
+	/**
+	 * Run on the native C/libunkernel backend (Node.js only, no WebAssembly or JSPI).
+	 * `kernel` may be omitted (uses the checkout's native/build/vmlinux.elf) or set to a vmlinux.elf path.
+	 */
+	native?: boolean;
+	/** Native mode test flag: force guest RAM arena above 4 GiB. */
+	forceHighArena?: boolean;
 	/**
 	 * The kernel: a URL (a path or file: URL on Node), bytes, a Response or
 	 * a compiled WebAssembly.Module. Default: the bundled kernel
@@ -503,6 +511,10 @@ export interface Platform {
 	vk?: () => VkPlatform;
 	/** The Tailscale client (`net.tailscale`), imported on demand (tailscale-load.ts); the entries have it, the kernel workers not (it runs on the owner). */
 	tailscale?: () => Promise<typeof import("./tailscale/client.ts")>;
+	/** Native backend runtime (Node.js only; loads libunkernel via N-API). */
+	native?: () => NativeRuntime;
+	/** Resolve a file: URL or local file path to a host path (Node.js only). */
+	localPath?: (src: URL | string) => string | undefined;
 }
 
 /**
@@ -706,7 +718,7 @@ function isBackend(n: NetDevice | NetBackend): n is NetBackend {
 export class KernelInstance implements KernelHandle {
 	/** The low-level runtime object (imports, memory, IRQ bits). */
 	readonly kernel: Kernel;
-	readonly module: WebAssembly.Module;
+	readonly module: WebAssembly.Module | undefined;
 	/** The command line it booted with. */
 	readonly cmdline: string;
 	/** The network device, if any. */
@@ -737,7 +749,7 @@ export class KernelInstance implements KernelHandle {
 	#tailscale: TailscaleClient | undefined;
 
 	/** @internal Use createKernel(). */
-	constructor(kernel: Kernel, module: WebAssembly.Module, cmdline: string, net: NetDevice | undefined, compileMs: number) {
+	constructor(kernel: Kernel, module: WebAssembly.Module | undefined, cmdline: string, net: NetDevice | undefined, compileMs: number) {
 		this.kernel = kernel;
 		this.module = module;
 		this.cmdline = cmdline;
@@ -1057,6 +1069,11 @@ export class KernelInstance implements KernelHandle {
 		return this.exited;
 	}
 
+	/** Release native VM resources and detach external ArrayBuffers (idempotent). */
+	destroy(): void {
+		this.kernel.destroy();
+	}
+
 	stats(): InstanceStats {
 		const k = this.kernel;
 		return {
@@ -1184,8 +1201,17 @@ export function createKernelOn(platform: Platform, opts: CreateKernelOptions & {
 export function createKernelOn(platform: Platform, opts?: CreateKernelOptions & { worker?: false }): Promise<KernelInstance>;
 export function createKernelOn(platform: Platform, opts?: CreateKernelOptions & WorkerOption): Promise<KernelHandle>;
 export async function createKernelOn(platform: Platform, opts: CreateKernelOptions & WorkerOption = {}): Promise<KernelHandle> {
-	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
-		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
+	if (!opts.native) {
+		if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
+			throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
+	} else {
+		if (!platform.native)
+			throw new BootError("support", "Native mode is only available on Node.js");
+		if (opts.worker)
+			throw new BootError("support", "Native mode does not support worker: true");
+		if (opts.restore)
+			throw new BootError("support", "Native mode does not support snapshot restore yet");
+	}
 	const restoring = opts.restore;
 	if (restoring) {
 		// A snapshot of an SMP machine boots the SMP kernel with its CPUs, unless told otherwise.
@@ -1232,22 +1258,60 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
 
-	const t0 = performance.now();
-	const kernelSource = opts.kernel ?? platform.defaultKernel();
-	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
-	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 }),
-		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
-	]);
-	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
-	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(module) });
-	if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
+	let module: WebAssembly.Module | undefined;
+	let initrdBytes: Uint8Array | null | undefined;
+	let nativeKernelPath: string | undefined;
+	let nativeInitrdPath: string | undefined;
+	let nativeRuntime: NativeRuntime | undefined;
+	let compileMs = 0;
+	let bundled: { initrd?: Uint8Array; cmdline?: string; datadisk?: Uint8Array } = {};
 
-	const bundled = bundledBoot(module);
+	if (opts.native) {
+		nativeRuntime = platform.native!();
+		const ksrc = opts.kernel;
+		if (ksrc === undefined) {
+			nativeKernelPath = nativeRuntime.defaultKernelPath();
+		} else if (typeof ksrc === "string" || ksrc instanceof URL) {
+			nativeKernelPath = platform.localPath?.(ksrc) ?? String(ksrc);
+		} else {
+			throw new BootError("boot", "native mode requires kernel to be a file path to vmlinux.elf");
+		}
+		if (opts.initrd === null) {
+			initrdBytes = null;
+		} else if (opts.initrd === undefined) {
+			nativeInitrdPath = nativeRuntime.defaultInitrdPath();
+		} else if (typeof opts.initrd === "string" || opts.initrd instanceof URL) {
+			const lp = platform.localPath?.(opts.initrd);
+			if (lp && !lp.endsWith(".gz")) {
+				nativeInitrdPath = lp;
+			} else {
+				initrdBytes = await loadBytes(opts.initrd, { ...loadOpts, what: "initrd" });
+			}
+		} else {
+			initrdBytes = await loadBytes(opts.initrd, { ...loadOpts, what: "initrd" });
+		}
+		if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
+	} else {
+		const t0 = performance.now();
+		const kernelSource = opts.kernel ?? platform.defaultKernel();
+		if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
+		const [mod, rd] = await Promise.all([
+			loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 }),
+			opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
+		]);
+		module = mod;
+		initrdBytes = rd;
+		compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
+		if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(module) });
+		if (signal?.aborted) throw new BootError("download", "aborted", { cause: signal.reason });
+		bundled = bundledBoot(module);
+	}
+
 	const initrd = initrdBytes === undefined ? bundled.initrd ?? null : initrdBytes;
+	const hasInitrd = !!(nativeInitrdPath || initrd?.length);
 	const log = opts.log ?? ((m: string) => console.error(m));
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
-	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
+	if (opts.distro !== undefined && !hasInitrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
 	const distro = opts.distro === undefined ? undefined : await openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec);
 	const items = opts.disks ?? [];
@@ -1262,8 +1326,10 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
-	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
-		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
+	const cmdline = opts.cmdline ?? (opts.native
+		? (disks.length && !hasInitrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none")
+		: (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+			: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init"));
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;
@@ -1309,7 +1375,13 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	try {
 		kernel = new Kernel({
 			module, initrd, cmdline, disks, net,
-			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
+			native: nativeRuntime ? {
+				runtime: nativeRuntime,
+				kernelPath: nativeKernelPath!,
+				initrdPath: nativeInitrdPath,
+				forceHighArena: opts.forceHighArena,
+			} : undefined,
+			memoryMiB: opts.memoryMiB ?? (opts.native ? 512 : platform.defaultMemoryMiB?.() ?? 2048),
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,

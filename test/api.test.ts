@@ -38,11 +38,15 @@ const { createKernel, ConsoleRouter, NetStack, directBackend, wispBackend, FileD
 type Instance = Awaited<ReturnType<typeof createKernel>>;
 type CameraPixelFormat = import("../js/node.ts").CameraPixelFormat;
 type CameraFormat = import("../js/node.ts").CameraFormat;
+const testNative = !!process.env.UNKERNEL_TEST_NATIVE;
+const nativeSkip = testNative ? "WASM/worker/snapshot-only test" : false;
 /** The kernel under test: UNKERNEL_TEST_KERNEL (a bundle, e.g. from a build of your own), else the bundled one. */
-const testKernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
+const testKernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL)
+	: testNative ? fileURLToPath(new URL("../native/build/vmlinux.elf", import.meta.url)) : undefined;
+const nativeInitrd = testNative ? fileURLToPath(new URL("../native/build/base.cpio", import.meta.url)) : undefined;
 const kernelFile = testKernel ?? fileURLToPath(bundledKernelUrl);
 /** UNKERNEL_TEST_CPUS: CPUs to offer an SMP kernel under test. */
-const testCpus = Number(process.env.UNKERNEL_TEST_CPUS) || undefined;
+const testCpus = testNative ? undefined : (Number(process.env.UNKERNEL_TEST_CPUS) || undefined);
 /** Kernel messages a restored machine must not show (a WARN, an RCU stall, an idle state out of balance, a hung task). */
 const KERNEL_TROUBLE = "WARNING|BUG|INFO: rcu| stall|not watching|blocked for more|Oops|Call trace|NOHZ";
 /** The kernel under test compiled once by the test (a Module skips the SMP patch, so this applies it for UNKERNEL_TEST_CPUS > 1). */
@@ -50,7 +54,7 @@ const compileTestKernel = () => sdk.loadKernelModule(readFileSync(kernelFile), {
 
 /** The shell prompts: the base shell's (guest/base/initramfs/etc/profile), Alpine's (guest/distro/alpine/rootfs). */
 const PROMPT = /base\x1b\[0m \S* # |⇒/;
-const CONCURRENCY = Number(process.env.UNKERNEL_TEST_CONCURRENCY) || availableParallelism();
+const CONCURRENCY = Number(process.env.UNKERNEL_TEST_CONCURRENCY) || (testNative ? 4 : availableParallelism());
 
 /** Does the kernel under test have kwvsock (net/vmw_vsock/kwvsock.c) and kwshm (drivers/misc/kwshm.c)? */
 const kernelBytes = readFileSync(kernelFile);
@@ -59,18 +63,18 @@ const distroDir = path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? fileURLTo
 const alpine = (kernelBytes.includes("cannot find valid erofs superblock") ? ["erofs", "ext4"] : ["ext4", "erofs"])
 	.map((f) => path.join(distroDir, `alpine.${f}`)).find((f) => existsSync(f));
 const noAlpine = !alpine && `no ${path.join(distroDir, "alpine.erofs")} (kernel/build.sh distro alpine)`;
-const kernelModule = await WebAssembly.compile(kernelBytes);
-const kernelImports = WebAssembly.Module.imports(kernelModule);
+const kernelModule = testNative ? undefined : await WebAssembly.compile(kernelBytes);
+const kernelImports = kernelModule ? WebAssembly.Module.imports(kernelModule) : [];
 /** 9p adds no import; its client's version string is in the kernel only with NET_9P (kw_defconfig). */
 const kernelHas9p = kernelBytes.includes("9P2000.L");
-const kernelHasVsock = kernelImports.some((i) => i.name === "wasm_driver_vsock_init");
-const kernelHasShm = kernelImports.some((i) => i.name === "wasm_driver_shm_init");
+const kernelHasVsock = testNative ? kernelBytes.includes("kwvsock") : kernelImports.some((i) => i.name === "wasm_driver_vsock_init");
+const kernelHasShm = testNative ? kernelBytes.includes("kwshm") : kernelImports.some((i) => i.name === "wasm_driver_shm_init");
 /** Was kwemu built with its JIT tier (kw_host_jit_*)? kernel/build.sh builds it unless KWEMU_JIT=0 (.agents/a64/jit.md). */
-const kernelHasJit = kernelImports.some((i) => i.name === "kw_host_jit_caps");
+const kernelHasJit = testNative ? false : kernelImports.some((i) => i.name === "kw_host_jit_caps");
 /** Does the bundle carry the SMP kernel (its patch; kernel.md, Two kernels)? */
-const hasSmpPatch = WebAssembly.Module.customSections(kernelModule, "unkernel.kernel.smp.kwpatch").length > 0;
+const hasSmpPatch = kernelModule ? WebAssembly.Module.customSections(kernelModule, "unkernel.kernel.smp.kwpatch").length > 0 : false;
 /** The capture tests' guest programs (guest/src/test/kwrec.c, kwcap.c), or a reason to skip them: a release bundle (KW_RELEASE=1, the release's package test) has them only in base-test.cpio. */
-const bundleInitrd = Buffer.from(bundledBoot(kernelModule).initrd ?? []);
+const bundleInitrd = testNative ? readFileSync(nativeInitrd!) : Buffer.from(bundledBoot(kernelModule!).initrd ?? []);
 const noCaptureTools = !(bundleInitrd.includes("usr/bin/kwrec") && bundleInitrd.includes("usr/bin/kwcap")) && "the bundle's initramfs has no kwrec and kwcap (a release build)";
 
 type BootOptions = NonNullable<Parameters<typeof createKernel>[0]>;
@@ -80,12 +84,14 @@ type BootOptions = NonNullable<Parameters<typeof createKernel>[0]>;
  * thread (about 0.2 s of patching), and the suite's boots at once held this thread, where the inline kernels and the
  * device sources run, for 3 s and more. sharedKernel() still boots the bundle.
  */
-const smpTestKernel = (testCpus ?? 1) > 1 ? await compileTestKernel() : undefined;
+const smpTestKernel = !testNative && (testCpus ?? 1) > 1 ? await compileTestKernel() : undefined;
 // A failed assertion must not leave a kernel running (it would keep the test process alive).
 // Each test stops its own kernels: a shared afterEach would stop the kernels of tests still running.
 const boot = async (t: { after(fn: () => unknown): void }, opts: BootOptions) => {
 	const kernel = smpTestKernel && (opts.cpus ?? testCpus ?? 1) > 1 ? smpTestKernel : testKernel;
-	const vm = await createKernel({ kernel, cpus: testCpus, ...opts });
+	const vm = await createKernel(testNative
+		? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 256, ...opts }
+		: { kernel, cpus: testCpus, ...opts });
 	t.after(() => vm.stop({ reason: "test cleanup" }));
 	return vm;
 };
@@ -93,19 +99,25 @@ const boot = async (t: { after(fn: () => unknown): void }, opts: BootOptions) =>
 function sharedKernel(opts: () => BootOptions) {
 	const k = {} as { vm: Instance } & ReturnType<typeof screen>;
 	before(async () => {
-		k.vm = await createKernel({ kernel: testKernel, cpus: testCpus, ...opts() });
+		k.vm = await createKernel(testNative
+			? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 256, ...opts() }
+			: { kernel: testKernel, cpus: testCpus, ...opts() });
 		Object.assign(k, screen(k.vm));
 	});
 	after(async () => { await k.vm?.stop({ reason: "test cleanup" }); });
 	return k;
 }
-const MODES = [{ worker: false, name: "inline" }, { worker: true, name: "worker" }] as const;
+const MODES = testNative
+	? [{ worker: false, name: "inline" }] as const
+	: [{ worker: false, name: "inline" }, { worker: true, name: "worker" }] as const;
 /** Also worker mode with messages for console and evdev input and frames (the transport of a browser page that is not cross-origin isolated). */
-const TRANSPORTS = [
-	{ worker: false, shared: undefined, name: "inline", transport: "inline" },
-	{ worker: true, shared: undefined, name: "worker", transport: "shared" },
-	{ worker: true, shared: false, name: "worker, messages", transport: "messages" },
-] as const;
+const TRANSPORTS = testNative
+	? [{ worker: false, shared: undefined, name: "inline", transport: "inline" }] as const
+	: [
+		{ worker: false, shared: undefined, name: "inline", transport: "inline" },
+		{ worker: true, shared: undefined, name: "worker", transport: "shared" },
+		{ worker: true, shared: false, name: "worker, messages", transport: "messages" },
+	] as const;
 
 /** Collects console text and lets a test wait for a pattern. */
 function screen(vm: Instance) {
@@ -131,6 +143,19 @@ function screen(vm: Instance) {
 	};
 	return { s, waitFor };
 }
+
+/** A shell command's output on the console, between markers of its own. */
+const shell = (vm: Instance, a: ReturnType<typeof screen>) => {
+	let n = 0;
+	return async (cmd: string, ms?: number): Promise<string> => {
+		const tag = `Q${++n}x${Math.floor(Math.random() * 1e6)}`;
+		const from = a.s.text.length;
+		vm.write(`echo ${tag}-B; ${cmd}; echo ${tag}-E\n`);
+		const re = new RegExp(`\\n${tag}-B\\r?\\n([\\s\\S]*?)${tag}-E\\r?\\n`);
+		await a.waitFor(re, from, ms);
+		return re.exec(a.s.text.slice(from))![1]!.replace(/\r/g, "");
+	};
+};
 /**
  * The value of a guest's background counter, a loop of `echo $i > FILE`; `read` gives `cat FILE`'s output. The echo
  * truncates the file before it writes, so a read in between finds it empty: read again then (a fork per write instead,
@@ -181,9 +206,9 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			assert.equal(vm.transport, transport);
 			assert.equal("kernel" in vm, !worker, "the low-level kernel only inline");
 			assert.equal(vm instanceof sdk.WorkerKernel, worker);
-			assert.equal(vm.memoryMiB, 2048);
-			assert.equal(vm.memory64, false);
-			assert.ok(stages.includes("compiled") && stages.includes("memory") && stages.at(-1) === "start", stages.join(","));
+			assert.equal(vm.memoryMiB, testNative ? 256 : 2048);
+			assert.equal(vm.memory64, testNative ? true : false);
+			assert.ok((testNative || stages.includes("compiled")) && stages.includes("memory") && stages.at(-1) === "start", stages.join(","));
 			assert.match(vm.cmdline, /rdinit=/);
 			await waitFor(PROMPT);
 			assert.match(s.text, /Linux version/, "the stream starts at the first byte");
@@ -249,8 +274,8 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			assert.equal(res.kind, "stopped");
 			assert.equal(res.reason, "test over");
 			const st = vm.stats();
-			assert.ok(st.switches > 0 && st.uptimeMs > 0 && st.compileMs > 0, JSON.stringify(st));
-			assert.ok(st.jit.enabled, "JIT on by default");
+			assert.ok((testNative ? (st.idles > 0 || st.yields > 0) : (st.switches > 0 && st.compileMs > 0)) && st.uptimeMs > 0, JSON.stringify(st));
+			if (!testNative) assert.ok(st.jit.enabled, "JIT on by default");
 			assert.equal(await vm.sync(), true, "sync() after the exit: nothing to flush");
 		});
 	});
@@ -276,7 +301,9 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		setFlagsFromString("--expose-gc");
 		const gc = runInNewContext("gc") as () => void;
 		const memory = await (async () => {
-			const vm = await createKernel({ kernel: testKernel, cpus: testCpus, log: () => {}, onProgress: () => {} });
+			const vm = await createKernel(testNative
+				? { native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 128, log: () => {}, onProgress: () => {} }
+				: { kernel: testKernel, cpus: testCpus, log: () => {}, onProgress: () => {} });
 			try {
 				await screen(vm).waitFor(PROMPT);
 				return new WeakRef(vm.kernel.memory);
@@ -291,7 +318,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.equal(memory.deref(), undefined, "the stopped kernel's memory is still reachable");
 	});
 
-	test("worker mode: exit codes (restart, panic)", async (t) => {
+	test("worker mode: exit codes (restart, panic)", { skip: nativeSkip }, async (t) => {
 		await Promise.all([
 			(async () => {
 				const vm = await boot(t, { worker: true, log: () => {} });
@@ -312,7 +339,10 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		await Promise.all(MODES.map(async ({ worker, name }) => {
 			// Aborted as the kernel is set up, before it has started: rejected.
 			const ac = new AbortController();
-			const err = await createKernel({
+			const err = await createKernel(testNative ? {
+				native: true, kernel: testKernel, initrd: nativeInitrd, memoryMiB: 128, log: () => {}, signal: ac.signal,
+				onProgress: (p) => { if (p.stage === "instantiate" || p.stage === "start") ac.abort(); },
+			} : {
 				kernel: testKernel, cpus: testCpus, worker, log: () => {}, signal: ac.signal,
 				onProgress: (p) => { if (p.stage === "instantiate" || p.stage === "start") ac.abort(); },
 			}).then((vm) => { t.after(() => vm.stop({ reason: "test cleanup" })); }, (e: unknown) => e);
@@ -335,7 +365,7 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 	// ES module syntax (each is a data:text/javascript URL; build.config.ts). The child runs a
 	// script file, not -e with --input-type=module: workers inherit that flag too, which would
 	// hide the failure. From source the workers are .ts files of a "type": "module" package.
-	test("worker mode under node --no-experimental-detect-module: the kernel worker and its CPU workers start", async (t) => {
+	test("worker mode under node --no-experimental-detect-module: the kernel worker and its CPU workers start", { skip: nativeSkip }, async (t) => {
 		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-detect-"));
 		t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -353,7 +383,7 @@ console.log(stdout.trim());
 		assert.equal(stdout.trim(), String(cpus));
 	});
 
-	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", async (t) => {
+	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", { skip: nativeSkip }, async (t) => {
 		const file = kernelFile;
 		const bytes = new Uint8Array(readFileSync(file));
 		const module = await WebAssembly.compile(bytes);
@@ -384,7 +414,7 @@ console.log(stdout.trim());
 		assert.equal(bytes.byteLength, readFileSync(file).byteLength, "the caller's bytes are not detached");
 	});
 
-	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", async (t) => {
+	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", { skip: nativeSkip }, async (t) => {
 		const url = testKernel ? pathToFileURL(testKernel) : bundledKernelUrl;
 		const up = await sdk.loadKernelModule(url);
 		assert.ok(up instanceof WebAssembly.Module);
@@ -404,7 +434,7 @@ console.log(stdout.trim());
 		}));
 	});
 
-	test("worker mode rejects device objects (naming the spec instead)", async (t) => {
+	test("worker mode rejects device objects (naming the spec instead)", { skip: nativeSkip }, async (t) => {
 		const disk = { size: 1 << 20, read: () => {} } as unknown as import("../js/node.ts").BlockDevice;
 		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "file", path: "/nonexistent" }, disk] }), (e: Error) =>
 			e.name === "BootError" && /disks\[1\] is a BlockDevice object, which cannot cross to the worker; pass a spec instead: \{ kind: "file", path \}/.test(e.message));
@@ -490,7 +520,7 @@ console.log(stdout.trim());
 		assert.ok(st.sound && st.sound.frames === 66150, JSON.stringify(st.sound));
 	});
 
-	for (const shared of [true, false]) test(`worker mode with a busy guest (${shared ? "shared memory" : "messages"}): 150 KB of console input arrives whole and in order; readFrame() and keys while it runs (Alpine)`, { skip: noAlpine }, async (t) => {
+	for (const shared of [true, false]) test(`worker mode with a busy guest (${shared ? "shared memory" : "messages"}): 150 KB of console input arrives whole and in order; readFrame() and keys while it runs (Alpine)`, { skip: noAlpine || nativeSkip }, async (t) => {
 		const vm = await boot(t, { worker: true, shared, log: () => {}, distro: alpine!, display: { width: 320, height: 240 } });
 		assert.equal(vm.transport, shared ? "shared" : "messages");
 		const { s, waitFor } = screen(vm);
@@ -835,7 +865,7 @@ console.log(stdout.trim());
 		assert.ok(st.chunks && st.chunks.dropped > 0 && st.chunks.delivered >= 161 && st.chunks.tooLarge === 0 && st.blackFrames === 0, JSON.stringify(st));
 	});
 
-	test("sound: worker mode delivers PCM via SharedArrayBuffer SoundSink.onRing without wake messages (Alpine)", { skip: noAlpine }, async (t) => {
+	test("sound: worker mode delivers PCM via SharedArrayBuffer SoundSink.onRing without wake messages (Alpine)", { skip: nativeSkip || noAlpine }, async (t) => {
 		let reader: InstanceType<typeof sdk.SoundRingReader> | undefined;
 		let totalFrames = 0;
 		const formats = new Set<string>();
@@ -926,15 +956,17 @@ console.log(stdout.trim());
 	for (const { worker, name } of MODES) test(`data disk from the bundled template: sync() saves what the guest has not written back (${name}${worker ? ", a file disk spec" : ""})`, async (t) => {
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
 		try {
-			const module = await WebAssembly.compile(readFileSync(kernelFile));
-			const tpl = bundledBoot(module).datadisk;
+			const module = testNative ? undefined : await WebAssembly.compile(readFileSync(kernelFile));
+			const tpl = testNative
+				? readFileSync(fileURLToPath(new URL("../vendor/build/disk/kwdata.kwsparse.gz", import.meta.url)))
+				: bundledBoot(module!).datadisk;
 			assert.ok(tpl, "the bundle carries the data disk template (kernel/build.sh datadisk)");
 			const file = path.join(dir, "data.img");
 			await createImageFromKwsparse(file, tpl);
 			// Inline: a FileDisk object (the caller closes it); worker: a spec, built and closed in the worker.
 			let disk: InstanceType<typeof FileDisk> | undefined;
 			const disks = () => (worker ? [{ kind: "file" as const, path: file }] : [disk = new FileDisk(file)]);
-			let vm = await boot(t, { worker, kernel: module, disks: disks(), log: () => {} });
+			let vm = await boot(t, { worker, ...(module ? { kernel: module } : {}), disks: disks(), log: () => {} });
 			let { s, waitFor } = screen(vm);
 			await waitFor(PROMPT);
 			let at = s.text.length;
@@ -950,7 +982,7 @@ console.log(stdout.trim());
 			assert.equal((await vm.stop({ reason: "no clean shutdown" })).kind, "stopped");
 			disk?.close();
 
-			vm = await boot(t, { worker, kernel: module, disks: disks(), log: () => {} });
+			vm = await boot(t, { worker, ...(module ? { kernel: module } : {}), disks: disks(), log: () => {} });
 			({ s, waitFor } = screen(vm));
 			await waitFor(PROMPT);
 			at = s.text.length;
@@ -1049,7 +1081,7 @@ console.log(stdout.trim());
 		}
 	});
 
-	test("worker mode: Wisp from a net spec reaches a local Wisp server", async (t) => {
+	test("worker mode: Wisp from a net spec reaches a local Wisp server", { skip: nativeSkip }, async (t) => {
 		const { withWisp } = await import("./net-helpers.ts");
 		await withWisp(async (_b, seen, url) => {
 			const vm = await boot(t, { worker: true, log: () => {}, net: { kind: "net", backend: { kind: "wisp", servers: [url] } } });
@@ -1292,7 +1324,11 @@ console.log(stdout.trim());
 			assert.equal(sha(await big.read(4095, 10000)), sha(content.subarray(4095, 14095)), "an unaligned read across pages");
 			if (!worker) {
 				const views = (big as import("../js/node.ts").InlineShmFile).views(100, BIG - 200);
-				assert.ok(views.length >= 1 && views.every((v) => v.buffer === (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer), "views of the kernel's memory");
+				if (testNative) {
+					assert.ok(views.length >= 1 && views.every((v) => v.buffer !== (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer && v.buffer.byteLength === v.byteLength), "range-scoped views isolated from full kernel memory");
+				} else {
+					assert.ok(views.length >= 1 && views.every((v) => v.buffer === (vm as import("../js/node.ts").KernelInstance).kernel.memory.buffer), "views of the kernel's memory");
+				}
 				assert.equal(sha(Buffer.concat(views)), sha(content.subarray(100, BIG - 100)), "the views cover the range in order");
 			} else if ((testCpus ?? 1) > 1) {
 				// An SMP kernel (UNKERNEL_TEST_CPUS): the worker shares its memory with this thread, which reads in place.
@@ -1460,7 +1496,7 @@ console.log(stdout.trim());
 		{ name: "SMP, messages", opts: { worker: true, cpus: 2, shared: false }, via: "messages", smp: true },
 	] as const;
 	for (const { name, opts, via, smp } of SHM_PATHS) test(`shm in worker mode (${name}): read, readSync, views and write, in order; reads while the guest is busy; a refresh; a release while views are held; across a snapshot and restore`,
-		{ skip: (!kernelHasShm && "the kernel under test has no kwshm") || (smp && !hasSmpPatch && "the kernel under test carries no SMP kernel") }, async (t) => {
+		{ skip: nativeSkip || (!kernelHasShm && "the kernel under test has no kwshm") || (smp && !hasSmpPatch && "the kernel under test carries no SMP kernel") }, async (t) => {
 		const logs: string[] = [];
 		const base = { ...opts, shm: true, vsock: false, log: (m: string) => logs.push(m) };
 		const vm = await boot(t, base);
@@ -1771,17 +1807,26 @@ console.log(stdout.trim());
 		test("vm.mount() and unmount() at runtime: nodeFs (symlinks stay links, ls -i matches stat, names that are not UTF-8 left out), busy paths", async () => {
 			mkdirSync(path.join(scratch, "sub"));
 			writeFileSync(path.join(scratch, "sub", "h.txt"), "host file\n");
-			writeFileSync(Buffer.concat([Buffer.from(path.join(scratch, "bad-")), Buffer.from([0xff])]), "not utf-8\n");
-			symlinkSync("/tmp/kw-link-target", path.join(scratch, "abs-link"));
+			const win32 = process.platform === "win32";
+			if (!win32) {
+				writeFileSync(Buffer.concat([Buffer.from(path.join(scratch, "bad-")), Buffer.from([0xff])]), "not utf-8\n");
+				symlinkSync("/tmp/kw-link-target", path.join(scratch, "abs-link"));
+			}
 			const m = await k.vm.mount("/work", nodeFs(scratch));
 			await assert.rejects(k.vm.mount("/work", { a: "b" }), (e: Error & { code?: string }) => e.name === "MountError" && e.code === "EBUSY");
 			await assert.rejects(k.vm.mount("/proc", { a: "b" }), (e: Error & { code?: string }) => e.code === "EBUSY" && /already a mount point/.test(e.message), "a guest mount point");
 			await assert.rejects(k.vm.mount("/etc/passwd", { a: "b" }), (e: Error & { code?: string }) => e.code === "ENOTDIR");
-			const r = await sh("echo guest-target > /tmp/kw-link-target; cat /work/sub/h.txt; readlink /work/abs-link; cat /work/abs-link; ls /work; echo made > /work/sub/g.txt; mkdir /work/nd; ln -s sub/g.txt /work/gl; mv /work/sub/g.txt /work/nd/g.txt; fsync /work/nd || echo fsync of a directory failed; ls -i /work/sub | awk '{print $1}'; stat -c %i /work/sub/h.txt");
+			const r = await sh(win32
+				? "cat /work/sub/h.txt; ls /work; echo made > /work/sub/g.txt; mkdir /work/nd; ln -s sub/g.txt /work/gl; mv /work/sub/g.txt /work/nd/g.txt; fsync /work/nd || echo fsync of a directory failed; ls -i /work/sub | awk '{print $1}'; stat -c %i /work/sub/h.txt"
+				: "echo guest-target > /tmp/kw-link-target; cat /work/sub/h.txt; readlink /work/abs-link; cat /work/abs-link; ls /work; echo made > /work/sub/g.txt; mkdir /work/nd; ln -s sub/g.txt /work/gl; mv /work/sub/g.txt /work/nd/g.txt; fsync /work/nd || echo fsync of a directory failed; ls -i /work/sub | awk '{print $1}'; stat -c %i /work/sub/h.txt");
 			assert.equal(r.code, 0, r.err);
 			const lines = r.out.split("\n");
-			assert.deepEqual(lines.slice(0, 3), ["host file", "/tmp/kw-link-target", "guest-target"], "the guest resolves a symlink in its own tree");
-			assert.deepEqual(lines.slice(3, 5), ["abs-link", "sub"], "the name that is not UTF-8 is left out");
+			if (win32) {
+				assert.deepEqual(lines.slice(0, 2), ["host file", "sub"]);
+			} else {
+				assert.deepEqual(lines.slice(0, 3), ["host file", "/tmp/kw-link-target", "guest-target"], "the guest resolves a symlink in its own tree");
+				assert.deepEqual(lines.slice(3, 5), ["abs-link", "sub"], "the name that is not UTF-8 is left out");
+			}
 			assert.equal(lines.at(-2), lines.at(-1), "ls -i shows stat's inode number");
 			assert.equal(readFileSync(path.join(scratch, "nd", "g.txt"), "utf8"), "made\n");
 			assert.ok(lstatSync(path.join(scratch, "gl")).isSymbolicLink());
@@ -1827,7 +1872,7 @@ console.log(stdout.trim());
 
 	test("mounts: without vsock createKernel rejects ENODEV before booting; a failed boot mount rejects the exec() that waited, later ones run",
 		{ skip: (!kernelHasVsock && "the kernel under test has no kwvsock") || (!kernelHas9p && "the kernel under test has no 9p") }, async (t) => {
-		await assert.rejects(createKernel({ kernel: testKernel, vsock: false, mounts: { "/m": { a: "b" } } }), (e: Error & { code?: string }) => e.name === "MountError" && e.code === "ENODEV");
+		await assert.rejects(createKernel({ kernel: testKernel, ...(testNative ? { native: true } : {}), vsock: false, mounts: { "/m": { a: "b" } } }), (e: Error & { code?: string }) => e.name === "MountError" && e.code === "ENODEV");
 		const logs: string[] = [];
 		const vm = await boot(t, { log: (m) => logs.push(m), mounts: { "/etc/passwd": { a: "b" }, "/good": { "g.txt": "good" } } });
 		await assert.rejects(vm.exec("true"), (e: Error & { code?: string }) => e.name === "MountError" && e.code === "ENOTDIR");
@@ -2292,7 +2337,7 @@ console.log(stdout.trim());
 	});
 
 	test("host commands: the option without vsock is refused before boot", async () => {
-		await assert.rejects(createKernel({ kernel: testKernel, vsock: false, commands: { x: () => 0 } }),
+		await assert.rejects(createKernel({ kernel: testKernel, ...(testNative ? { native: true } : {}), vsock: false, commands: { x: () => 0 } }),
 			(e: Error) => e instanceof sdk.CommandError && e.code === "ENODEV");
 	});
 
@@ -2364,6 +2409,7 @@ console.log(stdout.trim());
 		await vm.exited;
 	});
 
+	if (!testNative) {
 	test("snapshot() of a running machine, resumed by createKernel({ restore }) in a new instance (console only)", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {} });
 		assert.ok(vm instanceof sdk.KernelInstance);
@@ -2960,19 +3006,6 @@ console.log(stdout.trim());
 			/snapshot: disk wda \(.*data\.img\) was written after the snapshot/);
 	});
 
-	/** A shell command's output on the console, between markers of its own. */
-	const shell = (vm: Instance, a: ReturnType<typeof screen>) => {
-		let n = 0;
-		return async (cmd: string, ms?: number): Promise<string> => {
-			const tag = `Q${++n}x${Math.floor(Math.random() * 1e6)}`;
-			const from = a.s.text.length;
-			vm.write(`echo ${tag}-B; ${cmd}; echo ${tag}-E\n`);
-			const re = new RegExp(`\\n${tag}-B\\r?\\n([\\s\\S]*?)${tag}-E\\r?\\n`);
-			await a.waitFor(re, from, ms);
-			return re.exec(a.s.text.slice(from))![1]!.replace(/\r/g, "");
-		};
-	};
-
 	for (const { worker, name } of MODES) test(`snapshot({ commit }) with a data disk (${name}): a rejected, a throwing and a timed-out commit leave the machine running (its tasks, clocks and disk); a committed one stops it, and it restores`, async (t) => {
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
 		t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -3468,10 +3501,11 @@ console.log(stdout.trim());
 		assert.equal(vm2.stats().cpus, sdk.MAX_CPUS);
 		assert.equal((await shell(vm2, screen(vm2))("nproc")).trim(), String(sdk.MAX_CPUS));
 	});
+	}
 
 });
 
-describe("api: worker-mode capture from a source on this thread, after the concurrent suite", { concurrency: CONCURRENCY }, () => {
+describe("api: worker-mode capture from a source on this thread, after the concurrent suite", { concurrency: CONCURRENCY, skip: nativeSkip }, () => {
 	for (const register of ownerThreadTests) register();
 });
 
@@ -3519,7 +3553,7 @@ test("SMP: the kernel's memory is allocated once, shared, at a boot and at a res
 });
 
 // Not with the others: it changes globalThis.crossOriginIsolated, which every worker-mode boot reads.
-test("worker mode: messages where SharedArrayBuffer cannot be used (a page that is not cross-origin isolated); shared: true then rejects", async (t) => {
+test("worker mode: messages where SharedArrayBuffer cannot be used (a page that is not cross-origin isolated); shared: true then rejects", { skip: nativeSkip }, async (t) => {
 	const g = globalThis as { crossOriginIsolated?: boolean };
 	g.crossOriginIsolated = false;
 	try {

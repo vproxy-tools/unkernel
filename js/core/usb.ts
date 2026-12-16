@@ -77,6 +77,8 @@
 // restore notifier gives back every URB with -ESHUTDOWN too).
 
 /** IRQ bit for the controller (WASM_IRQ_USB). */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const IRQ_USB = 13;
 /** Ports the controller offers at most; and by default. */
 export const USB_MAX_PORTS = 8;
@@ -368,7 +370,7 @@ export interface UsbDeviceStats {
 export interface UsbDeviceOptions {
 	/** Ports to offer (1..8); 0 or undefined: no controller (wasm_driver_usb_init returns -ENODEV). */
 	ports?: number;
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	raise: () => void;
 }
 
@@ -402,7 +404,7 @@ export class UsbDevice {
 	#changed = 0;
 	#xfers = new Map<number, KXfer>();
 	#done: UsbCompletion[] = [];
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 
 	constructor(opts: UsbDeviceOptions) {

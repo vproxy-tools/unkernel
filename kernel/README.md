@@ -25,6 +25,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | `toolchain` | `wasm-ld` from LLVM 22.1.8 with `patches/llvm/` (clang 22 comes from the system; .agents/toolchain.md) |
 | `binaryen` | Binaryen 133 in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
 | `kernel` | the UP kernel `vendor/build/kernel/vmlinux` (wasm64) with kwemu from `zig-out/lib/libkwemu.a`, then `lower` and the bundle; the quick loop |
+| `native` | the Native UP x86_64 PIE kernel `native/build/vmlinux.elf` (with native `libkwemu.a`) and `native/build/base.cpio`; see [native/README.md](../native/README.md) |
 | `smp` | the SMP kernel in `vendor/build/kernel-smp`, then the bundle with its patch |
 | `lower` | `vmlinux32.wasm`, the 32-bit-memory build every host runs |
 | `datadisk` | `vendor/build/disk/kwdata.kwsparse.gz`, the data disk template |
@@ -43,6 +44,7 @@ Downloads are pinned (`build.sh`, `tools/env.sh`, `guest/**/pins.sh`).
 
 ```sh
 node js/cli.ts                                                    # Alpine on the bundle; Ctrl-] quits; --help lists options
+node js/cli.ts --native                                           # Alpine on the Native backend (native/README.md)
 node js/cli.ts --distro debian                                    # Debian; --distro none: the base shell
 node js/cli.ts --append "console=hvc0 rdinit=/usr/bin/kwtest"     # kernel tests as /init (no distro)
 node js/cli.ts --cpus 2 --append "console=hvc0 rdinit=/usr/bin/kwtest"   # the same on the SMP kernel

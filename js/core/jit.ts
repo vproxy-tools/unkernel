@@ -61,6 +61,8 @@
 // RETAINED_LIMIT freed modules are uncollected.
 
 /** JIT counters of one kernel (Kernel.jit.stats). */
+import type { KernelMemory } from "./native-abi.ts";
+
 export interface JitStats {
 	/** The host offers the JIT (KernelConfig.jit, and the engine can compile synchronously). */
 	enabled: boolean;
@@ -143,7 +145,7 @@ export interface JitHostOptions {
 	/** Offer the JIT (default true); false: kw_host_jit_caps() returns 0. */
 	enabled?: boolean;
 	/** The kernel's memory, read at call time (boot may switch memory types). */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** Whether that memory is a memory64 one, read at call time. */
 	memory64: () => boolean;
 	log?: (msg: string) => void;
@@ -417,12 +419,13 @@ export class JitHost {
 			const p = Number(ptr), n = Number(len);
 			this.#buf ??= p;
 			const mem = this.#opts.memory();
+			if (!(mem instanceof WebAssembly.Memory)) throw new Error("JIT requires WebAssembly.Memory");
 			if (!(n > 0 && n <= MAX_MODULE && p >= 0 && p + n <= mem.buffer.byteLength)) throw new Error(`bad module range ${p}+${n}`);
 			// The Module constructor copies the bytes, so a view into the
 			// kernel's memory is enough, unless the memory is shared (the JS
 			// API takes no shared views; V8 accepts them, others need not).
-			const view = new Uint8Array(mem.buffer, p, n);
-			const module = new WebAssembly.Module(mem.buffer instanceof ArrayBuffer ? view : view.slice());
+			const bytes = mem.buffer instanceof ArrayBuffer ? new Uint8Array(mem.buffer, p, n) : new Uint8Array(mem.buffer, p, n).slice();
+			const module = new WebAssembly.Module(bytes);
 			const f = new WebAssembly.Instance(module, { env: { memory: mem, table: table as unknown as WebAssembly.Table } }).exports.f;
 			if (typeof f !== "function") throw new Error("the module exports no function f");
 			// cpu = 0: f returns at once, after V8 has compiled it (flags bit 0).

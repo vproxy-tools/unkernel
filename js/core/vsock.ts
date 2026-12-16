@@ -38,6 +38,7 @@
 
 import type { MountsSnapshot } from "./mounts.ts";
 import { errorText } from "./output.ts";
+import type { KernelMemory } from "./native-abi.ts";
 
 /** The host's CID (VMADDR_CID_HOST). */
 export const VSOCK_HOST_CID = 2;
@@ -129,7 +130,7 @@ export interface VsockDeviceOptions {
 	/** Offer the device (the kernel registers its transport only then). Default false. */
 	enabled?: boolean;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** Set IRQ_VSOCK and wake the kernel. */
 	raise: () => void;
 	/** A packet from the guest (a copy; header and payload). */
@@ -209,7 +210,7 @@ export class VsockDevice {
 	stats: VsockDeviceStats = { fromGuest: 0, fromGuestBytes: 0, toGuest: 0, toGuestBytes: 0, refused: 0 };
 	#queue: Uint8Array[] = [];
 	#head = 0;
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#closed = false;

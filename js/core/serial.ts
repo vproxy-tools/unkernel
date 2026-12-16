@@ -55,6 +55,8 @@
 // ENODEV) and the reverse (its kernel never registered a port).
 
 /** IRQ bit for every serial port (WASM_IRQ_SERIAL). */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const IRQ_SERIAL = 12;
 /** Ports the device offers at most, and by default. */
 export const SERIAL_MAX_PORTS = 4;
@@ -240,7 +242,7 @@ export interface SerialDeviceStats {
 export interface SerialDeviceOptions {
 	/** Ports to offer (1..4); 0 or undefined: no device (wasm_driver_serial_init returns -ENODEV). */
 	ports?: number;
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	raise: () => void;
 	/** Where the kernel's requests go (SerialHost.receive(), or a message to the owner). */
 	send?: (m: SerialDown) => void;
@@ -273,7 +275,7 @@ export class SerialDevice {
 	send: (m: SerialDown) => void;
 	stats: SerialDeviceStats = { txBytes: 0, rxBytes: 0, shortWrites: 0 };
 	#p: KPort[] = [];
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 
 	constructor(opts: SerialDeviceOptions) {

@@ -36,6 +36,8 @@
 // formatProfile() prints).
 
 /** CreateKernelOptions.profile. */
+import type { KernelMemory } from "./native-abi.ts";
+
 export interface ProfileOptions {
 	/** Time samples per second and CPU (needs a shared memory: the SMP kernel). Default 1000; 0: none. */
 	hz?: number;
@@ -212,7 +214,7 @@ export interface SamplerHandle {
 
 /** What Profiler needs of the Kernel (kernel.ts). */
 export interface ProfiledKernel {
-	memory: WebAssembly.Memory;
+	memory: KernelMemory;
 	sharedMemory: boolean;
 	exports: WebAssembly.Exports | undefined;
 	irqAddr: number | undefined;

@@ -43,7 +43,7 @@ const {
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
-const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
+const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--native] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME]
        [--mem MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
@@ -340,9 +340,10 @@ const distroOpt = distroArg === "none" ? undefined : distroArg ?? (restore ? sna
 // --disk without --distro boots root=/dev/wda without an initramfs (unless --initrd says otherwise).
 const diskBoot = diskSpecs.length > 0 && !distroOpt;
 const initrdOpt = initrdArg ?? (diskBoot ? "none" : "bundled");
+const nativeMode = flag("native");
 const kernelOpt = positional ?? opt("kernel");
-const kernelPath = kernelOpt ?? fileURLToPath(bundledKernelUrl);
-const memoryMiB = Number(opt("mem", "2048"));
+const kernelPath = kernelOpt ?? (nativeMode ? path.join(root, "native/build/vmlinux.elf") : fileURLToPath(bundledKernelUrl));
+const memoryMiB = Number(opt("mem", nativeMode ? "512" : "2048"));
 const timeout = Number(opt("timeout", "0"));
 const scripted = opt("input");
 const rel = (p: string) => path.relative(process.cwd(), p) || p;
@@ -378,54 +379,86 @@ if (workerTransport && workerTransport !== "shared" && workerTransport !== "mess
 	process.exit(1);
 }
 
-const t0 = performance.now();
-let module: WebAssembly.Module;
-let kernelHasErofs = false;
-try {
-	let bytes: Uint8Array = readFileSync(kernelPath);
-	// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
-	if (smpCpus > 1) {
-		const tp = performance.now();
-		const smp = await smpKernelFromBundle(bytes);
-		if (smp) {
-			bytes = smp;
-			process.stderr.write(`[host] SMP kernel from the bundle's patch (${(performance.now() - tp).toFixed(0)} ms)\n`);
-		}
-	}
-	module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
-	// A message of the kernel's erofs driver (fs/erofs/super.c): it can mount erofs images.
-	kernelHasErofs = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).includes("cannot find valid erofs superblock");
-} catch (e) {
-	const err = e as NodeJS.ErrnoException;
-	const hint = err.code === "ENOENT" && !kernelOpt ? " (build it with kernel/build.sh base, or pass --kernel)" : "";
-	process.stderr.write(`[host] cannot load the kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
+if (nativeMode && worker) {
+	process.stderr.write("[host] --native does not support --worker or --cpus > 1 yet\n");
 	process.exit(1);
 }
+const t0 = performance.now();
+let module: WebAssembly.Module | undefined;
+let kernelHasErofs = false;
+let bundled: { initrd?: Uint8Array; cmdline?: string; datadisk?: Uint8Array } = {};
+if (nativeMode) {
+	try {
+		const bytes = readFileSync(kernelPath);
+		kernelHasErofs = bytes.includes("cannot find valid erofs superblock");
+	} catch (e) {
+		const err = e as NodeJS.ErrnoException;
+		const hint = err.code === "ENOENT" && !kernelOpt ? " (build it with kernel/build.sh native, or pass --kernel)" : "";
+		process.stderr.write(`[host] cannot load the native kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
+		process.exit(1);
+	}
+} else {
+	try {
+		let bytes: Uint8Array = readFileSync(kernelPath);
+		// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
+		if (smpCpus > 1) {
+			const tp = performance.now();
+			const smp = await smpKernelFromBundle(bytes);
+			if (smp) {
+				bytes = smp;
+				process.stderr.write(`[host] SMP kernel from the bundle's patch (${(performance.now() - tp).toFixed(0)} ms)\n`);
+			}
+		}
+		module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+		// A message of the kernel's erofs driver (fs/erofs/super.c): it can mount erofs images.
+		kernelHasErofs = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).includes("cannot find valid erofs superblock");
+	} catch (e) {
+		const err = e as NodeJS.ErrnoException;
+		const hint = err.code === "ENOENT" && !kernelOpt ? " (build it with kernel/build.sh base, or pass --kernel)" : "";
+		process.stderr.write(`[host] cannot load the kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
+		process.exit(1);
+	}
+	bundled = bundledBoot(module);
+}
 const tCompile = performance.now() - t0;
-const bundled = bundledBoot(module);
-// The bundle's initramfs; for a kernel without one, a source checkout's base.cpio.
-const useBundle = initrdOpt === "bundled" && !!bundled.initrd;
-if (initrdOpt === "bundled" && !useBundle && !existsSync(path.join(root, "vendor/build/initramfs/base.cpio"))) {
+// The bundle's initramfs; for a kernel without one, a source checkout's base.cpio (or native/build/base.cpio).
+const useBundle = !nativeMode && initrdOpt === "bundled" && !!bundled.initrd;
+const defaultBaseCpio = nativeMode && existsSync(path.join(root, "native/build/base.cpio"))
+	? path.join(root, "native/build/base.cpio")
+	: path.join(root, "vendor/build/initramfs/base.cpio");
+if (initrdOpt === "bundled" && !useBundle && !existsSync(defaultBaseCpio)) {
 	process.stderr.write(`[host] the kernel ${rel(kernelPath)} has no bundled initramfs: pass --initrd FILE (or none)\n`);
 	process.exit(1);
 }
-// A bare name (no "/" or ".") is an image from vendor/build/initramfs/.
+// A bare name (no "/" or ".") is an image from vendor/build/initramfs/ (or native/build/base.cpio for native "base").
 const initrdName = initrdOpt === "bundled" ? "base" : initrdOpt;
-const initrdPath = useBundle ? "bundled" : initrdName === "none" || /[/.]/.test(initrdName) ? initrdName
+const initrdPath = useBundle ? "bundled" : initrdName === "none" || /[/.\\]/.test(initrdName) ? initrdName
+	: initrdName === "base" && nativeMode && existsSync(path.join(root, "native/build/base.cpio")) ? path.join(root, "native/build/base.cpio")
 	: path.join(root, "vendor/build/initramfs", `${initrdName}.cpio`);
 // --user NAME: the console's user (kw.user=, read by kwtty login on the distro images).
 const userArg = opt("user");
 const cmdline = (appendArg ?? (useBundle && bundled.cmdline ? bundled.cmdline
-	: (diskSpecs.length || distroOpt) && initrdPath === "none" ? `console=hvc0 root=/dev/wda ${distroOpt ? "ro" : "rw"}` : "console=hvc0 rdinit=/init"))
+	: (diskSpecs.length || distroOpt) && initrdPath === "none" ? `console=hvc0 root=/dev/wda ${distroOpt ? "ro" : "rw"}`
+	: nativeMode ? "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none" : "console=hvc0 rdinit=/init"))
 	+ (userArg ? ` kw.user=${userArg}` : "");
-let initrd: Uint8Array | null | undefined;
-try {
-	initrd = useBundle ? undefined : initrdPath === "none" ? null : new Uint8Array(readFileSync(initrdPath));
-} catch (e) {
-	const hint = /[/.]/.test(initrdName) ? "" : isCheckout(root) ? ` (kernel/build.sh base builds base.cpio and base-test.cpio)`
-		: ` (a NAME is a file of a source checkout's vendor/build/initramfs/; pass a path)`;
-	process.stderr.write(`[host] cannot load the initrd ${rel(initrdPath)}: ${(e as Error).message}${hint}\n`);
-	process.exit(1);
+let initrd: string | Uint8Array | null | undefined;
+if (nativeMode) {
+	if (initrdPath === "none") initrd = null;
+	else if (!existsSync(initrdPath)) {
+		process.stderr.write(`[host] cannot load the initrd ${rel(initrdPath)}: ENOENT\n`);
+		process.exit(1);
+	} else {
+		initrd = initrdPath;
+	}
+} else {
+	try {
+		initrd = useBundle ? undefined : initrdPath === "none" ? null : new Uint8Array(readFileSync(initrdPath));
+	} catch (e) {
+		const hint = /[/.]/.test(initrdName) ? "" : isCheckout(root) ? ` (kernel/build.sh base builds base.cpio and base-test.cpio)`
+			: ` (a NAME is a file of a source checkout's vendor/build/initramfs/; pass a path)`;
+		process.stderr.write(`[host] cannot load the initrd ${rel(initrdPath)}: ${(e as Error).message}${hint}\n`);
+		process.exit(1);
+	}
 }
 let progressOpen = false;
 // --distro NAME|FILE|URL: a bare name is, in a source checkout,
@@ -735,7 +768,8 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		native: nativeMode || undefined,
+		kernel: nativeMode ? kernelPath : module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),
@@ -928,7 +962,7 @@ function finishNow(res: ExitResult): never {
 	camera.close(flag("stats") ? vm.stats().camera : undefined);
 	if (flag("stats")) {
 		const s = vm.stats();
-		process.stderr.write(`[host] ${path.basename(kernelPath)} (${moduleIsMemory64(module) ? "memory64" : "32-bit memory"}), compile ${tCompile.toFixed(0)} ms, ran ${(s.uptimeMs / 1000).toFixed(2)} s, ` +
+		process.stderr.write(`[host] ${path.basename(kernelPath)} (${nativeMode ? "native x86_64" : moduleIsMemory64(module!) ? "memory64" : "32-bit memory"}), compile ${tCompile.toFixed(0)} ms, ran ${(s.uptimeMs / 1000).toFixed(2)} s, ` +
 			`switches ${s.switches}, idles ${s.idles}, yields ${s.yields}\n`);
 		if (s.display) process.stderr.write(`[host] display: ${s.display.attaches} attaches (opens and mode changes), ${s.display.detaches} closes\n`);
 		if (s.gpu) process.stderr.write(`[host] gpu: ${s.gpu.commands} commands (${s.gpu.errors} errors), ${s.gpu.transfers} transfers (${(s.gpu.transferBytes / 1048576).toFixed(1)} MiB copied), ${s.gpu.flushes} flushes, ${s.gpu.cursor} cursor\n`);

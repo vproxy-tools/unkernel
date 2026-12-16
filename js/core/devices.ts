@@ -170,8 +170,8 @@ export type NetBackendSpec = NetSpec["backend"];
 
 /** What a factory gets besides its spec. */
 export interface DeviceContext {
-	/** The kernel module (for "bundled" templates). */
-	module: WebAssembly.Module;
+	/** The kernel module (for "bundled" templates); undefined in native mode. */
+	module?: WebAssembly.Module;
 	log: (msg: string) => void;
 	/** A save of disk `index` failed (e.g. QuotaExceededError); the guest sees EIO for that flush. */
 	onDiskError: (index: number, error: unknown) => void;

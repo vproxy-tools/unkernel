@@ -49,6 +49,8 @@
 // come, as a new id (BluetoothSnapshot keeps the last id handed out).
 
 /** IRQ bit of kwbt (WASM_IRQ_BT). */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const IRQ_BT = 14;
 /** wasm_driver_bt_status event bits (cleared by the read); the attached id is bits 16-31. */
 export const BT_EV_RX = 1 << 0;
@@ -140,7 +142,7 @@ export interface BluetoothDeviceStats {
 export interface BluetoothDeviceOptions {
 	/** Offer the device (wasm_driver_bt_init answers 1); false: -ENODEV, and the kernel registers nothing. */
 	enabled?: boolean;
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	raise: () => void;
 	/** Where the kernel's requests go (BluetoothHost.receive(), or a message to the owner). */
 	send?: (m: BtDown) => void;
@@ -165,7 +167,7 @@ export class BluetoothDevice {
 	#txOut = 0;
 	#txShort = false;
 	#events = 0;
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 
 	constructor(opts: BluetoothDeviceOptions) {

@@ -53,6 +53,8 @@
 // (worker-shared.ts), and without the shared transport it is a message.
 
 /** kwshm's page size. */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const SHM_PAGE_SIZE = 4096;
 /** sizeof(struct kwshm_req) in the kernel: op, tag, id, flags (u32), size (u64), name[256]. */
 const REQ_SIZE = 280;
@@ -200,7 +202,7 @@ export interface ShmDeviceOptions {
 	/** False when the kernel has no kwshm (no wasm_driver_shm_init import): requests fail with ENODEV at once. */
 	driver?: boolean;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** Set IRQ_SHM and wake the kernel. */
 	raise: () => void;
 }
@@ -251,7 +253,7 @@ export class ShmDevice {
 	#queue: Uint8Array[] = [];
 	#pending = new Map<number, Pending>();
 	#nextTag = 1;
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 	#closed = false;
 	#encoder = new TextEncoder();
@@ -434,9 +436,18 @@ export class ShmDevice {
 	views(id: number, offset: number, length: number): Uint8Array[] {
 		const r = this.#rec(id, "views");
 		checkRange(id, r.info.size, offset, length, "views");
-		const buf = this.#memory().buffer;
+		const mem = this.#memory();
 		const out: Uint8Array[] = [];
-		eachRun(r, offset, length, (a, _pos, n) => out.push(new Uint8Array(buf, a, n)));
+		if (mem.rwSlice) {
+			eachRun(r, offset, length, (a, _pos, n) => {
+				const ab = mem.rwSlice!(a, n);
+				if (!ab) throw new ShmError("EFAULT", `views: page run out of rw arena range (${a}+${n})`);
+				out.push(new Uint8Array(ab));
+			});
+		} else {
+			const buf = mem.buffer;
+			eachRun(r, offset, length, (a, _pos, n) => out.push(new Uint8Array(buf, a, n)));
+		}
 		return out;
 	}
 

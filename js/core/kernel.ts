@@ -52,6 +52,8 @@ import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
 import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
+import { UK_EXIT_BUSY, UK_EXIT_HALT, UK_EXIT_IDLE, UK_EXIT_YIELD, type KernelMemory, type NativeExit, type NativeRuntime, type NativeVmHandle } from "./native-abi.ts";
+import { createNativeDeviceDispatcher } from "./native-devices.ts";
 
 const IRQ_CONSOLE = 1;
 const IRQ_NET = 2;
@@ -178,9 +180,19 @@ export interface KernelStats {
 	yields: number;
 }
 
+export interface NativeKernelConfig {
+	runtime: NativeRuntime;
+	kernelPath: string;
+	initrdPath?: string;
+	forceHighArena?: boolean;
+	deviceDispatch?: (kernel: Kernel, reqBuf: ArrayBuffer) => (deviceId: number, opId: number, argc: number) => number | bigint;
+}
+
 export interface KernelConfig {
-	/** Compiled vmlinux (wasm64) or vmlinux32.wasm (lowered), or a bundle of either. */
-	module: WebAssembly.Module;
+	/** Compiled vmlinux (wasm64) or vmlinux32.wasm (lowered), or a bundle of either. Required when `native` is not set. */
+	module?: WebAssembly.Module;
+	/** Native backend configuration (Node.js N-API + libunkernel). */
+	native?: NativeKernelConfig;
 	/** Memory type to import; default: moduleIsMemory64(module). */
 	memory64?: boolean;
 	/** Default 2048. */
@@ -455,8 +467,14 @@ export class Kernel {
 	bluetooth: BluetoothDevice;
 	/** kwusb's kernel end (usb.ts): the URBs in flight, their completions and the port status; the devices are UsbHost's. */
 	usb: UsbDevice;
-	memory!: WebAssembly.Memory;
+	memory!: KernelMemory;
 	memory64 = false;
+	/** Native backend VM handle, when running in native mode. */
+	nativeVm: NativeVmHandle | undefined;
+	#nativeTimer: ReturnType<typeof setTimeout> | null = null;
+	#nativeImmediate: unknown = null;
+	#nativeScheduled = false;
+	#pendingNativeIrqs = 0;
 	/** The module imports a shared memory (a kernel linked with --shared-memory). */
 	sharedMemory = false;
 	wasi!: WasiHost;
@@ -543,17 +561,19 @@ export class Kernel {
 			// camera or microphone light).
 			this.camera?.close();
 			this.sound?.closeCapture();
+			this.#destroyNative();
 			try { this.onStage("exit", res); } catch {}
 			r(res);
 		}));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
-		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
+		const isNative = !!opts.native;
+		const smp = !isNative && opts.module ? WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start") : false;
 		const cpus = Math.max(1, Math.floor(opts.cpus ?? 1));
 		let limit: CpuLimitReason | undefined;
 		if (cpus > 1 && !smp) {
 			// A bundle's UP kernel whose SMP patch was not applied (a Module given as it is), or no SMP kernel at all.
-			const patched = WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0;
+			const patched = !isNative && opts.module ? WebAssembly.Module.customSections(opts.module, SMP_PATCH_SECTION).length > 0 : false;
 			limit = patched ? "module-not-smp" : "kernel-not-smp";
 			this.log(`[host] this kernel is not SMP: ${cpus} CPUs asked, it runs on one` +
 				(patched ? " (its bundle carries the SMP kernel: compile it with loadKernelModule(source, { smp: true }))" : ""));
@@ -576,7 +596,7 @@ export class Kernel {
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
-		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
+		this.jit = new JitHost({ enabled: isNative ? false : opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
 		this.evdev = new InputHost({ enabled: !!opts.display, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_INPUT), onChange: opts.onInput });
@@ -585,7 +605,7 @@ export class Kernel {
 		this.vsock = new VsockDevice({ enabled: opts.vsock, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VSOCK), onPacket: opts.onVsockPacket, onInit: opts.onVsockInit });
 		this.shm = new ShmDevice({
 			enabled: opts.shm, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SHM),
-			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init"),
+			driver: isNative || (opts.module ? WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_shm_init") : false),
 		});
 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
@@ -623,7 +643,33 @@ export class Kernel {
 	 * OR `bits` into wasm_host_irqs (once instantiated); with a shared
 	 * memory atomically, since other CPUs set IPI bits there too.
 	 */
+	#syncNativeReg(): void {
+		if (this.irqAddr !== undefined || !this.nativeVm) return;
+		const off = this.nativeVm.getIrqWordOffset();
+		if (off) {
+			this.irqAddr = off;
+			if (this.#pendingNativeIrqs) {
+				const bits = this.#pendingNativeIrqs;
+				this.#pendingNativeIrqs = 0;
+				this.nativeVm.raiseIrqMask(bits);
+			}
+		}
+		if (!this.fingerprint) {
+			const banner = this.nativeVm.getLinuxBanner();
+			if (banner) this.fingerprint = banner.trim();
+		}
+	}
+
 	setIrqBits(bits: number): void {
+		if (this.nativeVm) {
+			this.#syncNativeReg();
+			if (this.irqAddr === undefined) {
+				this.#pendingNativeIrqs |= bits;
+			} else {
+				this.nativeVm.raiseIrqMask(bits);
+			}
+			return;
+		}
 		if (this.irqAddr === undefined) return;
 		if (this.sharedMemory) Atomics.or(new Int32Array(this.memory.buffer), this.irqAddr >> 2, bits);
 		else {
@@ -635,6 +681,7 @@ export class Kernel {
 	/** Clear `bits` in wasm_host_irqs, as setIrqBits() sets them. */
 	clearIrqBits(bits: number): void {
 		if (this.irqAddr === undefined) return;
+		if (this.nativeVm && this.result) return;
 		if (this.sharedMemory) Atomics.and(new Int32Array(this.memory.buffer), this.irqAddr >> 2, ~bits);
 		else {
 			const dv = this.dv();
@@ -693,7 +740,7 @@ export class Kernel {
 	/** wasm_cpu_start(cpu, idle): start a secondary CPU's thread. */
 	startCpu(cpu: number, idle: bigint): number {
 		const spawn = this.opts.spawnCpu;
-		if (!spawn || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
+		if (!spawn || !this.opts.module || !(this.memory instanceof WebAssembly.Memory) || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
 		let ep: CpuEndpoint;
@@ -881,7 +928,14 @@ export class Kernel {
 	 * shutdown: the guest is not told, so unflushed disk writes are lost.
 	 */
 	stop(res: Partial<ExitResult> = {}): void {
+		this.nativeVm?.requestStop();
 		this.exit({ code: res.code ?? 0, reason: res.reason ?? "stopped by the host", kind: res.kind ?? "stopped", error: res.error });
+	}
+
+	/** Release native VM resources and detach external ArrayBuffers (idempotent). */
+	destroy(): void {
+		this.nativeVm?.requestStop();
+		this.#destroyNative();
 	}
 
 	/** Feed console input (bytes or string). */
@@ -1194,6 +1248,7 @@ export class Kernel {
 		const w = this.idleWake;
 		this.idleWake = null;
 		if (w) w();
+		if (this.nativeVm && !this.result) this.#scheduleNative();
 	}
 
 	imports(): WebAssembly.Imports {
@@ -1273,7 +1328,7 @@ export class Kernel {
 
 		// Any other import is a kernel bug (undefined symbol); fail loudly.
 		const missing: string[] = [];
-		for (const imp of WebAssembly.Module.imports(this.opts.module)) {
+		for (const imp of WebAssembly.Module.imports(this.opts.module!)) {
 			const mod = (imports[imp.module] ??= {});
 			if (!(imp.name in mod)) {
 				missing.push(`${imp.module}.${imp.name}`);
@@ -1328,12 +1383,190 @@ export class Kernel {
 		throw err;
 	}
 
+	#cancelNativeTimers(): void {
+		if (this.#nativeTimer !== null) {
+			clearTimeout(this.#nativeTimer);
+			this.#nativeTimer = null;
+		}
+		if (this.#nativeImmediate !== null && this.opts.native) {
+			this.opts.native.runtime.cancelImmediate(this.#nativeImmediate);
+			this.#nativeImmediate = null;
+		}
+		this.#nativeScheduled = false;
+	}
+
+	#destroyNative(): void {
+		this.#cancelNativeTimers();
+		const vm = this.nativeVm;
+		if (!vm) return;
+		this.nativeVm = undefined;
+		vm.destroy();
+	}
+
+	#scheduleNative(): void {
+		const nat = this.opts.native;
+		if (!nat || !this.nativeVm || this.result || this.#nativeScheduled) return;
+		if (this.#nativeTimer !== null) {
+			clearTimeout(this.#nativeTimer);
+			this.#nativeTimer = null;
+		}
+		this.#nativeScheduled = true;
+		this.#nativeImmediate = nat.runtime.scheduleImmediate(() => {
+			this.#nativeImmediate = null;
+			this.#nativeScheduled = false;
+			this.#stepNative();
+		});
+	}
+
+	#stepNative(): void {
+		if (this.#nativeTimer !== null) {
+			clearTimeout(this.#nativeTimer);
+			this.#nativeTimer = null;
+		}
+		const vm = this.nativeVm;
+		if (!vm || this.result) {
+			this.#destroyNative();
+			return;
+		}
+		vm.setRef(false);
+		let ex: NativeExit;
+		try {
+			ex = vm.resume();
+		} catch (e) {
+			this.onTrap(e);
+			return;
+		}
+		this.#syncNativeReg();
+		if (this.result) {
+			this.#destroyNative();
+			return;
+		}
+		switch (ex.kind) {
+		case UK_EXIT_YIELD:
+			this.stats.yields++;
+			this.#scheduleNative();
+			break;
+		case UK_EXIT_IDLE:
+			this.stats.idles++;
+			if (this.input.length || this.netRx.length || this.block.done.length) {
+				this.#scheduleNative();
+			} else if (ex.timeoutNs < 0) {
+				vm.setRef(true);
+			} else {
+				const ms = Math.max(0, Math.min(2147483647, Math.ceil(ex.timeoutNs / 1e6)));
+				if (ms === 0) {
+					this.#scheduleNative();
+				} else {
+					this.#nativeTimer = setTimeout(() => {
+						this.#nativeTimer = null;
+						this.#stepNative();
+					}, ms);
+				}
+			}
+			break;
+		case UK_EXIT_HALT: {
+			const code = ex.exitCode;
+			const kind: ExitKind = code === 253 ? "panic" : "halt";
+			const reason = code === 0 ? "power off" : code === 1 ? "halt" : code === 2 ? "restart" : code === 253 ? "kernel panic" : `exit ${code}`;
+			this.exit({ code, reason, kind });
+			break;
+		}
+		case UK_EXIT_BUSY:
+			this.#scheduleNative();
+			break;
+		default:
+			this.exit({ code: 255, reason: `native error (${ex.exitCode})`, kind: "fatal" });
+			break;
+		}
+	}
+
+	async #bootNative(): Promise<ExitResult> {
+		const nat = this.opts.native!;
+		if (this.opts.restore) throw new Error("snapshot restore is not supported in native mode yet");
+		const memoryMiB = this.opts.memoryMiB ?? 512;
+		const memoryBytes = Math.ceil((memoryMiB * 1024 * 1024) / 65536) * 65536;
+		const cmdline = this.opts.cmdline ?? "console=hvc0 rdinit=/init";
+		let deviceHandler: ((deviceId: number, opId: number, argc: number) => number | bigint) | undefined;
+
+		let vm: NativeVmHandle;
+		try {
+			vm = nat.runtime.create({
+				kernelPath: nat.kernelPath,
+				initrdPath: nat.initrdPath,
+				initrdBytes: this.opts.initrd ?? undefined,
+				cmdline,
+				memoryBytes,
+				nrCpus: 1,
+				forceHighArena: nat.forceHighArena,
+				onNotify: () => {
+					if (!this.result && this.nativeVm) this.#scheduleNative();
+				},
+				onConsoleWrite: (gpa, len) => {
+					this.#syncNativeReg();
+					if (len <= 0) return 0;
+					const u8 = this.u8();
+					this.opts.write(u8.slice(gpa, gpa + len));
+					return len;
+				},
+				onConsoleRead: (gpa, len) => {
+					if (!this.input.length || len <= 0) return 0;
+					const u8 = this.u8();
+					let copied = 0;
+					while (copied < len && this.input.length) {
+						const head = this.input[0]!;
+						const avail = head.length - this.inputOffset;
+						const n = Math.min(avail, len - copied);
+						u8.set(head.subarray(this.inputOffset, this.inputOffset + n), gpa + copied);
+						copied += n;
+						this.inputOffset += n;
+						if (this.inputOffset >= head.length) {
+							this.input.shift();
+							this.inputOffset = 0;
+						}
+					}
+					return copied;
+				},
+				onConsoleSize: () => this.consoleSize,
+				onPanicWrite: (gpa, len) => {
+					if (len <= 0) return;
+					const msg = textDecoder.decode(this.u8().slice(gpa, gpa + len));
+					this.log(`[panic] ${msg}`);
+				},
+				onDeviceCall: (deviceId, opId, argc) => {
+					this.#syncNativeReg();
+					return deviceHandler ? deviceHandler(deviceId, opId, argc) : -19;
+				},
+			});
+		} catch (e) {
+			const err = new Error((e as Error)?.message ?? String(e));
+			if (/VirtualAlloc|arena size|4 GiB/i.test(err.message)) err.name = "MemoryAllocationError";
+			throw err;
+		}
+
+		this.nativeVm = vm;
+		this.memory = vm.memory;
+		this.memory64 = true;
+		this.sharedMemory = false;
+		deviceHandler = nat.deviceDispatch
+			? nat.deviceDispatch(this, vm.reqBuffer)
+			: createNativeDeviceDispatcher(this, vm.reqBuffer);
+		this.onStage("memory", { mib: vm.memorySize / 1048576, requestedMiB: memoryMiB, failures: [], memory64: true });
+		this.onStage("instantiate");
+		this.bootTime = performance.now();
+		this.onStage("start");
+		if (this.input.length || this.consoleSize) this.#pendingNativeIrqs |= 1 << IRQ_CONSOLE;
+		this.#scheduleNative();
+		return this.exited;
+	}
+
 	/**
 	 * Instantiate and boot. Resolves with the ExitResult when the kernel
 	 * halts; rejects if it cannot start (memory, instantiation, initrd size).
 	 */
 	async boot(): Promise<ExitResult> {
-		const { module, restore } = this.opts;
+		if (this.opts.native) return this.#bootNative();
+		const { restore } = this.opts;
+		const module = this.opts.module!;
 		if (restore) {
 			// A disk that changed since the snapshot would not match the restored caches.
 			const why = snapshotCpuMismatch(restore, this.cpus)

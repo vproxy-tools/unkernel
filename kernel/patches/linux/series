@@ -40,3 +40,4 @@ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
 wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
 wasm-add-kw_defconfig.patch
 wasm-add-a-native-x86-64-UP-kernel-with-an-arm64-con.patch
+wasm-wire-native-device-imports-and-GPA-translation-.patch

@@ -19,6 +19,7 @@ import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnNodeCpu } from "./cpu.ts";
 import { spawnNodeSampler } from "./sampler.ts";
 import { spawnNodeWorker } from "./worker.ts";
+import { nodeNativeRuntime } from "./native.ts";
 
 /** A file: URL, or a string without a URL scheme (a path). */
 function localPath(src: URL | string): string | undefined {
@@ -61,5 +62,7 @@ export function nodePlatform(bundledKernel: URL): Platform {
 		distroSpec: nodeDistroSpec,
 		// net.tailscale: the client is a chunk of its own, imported only then.
 		tailscale: loadTailscale,
+		native: nodeNativeRuntime,
+		localPath,
 	};
 }

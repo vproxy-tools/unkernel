@@ -57,6 +57,7 @@
 import { CAMERA_CODECS, cameraCompressed, cameraFrameBytes, cameraPixelFormat, testPattern, type CameraCodec, type CameraStreamFormat } from "./camera-pixels.ts";
 import { CHUNK_CLOCK, CameraChunkQueue, type ChunkCounts, type ChunkRead } from "./camera-chunks.ts";
 import { H264Pattern } from "./camera-h264.ts";
+import type { KernelMemory } from "./native-abi.ts";
 
 const ENODEV = 19;
 
@@ -224,7 +225,7 @@ export interface CameraHostOptions {
 	/** Where the frames given to the guest are kept for the VA encoder (on this thread; inline mode). */
 	store?: CameraFrameStore;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	log?: (msg: string) => void;
 }
 
@@ -236,7 +237,7 @@ export class CameraHost {
 	stats: CameraStats = { starts: 0, stops: 0, frames: 0, blackFrames: 0 };
 	#source: CameraSource;
 	#store: CameraFrameStore | undefined;
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#log: (msg: string) => void;
 	/** The compressed formats the kernel offers (from its init, or a snapshot). */
 	#offered: CameraCodec[] = [];

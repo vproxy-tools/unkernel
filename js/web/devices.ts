@@ -30,7 +30,7 @@ export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 			return new CowDisk(base, { store, log: ctx.log, onError: (e) => ctx.onDiskError(ctx.index, e) }).open({ onMismatch: "clear" });
 		},
 		async data(spec: DataDiskSpec, ctx: DeviceContext) {
-			const template = spec.template === "bundled" ? bundledBoot(ctx.module).datadisk : spec.template;
+			const template = spec.template === "bundled" ? (ctx.module ? bundledBoot(ctx.module).datadisk : undefined) : spec.template;
 			if (!template) throw new Error("no template (the kernel has no unkernel.datadisk section)");
 			const common = { template, name: spec.name, version: spec.version, size: spec.size, log: ctx.log };
 			const opfs = spec.backend === "opfs";

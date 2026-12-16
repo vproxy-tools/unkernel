@@ -21,6 +21,8 @@
 // with keys or buttons still down, they are released, so the kernel's key
 // state never sticks. No import suspends.
 
+import type { KernelMemory } from "./native-abi.ts";
+
 export const EV_SYN = 0;
 export const EV_KEY = 1;
 export const EV_REL = 2;
@@ -81,7 +83,7 @@ export interface InputHostOptions {
 	/** Offer the devices (the kernel registers them only then). Default false. */
 	enabled?: boolean;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** Set IRQ_INPUT and wake the kernel. */
 	raise: () => void;
 	/** The open state changed. */
@@ -121,7 +123,7 @@ export class InputHost implements Evdev {
 	#tabletButtons = new Set<number>();
 	/** Last absolute position sent (device units), to skip repeats. */
 	#abs: [number, number] = [-1, -1];
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 	#onChange: ((state: InputState) => void) | undefined;
 

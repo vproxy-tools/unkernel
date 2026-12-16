@@ -262,6 +262,7 @@ export class BlockHost {
 			return -EIO;
 		}).then((status) => {
 			this.inflight--;
+			if (this.k.result) return;
 			this.k.dv().setInt32(p + REQ_STATUS, status, true);
 			this.done.push(BigInt(p));
 			this.raise();
@@ -271,7 +272,7 @@ export class BlockHost {
 
 	raise(): void {
 		const k = this.k;
-		if (k.irqAddr === undefined) return;
+		if (k.irqAddr === undefined && !k.nativeVm) return;
 		// Atomically on a shared memory: other CPUs set bits there too.
 		k.setIrqBits(1 << IRQ_BLOCK);
 		k.wake();

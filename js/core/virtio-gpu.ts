@@ -39,6 +39,7 @@
 
 import { FOURCC_XRGB8888, type DisplayMode, type DisplaySize, type DisplaySource } from "./display.ts";
 import type { VirtioDeviceModel, VirtqBuffer, VirtqChain, Virtqueue } from "./virtio.ts";
+import type { KernelMemory } from "./native-abi.ts";
 
 export const VIRTIO_ID_GPU = 16;
 
@@ -137,7 +138,7 @@ interface Rect {
 /** What a backend is given besides a command. */
 export interface GpuBackendContext {
 	/** The kernel's memory (read at call time; a backend on another thread gets copies). */
-	memory(): WebAssembly.Memory;
+	memory(): KernelMemory;
 	/** The backing pages of a resource the 2D model created, or null. */
 	backing(resourceId: number): readonly VirtqBuffer[] | null;
 }
@@ -173,7 +174,7 @@ export interface GpuDisplay {
 }
 
 export interface VirtioGpuOptions {
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	display: GpuDisplay;
 	backend?: GpuBackend;
 	/** A RESOURCE_FLUSH of the scanout's resource (the rectangle). */
@@ -207,7 +208,7 @@ export class VirtioGpu implements VirtioDeviceModel {
 	/** controlq, cursorq. */
 	readonly queueSizes = [256, 16] as const;
 	stats: VirtioGpuStats = { commands: 0, errors: 0, transfers: 0, transferBytes: 0, flushes: 0, cursor: 0, backend: 0 };
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#display: GpuDisplay;
 	#backend: GpuBackend | undefined;
 	#onFlush: ((rect: Rect) => void) | undefined;

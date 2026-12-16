@@ -1,0 +1,277 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 unkernel contributors
+// Build and check the Native host artifacts (libunkernel.dll, unkernel_node.node)
+// and the Native Linux kernel (vmlinux.elf + base.cpio via kernel/build.sh native).
+//
+//   node native/build.mjs [check|abi|dll|node|kernel|all|test]   (default: all)
+//
+// Environment:
+//   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
+//   CONFIG=Release|Debug CMake build configuration (default: Release)
+//   WSL_DISTRO=...       Override the auto-detected WSL2 distro on Windows
+//   KSRC=...             Linux kernel tree path in Linux/WSL2 (optional; kernel/build.sh defaults to ~/.cache/unkernel)
+//   KW_BUILD=...         Kernel build output root in Linux/WSL2 (optional)
+//   NODE_INCLUDE_DIR=... Override Node N-API headers dir for hosts/node
+//   NODE_LIB=...         Override node.lib path on Windows for hosts/node
+
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const nativeDir = path.join(rootDir, "native");
+const nodeHostDir = path.join(rootDir, "hosts", "node");
+const config = process.env.CONFIG || "Release";
+const isWin = process.platform === "win32";
+
+function detectWsl2Distro() {
+	if (process.env.WSL_DISTRO) return process.env.WSL_DISTRO;
+	if (!isWin) return null;
+	try {
+		const raw = execFileSync("wsl", ["-l", "-v"], {
+			stdio: ["ignore", "pipe", "ignore"],
+			env: { ...process.env, WSL_UTF8: "1" },
+		});
+		const text = (raw.includes(0) ? raw.toString("utf16le") : raw.toString("utf8")).replace(/^\uFEFF/, "");
+		const candidates = [];
+		for (const line of text.split(/\r?\n/).slice(1)) {
+			const m = /^\s*(\*)?\s*(.+?)\s+(\S+)\s+([12])\s*$/.exec(line);
+			if (!m || m[4] !== "2") continue;
+			const name = m[2].trim();
+			if (/^(docker-desktop|rancher-desktop|podman-machine)/i.test(name)) continue;
+			candidates.push({ name, isDefault: Boolean(m[1]), running: m[3].toLowerCase() === "running" });
+		}
+		const pick = candidates.find((c) => c.isDefault) || candidates.find((c) => c.running) || candidates[0];
+		return pick ? pick.name : null;
+	} catch {
+		return null;
+	}
+}
+
+function run(cmd, args, opts = {}) {
+	const r = spawnSync(cmd, args, { stdio: "inherit", cwd: rootDir, ...opts });
+	if (r.error) throw r.error;
+	if (r.status !== 0) process.exit(r.status ?? 1);
+}
+
+function capture(cmd, args) {
+	try {
+		return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return null;
+	}
+}
+
+function findCmake() {
+	if (process.env.CMAKE && existsSync(process.env.CMAKE)) return process.env.CMAKE;
+	if (capture("cmake", ["--version"])) return "cmake";
+	if (isWin) {
+		const vswhere = path.join(
+			process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
+			"Microsoft Visual Studio",
+			"Installer",
+			"vswhere.exe",
+		);
+		if (existsSync(vswhere)) {
+			const vsPath = capture(vswhere, ["-latest", "-products", "*", "-property", "installationPath"]);
+			if (vsPath) {
+				const candidate = path.join(
+					vsPath,
+					"Common7",
+					"IDE",
+					"CommonExtensions",
+					"Microsoft",
+					"CMake",
+					"CMake",
+					"bin",
+					"cmake.exe",
+				);
+				if (existsSync(candidate)) return candidate;
+			}
+		}
+		for (const edition of ["Community", "Professional", "Enterprise", "BuildTools"]) {
+			const candidate = `C:\\Program Files\\Microsoft Visual Studio\\2022\\${edition}\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe`;
+			if (existsSync(candidate)) return candidate;
+		}
+	}
+	return null;
+}
+
+function toWslPath(winPath) {
+	const m = /^([A-Za-z]):[\\/](.*)$/.exec(winPath);
+	if (!m) return winPath.replace(/\\/g, "/");
+	return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+}
+
+function shQuote(s) {
+	return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function shPath(s) {
+	if (s === "~") return '"$HOME"';
+	if (s.startsWith("~/")) return `"$HOME"/${shQuote(s.slice(2))}`;
+	return shQuote(s);
+}
+
+function note(name, msg) {
+	console.log(`  ${name.padEnd(16)} ${msg}`);
+}
+
+function checkPrereqs() {
+	let ok = true;
+	console.log("Checking Native build prerequisites:");
+
+	const nodeVer = process.versions.node;
+	const major = Number(nodeVer.split(".")[0]);
+	if (major >= 24) {
+		note("node", `v${nodeVer}`);
+	} else {
+		note("node", `MISSING: need >= 24, have v${nodeVer}`);
+		ok = false;
+	}
+
+	const cmake = findCmake();
+	if (cmake) {
+		const firstLine = (capture(cmake, ["--version"]) || "").split(/\r?\n/)[0];
+		note("cmake", `${firstLine} (${cmake})`);
+	} else {
+		note("cmake", "MISSING: install CMake >= 3.24 or Visual Studio 2022 C++ CMake tools (or set CMAKE=)");
+		ok = false;
+	}
+
+	if (isWin) {
+		const gypDir = path.join(process.env.LOCALAPPDATA || "", "node-gyp", "Cache", nodeVer);
+		const incDir = process.env.NODE_INCLUDE_DIR || path.join(gypDir, "include", "node");
+		const libFile = process.env.NODE_LIB || path.join(gypDir, "x64", "node.lib");
+		if (existsSync(path.join(incDir, "node_api.h"))) {
+			note("node-api", incDir);
+		} else {
+			note("node-api", `MISSING: node_api.h not found in ${incDir} (run 'npx node-gyp install' or set NODE_INCLUDE_DIR=)`);
+			ok = false;
+		}
+		if (existsSync(libFile)) {
+			note("node.lib", libFile);
+		} else {
+			note("node.lib", `MISSING: ${libFile} (run 'npx node-gyp install' or set NODE_LIB=)`);
+			ok = false;
+		}
+
+		const wslDistro = detectWsl2Distro();
+		if (!wslDistro) {
+			note("wsl2", "not found (needed only for `kernel`; install a WSL2 distro or set WSL_DISTRO=)");
+		} else {
+			const wslCheck = capture("wsl", ["-d", wslDistro, "--", "bash", "-ic", "echo ok && zig version && clang --version | head -1"]);
+			if (wslCheck) {
+				const lines = wslCheck.split(/\r?\n/).filter(Boolean);
+				note(`wsl:${wslDistro}`, lines.slice(1).join("; ") || "ok");
+			} else {
+				note(`wsl:${wslDistro}`, "not ready (needed only for `kernel`; see native/README.md)");
+			}
+		}
+	} else {
+		const zig = capture("zig", ["version"]);
+		note("zig", zig || "not found (needed for `kernel`)");
+		const clang = capture("clang", ["--version"]);
+		note("clang", clang ? clang.split(/\r?\n/)[0] : "not found (needed for `kernel`)");
+	}
+
+	if (!ok) process.exit(1);
+}
+
+function buildAbi() {
+	run(process.execPath, [path.join(nativeDir, "tools", "gen_device_abi.mjs")]);
+}
+
+function buildDll() {
+	const cmake = findCmake();
+	if (!cmake) {
+		console.error("cmake not found. Install CMake >= 3.24 / VS2022 C++ tools or set CMAKE=.");
+		process.exit(1);
+	}
+	const buildDir = path.join(nativeDir, "build", isWin ? "win64" : "unix");
+	const configureArgs = ["-S", nativeDir, "-B", buildDir];
+	if (isWin) configureArgs.push("-A", "x64");
+	run(cmake, configureArgs);
+	run(cmake, ["--build", buildDir, "--config", config]);
+}
+
+function buildNode() {
+	const cmake = findCmake();
+	if (!cmake) {
+		console.error("cmake not found. Install CMake >= 3.24 / VS2022 C++ tools or set CMAKE=.");
+		process.exit(1);
+	}
+	const dllDir = path.join(nativeDir, "build", isWin ? "win64" : "unix", config);
+	if (isWin && !existsSync(path.join(dllDir, "libunkernel.lib"))) {
+		buildDll();
+	}
+	const buildDir = path.join(nodeHostDir, "build");
+	const configureArgs = ["-S", nodeHostDir, "-B", buildDir];
+	if (isWin) configureArgs.push("-A", "x64");
+	if (process.env.NODE_INCLUDE_DIR) configureArgs.push(`-DNODE_INCLUDE_DIR=${process.env.NODE_INCLUDE_DIR}`);
+	if (process.env.NODE_LIB) configureArgs.push(`-DNODE_LIB=${process.env.NODE_LIB}`);
+	configureArgs.push(`-DLIBUNKERNEL_DIR=${dllDir}`);
+	run(cmake, configureArgs);
+	run(cmake, ["--build", buildDir, "--config", config]);
+}
+
+function buildKernel() {
+	if (isWin) {
+		const wslDistro = detectWsl2Distro();
+		if (!wslDistro) {
+			console.error("No WSL2 distro found. Install a WSL2 distro or set WSL_DISTRO=.");
+			process.exit(1);
+		}
+		const wslRoot = toWslPath(rootDir);
+		const envParts = [];
+		if (process.env.KSRC) envParts.push(`KSRC=${shPath(process.env.KSRC)}`);
+		if (process.env.KW_BUILD) envParts.push(`KW_BUILD=${shPath(process.env.KW_BUILD)}`);
+		const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
+		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}kernel/build.sh native`;
+		console.log(`Running in WSL2 (${wslDistro}): ${cmd}`);
+		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd]);
+	} else {
+		run("bash", [path.join(rootDir, "kernel", "build.sh"), "native"]);
+	}
+}
+
+function runTests() {
+	run(process.execPath, ["--expose-gc", "--test", "test/native-m2.test.ts"]);
+	run(process.execPath, ["--test", "--test-force-exit", "test/native-m3.test.ts"]);
+	run(process.execPath, ["--expose-gc", "--test", "test/native-m4.test.ts"]);
+	run(process.execPath, ["--expose-gc", "--test", "test/api.test.ts"], {
+		env: { ...process.env, UNKERNEL_TEST_NATIVE: "1", UNKERNEL_TEST_CONCURRENCY: "4" },
+	});
+}
+
+const cmd = process.argv[2] || "all";
+switch (cmd) {
+	case "check":
+		checkPrereqs();
+		break;
+	case "abi":
+		buildAbi();
+		break;
+	case "dll":
+		buildDll();
+		break;
+	case "node":
+		buildNode();
+		break;
+	case "kernel":
+		buildKernel();
+		break;
+	case "all":
+		buildDll();
+		buildNode();
+		buildKernel();
+		break;
+	case "test":
+		runTests();
+		break;
+	default:
+		console.error("usage: node native/build.mjs [check|abi|dll|node|kernel|all|test]");
+		process.exit(2);
+}

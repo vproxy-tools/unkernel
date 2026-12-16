@@ -28,6 +28,8 @@
 // kwfb takes it at the next first open.
 
 /** DRM fourcc of XRGB8888 ("XR24"): 32-bit pixels, little endian B, G, R, X. */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const FOURCC_XRGB8888 = 0x34325258;
 const ENODEV = 19;
 
@@ -85,7 +87,7 @@ export interface DisplayHostOptions {
 	/** Offer a display to the kernel, and the size wanted. Default false: no /dev/fb0. */
 	enabled?: DisplayOption;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** A program opened the display (mode), or the last one closed it (null). */
 	onChange?: (mode: DisplayMode | null) => void;
 	log?: (msg: string) => void;
@@ -121,7 +123,7 @@ export class DisplayHost {
 	/** Did the kernel ask (wasm_driver_fb_init)? False for a kernel without kwfb. */
 	probed = false;
 	stats: DisplayStats = { attaches: 0, detaches: 0 };
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#onChange: ((mode: DisplayMode | null) => void) | undefined;
 	#log: (msg: string) => void;
 
@@ -235,6 +237,14 @@ export class DisplayHost {
 		if (this.#fbMode) try { this.#onChange?.(this.#fbMode); } catch {}
 	}
 
+	/** Internal view over raw kernel memory (trusted internal callers only). */
+	#rawPixels(): Uint8Array | null {
+		if (this.#source) return this.#source.pixels();
+		const m = this.#fbMode;
+		if (!m || !this.addr) return null;
+		return new Uint8Array(this.#memory().buffer, this.addr, m.stride * m.height);
+	}
+
 	/**
 	 * The pixels shown, in place (no copy): `mode.height` rows of
 	 * `mode.stride` bytes, XRGB8888 (kwfb's in the guest's memory, or the
@@ -246,7 +256,13 @@ export class DisplayHost {
 		if (this.#source) return this.#source.pixels();
 		const m = this.#fbMode;
 		if (!m || !this.addr) return null;
-		return new Uint8Array(this.#memory().buffer, this.addr, m.stride * m.height);
+		const mem = this.#memory();
+		const len = m.stride * m.height;
+		if (mem.rwSlice) {
+			const ab = mem.rwSlice(this.addr, len);
+			return ab ? new Uint8Array(ab) : null;
+		}
+		return new Uint8Array(mem.buffer, this.addr, len);
 	}
 
 	/**
@@ -256,7 +272,7 @@ export class DisplayHost {
 	 */
 	readRGBA(out?: Uint8ClampedArray): DisplayFrame | null {
 		const m = this.mode;
-		const px = this.pixels();
+		const px = this.#rawPixels();
 		if (!m || !px) return null;
 		const { width, height, stride } = m;
 		const data = out && out.length === width * height * 4 ? out : new Uint8ClampedArray(width * height * 4);

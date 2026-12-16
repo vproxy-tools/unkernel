@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+// M2 verification: Node N-API addon, refcounted External ArrayBuffer,
+// napi_detach_arraybuffer, rw_slice isolation, re-entrancy (UK_EXIT_BUSY),
+// terminal interaction (Ctrl-C, SIGWINCH), and 50-cycle GC leak check.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { createKernel, loadNativeAddon, nodeNativeRuntime, UK_EXIT_BUSY } from "../js/node.ts";
+
+setFlagsFromString("--expose_gc");
+const forceGc = runInNewContext("gc") as () => void;
+
+const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const kernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
+const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
+
+function collectConsole(vm: Awaited<ReturnType<typeof createKernel>>) {
+	const dec = new TextDecoder();
+	let text = "";
+	let waiters: Array<{ re: RegExp; resolve: () => void }> = [];
+	const unsub = vm.onOutput((bytes) => {
+		text += dec.decode(bytes, { stream: true });
+		waiters = waiters.filter((w) => {
+			if (w.re.test(text)) {
+				w.resolve();
+				return false;
+			}
+			return true;
+		});
+	});
+	return {
+		get text() { return text; },
+		waitFor(re: RegExp, timeoutMs = 20000): Promise<void> {
+			if (re.test(text)) return Promise.resolve();
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => {
+					waiters = waiters.filter((w) => w !== entry);
+					reject(new Error(`Timed out waiting for ${re} after ${timeoutMs} ms.\nOutput tail:\n${text.slice(-1000)}`));
+				}, timeoutMs);
+				const entry = {
+					re,
+					resolve: () => {
+						clearTimeout(timer);
+						resolve();
+					},
+				};
+				waiters.push(entry);
+			});
+		},
+		close() { unsub(); },
+	};
+}
+
+test("M2: interactive console, Ctrl-C, SIGWINCH, and clean poweroff", async (t) => {
+	const vm = await createKernel({
+		native: true,
+		kernel: kernelPath,
+		initrd: initrdPath,
+		cmdline: "console=hvc0 rdinit=/init",
+		memoryMiB: 256,
+		forceHighArena: true,
+		vsock: false,
+		consoleSize: { cols: 80, rows: 24 },
+	});
+	t.after(() => vm.stop({ reason: "test cleanup" }));
+
+	const con = collectConsole(vm);
+	t.after(() => con.close());
+
+	// Wait for base shell prompt
+	await con.waitFor(/# /, 20000);
+
+	// Basic command + aarch64 userspace check
+	vm.write("uname -a; echo M2_OK\n");
+	await con.waitFor(/aarch64.*Linux[\s\S]*M2_OK/, 10000);
+
+	// Check initial console size and SIGWINCH delivery via resize()
+	vm.write("stty size\n");
+	await con.waitFor(/\n24 80\r?\n/, 10000);
+
+	vm.write("sh -c 'trap \"echo WINCH_OK; exit 0\" WINCH; echo WAIT_WINCH; sleep 10 & wait'\n");
+	await con.waitFor(/\nWAIT_WINCH\r?\n/, 10000);
+	vm.resize(132, 43);
+	await con.waitFor(/\nWINCH_OK\r?\n/, 10000);
+
+	vm.write("stty size\n");
+	await con.waitFor(/\n43 132\r?\n/, 10000);
+
+	// Test Ctrl-C interrupts a long-running foreground command quickly
+	const t0 = performance.now();
+	vm.write("sleep 30 && echo SLEEP_DONE\n");
+	await con.waitFor(/sleep 30 && echo SLEEP_DONE\r?\n/, 5000);
+	await new Promise((r) => setTimeout(r, 250));
+	vm.write("\x03");
+	await con.waitFor(/\^C[\s\S]*# /, 10000);
+	const ctrlcMs = performance.now() - t0;
+	assert.ok(ctrlcMs < 8000, `Ctrl-C took too long (${ctrlcMs.toFixed(0)} ms)`);
+	assert.ok(!con.text.includes("\nSLEEP_DONE"), "sleep 30 should have been interrupted by Ctrl-C");
+
+	vm.write("echo AFTER_CTRLC\n");
+	await con.waitFor(/\nAFTER_CTRLC\r?\n/, 10000);
+
+	// Clean poweroff
+	vm.write("poweroff\n");
+	const exit = await vm.exited;
+	assert.equal(exit.kind, "halt");
+	assert.equal(exit.code, 0);
+	assert.equal(vm.kernel.memory.buffer.byteLength, 0, "External ArrayBuffer must be detached after exit");
+});
+
+test("M2: re-entrancy returns UK_EXIT_BUSY and rwSlice isolation + detach works", async () => {
+	const addon = loadNativeAddon();
+	let busyResultKind = -1;
+	let vmRef: ReturnType<typeof addon.create> | undefined;
+	let checked = false;
+
+	const vm = addon.create({
+		kernelPath,
+		initrdPath,
+		cmdline: "console=hvc0 rdinit=/init",
+		memoryBytes: 128 * 1024 * 1024,
+		forceHighArena: true,
+		onConsoleWrite: (_gpa, len) => {
+			if (!checked && vmRef) {
+				checked = true;
+				// Attempt re-entrant resume from inside a synchronous callback
+				const r = addon.resume(vmRef);
+				busyResultKind = r.kind;
+				// Also test deferred destroy from inside a synchronous callback
+				addon.destroy(vmRef);
+			}
+			return len;
+		},
+	});
+	vmRef = vm;
+
+	// Check rwSlice protection before destroy
+	assert.equal(addon.retainRwSlice(vm, 0, 4096), null, "Guard page must be rejected by retainRwSlice");
+	assert.equal(addon.retainRwSlice(vm, 0x10000, 4096), null, "RX text page must be rejected by retainRwSlice");
+	assert.equal(addon.retainRwSlice(vm, vm.rwStart - 4096, 8192), null, "Slice crossing rwStart must be rejected");
+	assert.equal(addon.retainRwSlice(vm, vm.memorySize - 2048, 4096), null, "Slice past end must be rejected");
+
+	const slice = addon.retainRwSlice(vm, vm.rwStart, 4096);
+	assert.ok(slice instanceof ArrayBuffer, "Valid RW slice should return ArrayBuffer");
+	assert.equal(slice.byteLength, 4096, "RW slice byteLength must equal requested length (cannot escape via view.buffer)");
+	const sliceView = new Uint8Array(slice);
+	assert.equal(sliceView.buffer.byteLength, 4096);
+
+	// Drive resume until onConsoleWrite fires re-entrant resume + deferred destroy
+	for (let i = 0; i < 100 && !checked; i++) {
+		const ex = addon.resume(vm);
+		if (ex.kind === addon.EXIT_HALT || ex.kind === addon.EXIT_ERROR) break;
+	}
+
+	assert.equal(checked, true, "onConsoleWrite should have fired");
+	assert.equal(busyResultKind, UK_EXIT_BUSY, `Expected UK_EXIT_BUSY (${UK_EXIT_BUSY}), got ${busyResultKind}`);
+
+	// Deferred destroy should have completed when resume() unwound, detaching both main memory and slice
+	assert.equal(vm.memory.byteLength, 0, "Main arena External ArrayBuffer must be detached");
+	assert.equal(slice.byteLength, 0, "RW slice External ArrayBuffer must be detached");
+});
+
+test("M2: 50-cycle boot -> stop -> destroy -> gc has no VirtualAlloc leak", async () => {
+	const runtime = nodeNativeRuntime();
+	const CYCLES = 50;
+	let baselinePrivate = 0;
+
+	// Warm up and settle any earlier test garbage
+	for (let g = 0; g < 3; g++) forceGc();
+	await new Promise((r) => setTimeout(r, 50));
+
+	for (let i = 0; i < CYCLES; i++) {
+		let gotOutput = false;
+		let onFirst!: () => void;
+		const firstP = new Promise<void>((r) => (onFirst = r));
+
+		const vm = await createKernel({
+			native: true,
+			kernel: kernelPath,
+			initrd: initrdPath,
+			cmdline: "console=hvc0 rdinit=/init",
+			memoryMiB: 128,
+			vsock: false,
+			onOutput: () => {
+				if (!gotOutput) {
+					gotOutput = true;
+					onFirst();
+				}
+			},
+		});
+
+		await Promise.race([firstP, vm.exited, new Promise((r) => setTimeout(r, 5000))]);
+		assert.ok(gotOutput, `Cycle ${i}: expected console output during boot`);
+
+		await vm.stop({ reason: `cycle ${i}` });
+		vm.destroy();
+
+		if ((i + 1) % 5 === 0) {
+			forceGc();
+			await new Promise((r) => setTimeout(r, 20));
+			if (i === 4) {
+				baselinePrivate = runtime.debugStats().privateBytes;
+			}
+		}
+	}
+
+	// Final GC sweeps so all External ArrayBuffer finalizers run and VirtualFree completes
+	for (let g = 0; g < 5; g++) {
+		forceGc();
+		await new Promise((r) => setTimeout(r, 50));
+	}
+
+	const stats = runtime.debugStats();
+	const deltaMiB = (stats.privateBytes - baselinePrivate) / (1024 * 1024);
+	console.log(`[M2 50-cycle] liveVms=${stats.liveVms}, liveBuffers=${stats.liveBuffers}, privateMiB=${(stats.privateBytes / 1048576).toFixed(1)}, deltaMiB=${deltaMiB.toFixed(1)}`);
+
+	assert.equal(stats.liveVms, 0, `Expected 0 live VMs, got ${stats.liveVms}`);
+	assert.equal(stats.liveBuffers, 0, `Expected 0 live External ArrayBuffers, got ${stats.liveBuffers}`);
+	// 50 x 128 MiB = 6400 MiB if leaked; healthy delta should stay well under 128 MiB
+	assert.ok(deltaMiB < 128, `Private memory grew by ${deltaMiB.toFixed(1)} MiB over 50 cycles (possible VirtualAlloc leak)`);
+});

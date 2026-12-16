@@ -30,6 +30,8 @@
 const VIRTIO_F_VERSION_1 = 1n << 32n;
 
 /** Status bits (virtio spec 2.1). */
+import type { KernelMemory } from "./native-abi.ts";
+
 export const VIRTIO_STATUS_ACKNOWLEDGE = 1;
 export const VIRTIO_STATUS_DRIVER = 2;
 export const VIRTIO_STATUS_DRIVER_OK = 4;
@@ -96,11 +98,11 @@ export class Virtqueue {
 	 * late asynchronous completion is dropped).
 	 */
 	alive = true;
-	#mem: () => WebAssembly.Memory;
+	#mem: () => KernelMemory;
 	#onPush: (q: Virtqueue) => void;
 
 	constructor(index: number, num: number, desc: number, avail: number, used: number,
-		mem: () => WebAssembly.Memory, onPush: (q: Virtqueue) => void) {
+		mem: () => KernelMemory, onPush: (q: Virtqueue) => void) {
 		this.index = index;
 		this.num = num;
 		this.desc = desc;
@@ -256,7 +258,7 @@ interface DeviceSlot {
 
 export interface VirtioHostOptions {
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	/** Raise WASM_IRQ_VIRTIO. */
 	raise: () => void;
 	log?: (msg: string) => void;
@@ -271,7 +273,7 @@ export interface VirtioStats {
 /** The transport: the imports, each device's status, features, queues and interrupt status. */
 export class VirtioHost {
 	#devices: DeviceSlot[] = [];
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#raise: () => void;
 	#log: (msg: string) => void;
 	/** The kernel asked for device 0 (it has kwvirtio). */

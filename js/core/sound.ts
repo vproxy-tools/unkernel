@@ -38,6 +38,7 @@
 // and a host that does not set the bit gets no capture substream.
 
 import { SoundInRingReader, createSoundInRing } from "./sound-in-ring.ts";
+import type { KernelMemory } from "./native-abi.ts";
 
 const ENODEV = 19;
 /** In wasm_driver_sound_init()'s value: the host has a capture source (kwsnd.c KWSND_INIT_CAPTURE). */
@@ -184,7 +185,7 @@ export interface SoundHostOptions {
 	/** Offer capture on the sound device (which it implies), and where it comes from. Default false. */
 	capture?: SoundInOption;
 	/** The kernel's memory, read at call time. */
-	memory: () => WebAssembly.Memory;
+	memory: () => KernelMemory;
 	log?: (msg: string) => void;
 }
 
@@ -203,7 +204,7 @@ export class SoundHost {
 	#ring: SoundInRingReader | undefined;
 	#scratch = new Float32Array(2048);
 	#sink: SoundSink;
-	#memory: () => WebAssembly.Memory;
+	#memory: () => KernelMemory;
 	#log: (msg: string) => void;
 	/** Host time of the current stream's start, and frames received since. */
 	#t0 = 0;

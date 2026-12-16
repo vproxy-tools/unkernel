@@ -344,8 +344,8 @@ build_native() {
 	(cd "$root" && "$zig" build kwemu-native --cache-dir "$out/zig-cache" -p "$out")
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE=x86_64
 		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
-	"${k[@]}" kw_native_min_defconfig
-	check_config "$out" kw_native_min_defconfig
+	"${k[@]}" kw_defconfig
+	check_config "$out" kw_defconfig
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
 	"${k[@]}" vmlinux 2>&1 | tee "$out/build.log"
 	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi

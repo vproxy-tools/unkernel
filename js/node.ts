@@ -32,6 +32,7 @@ export { nodeFs } from "./node/nodefs.ts";
 export { serveWasiPrograms } from "./node/wasi.ts";
 export { directBackend } from "./node/net.ts";
 export { loadNodeWebTransport } from "./node/webtransport.ts";
+export { loadNativeAddon, nodeNativeRuntime } from "./node/native.ts";
 
 /**
  * The bundled kernel: vmlinux32.wasm with the base initramfs, its command
