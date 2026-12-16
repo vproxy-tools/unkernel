@@ -1,0 +1,108 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 unkernel contributors */
+/*
+ * Layer 1 public C ABI for libunkernel (Host <-> libunkernel.dll/.so/.dylib).
+ * Fixed-width integer types only (no long / size_t / ssize_t) for binary
+ * stability across Windows LLP64, Unix LP64, Node N-API, Rust FFI and JVM.
+ */
+#pragma once
+
+#include <stdint.h>
+#include "uk_device_req.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifdef _WIN32
+#  ifdef UK_BUILD_DLL
+#    define UK_API __declspec(dllexport)
+#  else
+#    define UK_API __declspec(dllimport)
+#  endif
+#else
+#  define UK_API __attribute__((visibility("default")))
+#endif
+
+#define UK_PUBLIC_ABI_VERSION 1U
+
+typedef struct uk_vm uk_vm_t;
+
+typedef enum uk_exit_kind {
+    UK_EXIT_IDLE  = 1, /* Guest kernel idle; timeout_ns is next timer (-1 = infinite) */
+    UK_EXIT_YIELD = 2, /* Guest kernel yielded slice; host runs event loop then resumes */
+    UK_EXIT_HALT  = 3, /* Clean poweroff / reboot / panic (exit_code = 0/1/2/253) */
+    UK_EXIT_BUSY  = 4, /* Re-entrant uk_resume() rejected while inside a sync callback */
+    UK_EXIT_ERROR = 5, /* Invalid state or fatal error */
+} uk_exit_kind_t;
+
+typedef struct uk_exit {
+    uint32_t kind;        /* uk_exit_kind_t */
+    int32_t  exit_code;   /* Valid when kind == UK_EXIT_HALT */
+    int64_t  timeout_ns;  /* Valid when kind == UK_EXIT_IDLE */
+} uk_exit_t;
+
+typedef struct uk_host_ops {
+    void *user_data;
+
+    /* Cross-thread wakeup notification (Node -> uv_async_send, Rust -> Tokio Notify) */
+    void (*notify)(void *ud);
+
+    /* High-frequency core services: leave NULL to use libunkernel native fast-paths */
+    uint64_t (*clock_monotonic)(void *ud);
+    uint64_t (*clock_realtime)(void *ud);
+    int32_t  (*random_get)(void *ud, uint64_t dst_gpa, uint64_t len);
+
+    /* Console & diagnostics (invoked on Central Stack) */
+    int64_t  (*console_write)(void *ud, uint64_t src_gpa, uint64_t len);
+    int64_t  (*console_read)(void *ud, uint64_t dst_gpa, uint64_t len);
+    uint32_t (*console_size)(void *ud); /* (rows << 16) | cols */
+    void     (*panic_write)(void *ud, uint64_t src_gpa, uint64_t len);
+
+    /* Structured synchronous device dispatch (invoked on Central Stack) */
+    int32_t  (*device_call)(void *ud, uk_device_req_t *req);
+} uk_host_ops_t;
+
+#define UK_MAX_MEMORY_BYTES   (4ULL * 1024ULL * 1024ULL * 1024ULL) /* 4 GiB per-VM cap */
+
+typedef struct uk_config {
+    uint32_t             abi_version;
+    uint32_t             nr_cpus;       /* >= 1 (M0-M4: UP only; M5: SMP) */
+    uint64_t             memory_bytes;  /* Contiguous guest RAM arena size (<= UK_MAX_MEMORY_BYTES) */
+    const char          *kernel_path;   /* Required: external vmlinux.elf path (UTF-8) */
+    const char          *initrd_path;   /* Optional: external initrd path */
+    const uint8_t       *initrd_bytes;  /* Optional: in-memory initrd bytes */
+    uint64_t             initrd_len;
+    const char          *cmdline;       /* Optional: kernel command line */
+    const uk_host_ops_t *ops;
+    uint32_t             flags;         /* UK_CFG_FLAG_* */
+    uint32_t             _reserved;
+} uk_config_t;
+
+/* Config flags */
+#define UK_CFG_FLAG_FORCE_HIGH_ARENA (1U << 0) /* Require arena_base > 4 GiB (test/audit) */
+
+UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
+UK_API void     uk_request_stop(uk_vm_t *vm);
+UK_API void     uk_destroy(uk_vm_t *vm);
+
+/* Refcounted Arena access for internal runtime / N-API External ArrayBuffer finalizers */
+UK_API uint8_t *uk_arena_retain(uk_vm_t *vm, uint64_t *out_size, uint64_t *out_rw_start);
+UK_API void     uk_arena_release(uint8_t *arena_base);
+
+/* Range-checked RW slice for public zero-copy views (prevents view.buffer escape to Guard/RX/RO) */
+UK_API uint8_t *uk_arena_retain_rw_slice(uk_vm_t *vm, uint64_t offset, uint64_t len, void **out_handle);
+UK_API void     uk_arena_release_handle(void *arena_handle);
+
+UK_API uint64_t    uk_irq_word_offset(uk_vm_t *vm);
+UK_API const char *uk_linux_banner(uk_vm_t *vm);
+
+/* Drive CPU 0 until idle / yield / halt / busy / error (must run on Central Stack) */
+UK_API uk_exit_t uk_resume(uk_vm_t *vm);
+
+/* Thread-safe host IRQ bitmask injection (atomic OR + notify if needed) */
+UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask);
+
+#ifdef __cplusplus
+}
+#endif

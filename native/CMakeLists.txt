@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 unkernel contributors
+cmake_minimum_required(VERSION 3.24)
+project(libunkernel LANGUAGES C ASM_MASM)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/W4> $<$<COMPILE_LANGUAGE:C>:/WX> $<$<COMPILE_LANGUAGE:C>:/utf-8>)
+endif()
+
+# Shared library: libunkernel.dll (zero V8 / Node / libuv dependencies)
+add_library(libunkernel SHARED
+    memory/arena.c
+    memory/elf_loader.c
+    runtime/veh.c
+    runtime/vm.c
+    arch/win64_x86_64.asm
+)
+
+target_compile_definitions(libunkernel PRIVATE UK_BUILD_DLL)
+target_include_directories(libunkernel
+    PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(libunkernel PRIVATE bcrypt)
+set_target_properties(libunkernel PROPERTIES
+    OUTPUT_NAME "libunkernel"
+    PREFIX ""
+)
+
+# M0 Windows native verification harness
+add_executable(uk_m0_test
+    tests/uk_m0_test.c
+    tests/xmm_check_win64.asm
+)
+target_link_libraries(uk_m0_test PRIVATE libunkernel)
+target_include_directories(uk_m0_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")

@@ -19,6 +19,7 @@
 | **5. `vmlinux.elf` 交付方式** | **总是外置加载，不嵌入 DLL**；`uk_create()` 传入文件路径 | 便于独立升级内核、切换 UP/SMP/Debug 镜像，通过内部 ABI 头校验镜像兼容性 |
 | **6. Per-CPU / `current` 寻址** | **UP：实例私有全局 `uk_boot_cpu`；SMP：对齐内核栈底 `+0x08` 定位**（保留 `+0x00` 给 Linux `STACK_END_MAGIC`） | 零编译器特殊 flag、零 Zig/汇编冲突，兼容 Linux 原生栈溢出检测，x86_64 与 aarch64 通用 |
 | **7. 设备与三层 ABI** | **三层严格契约**：`unkernel.h`（Host↔DLL）+ **`uk_runtime_abi.h`（DLL↔ELF）** + `kw_emu.h`（ELF↔kwemu） | `uk_device_req_t`（`args[8]`）抽取公共定义直接嵌入 `uk_yield_req` union（附 `sizeof`/`offsetof` 静态断言），覆盖全部 64 个驱动接口（含 7 参 `kwcam`），由声明文件代码生成 |
+| **8. 内存上限与基址模型** | **单实例 Guest RAM `≤ 4 GiB`**，**宿主 `arena_base` 支持任意 64 位地址（含 `> 4 GiB`）** | 所有 GPA 偏移天然落在 32 位以内，无需扩宽现有 64 个驱动与 JS 层的 `u32` 偏移语义；同时兼容 Windows 高熵 ASLR、V8 指针压缩笼与多实例并发 |
 
 ---
 
@@ -215,7 +216,7 @@ typedef struct {
 typedef struct {
     uint32_t       abi_version;
     uint32_t       nr_cpus;          /* >= 1 (M1-M4 仅支持 1，M5 开放 SMP) */
-    uint64_t       memory_bytes;     /* 如 512 MiB / 2048 MiB */
+    uint64_t       memory_bytes;     /* 单实例 Guest RAM 大小，上限 4 GiB (如 512 MiB / 2048 MiB) */
     const char    *kernel_path;      /* 必填：外置 vmlinux.elf 路径 (UTF-8，不嵌入) */
     const char    *initrd_path;      /* 可选：外置 initrd 文件路径 */
     const uint8_t *initrd_bytes;     /* 可选：内存中的 initrd（与 initrd_path 二选一） */
@@ -417,7 +418,7 @@ unkernel/
 | WSL2 发行版 | ✅ `Ubuntu-WSL2`（注意默认 `Ubuntu` 是 WSL1！） | 所有脚本固定使用 `wsl -d Ubuntu-WSL2` |
 | WSL2 Clang / LLD / `llvm-readelf` / `llvm-symbolizer` | ✅ Clang `21.1.8` + 全套 LLVM 工具已装 | **M0 已就绪** |
 | WSL2 `make` / `bc` / `flex` / `bison` | ✅ 已装 | **M1 已就绪** |
-| Zig 0.16 | ⚠️ `Ubuntu-WSL2` PATH 未发现 | **M1 前安装**（供 `libkwemu.a` 构建，不阻塞 M0） |
+| Zig 0.16 | ✅ `0.16.0`（`~/.local/zig/zig`） | **M1 已就绪**（非交互式 `wsl -- bash -lc` 需将 `~/.local/zig` 加入 `PATH`） |
 | Linux 源码树与 Kbuild 输出目录 | ⚠️ 当前工作区在 `/mnt/d/`（`v9fs`） | **M1 须将内核源码树与 Kbuild `O=` 输出置于 WSL2 本地 `ext4` 文件系统**（如 `~/build/unkernel-linux`），仅回拷产物 `vmlinux.elf` / `base.cpio` |
 
 > **结论**：M0 所需 Windows 与 WSL2 工具链已 100% 齐备，无需额外安装任何软件即可立即启动 M0。
@@ -430,7 +431,7 @@ unkernel/
 
 | 里程碑 | 核心工作内容 | 强制验收标准 |
 | :-: | --- | --- |
-| **M0**<br>基础机制隔离验证 | 实现 `include/uk_device_req.h`、`include/unkernel.h`、`include/uk_runtime_abi.h`（含 `sizeof`/`offsetof` 静态断言）、ELF64 PIE Loader（`.note.unkernel` + `RELATIVE` + `GLOB_DAT`）、`win64_x86_64.asm`、Refcounted Arena 与一个 **50 行最小 freestanding 测试 ELF**（含双任务切换、模拟 `yield_entry`、结构化 `uk_device_req_t` 传参写回、内核栈高水位 + Canary 校验、XMM6..15 破坏检测）。 | 在 Windows 原生（MSVC `cl`+`ml64`）编译出 `libunkernel.dll`，跑通：① 10 万次 Central↔Kernel 往返切栈零崩溃，并调用 `GetProcessMitigationPolicy(ProcessUserShadowStackPolicy)` **显式记录当前进程 CET Shadow Stack 启用策略**；② **在 Windows MSVC 编译的宿主同步回调中分配 16 KiB 局部数组，验证切回 Central Stack 后 `__chkstk` 栈探测正常**（另单独验证 ELF 内核栈高水位与 Canary）；③ XMM6..15 / MXCSR 校验一致；④ 同进程双实例并发 + 强制 `arena_base > 4 GiB` 通过；⑤ VEH 准确打印偏移并由 `llvm-symbolizer` 还原行号。 |
+| **M0** *(已验证)*<br>基础机制隔离验证 | 实现 `include/uk_device_req.h`、`include/unkernel.h`、`include/uk_runtime_abi.h`（含 `sizeof`/`offsetof` 静态断言）、ELF64 PIE Loader（`.note.unkernel` + `RELATIVE` + `GLOB_DAT`）、`win64_x86_64.asm`、Refcounted Arena 与一个 **50 行最小 freestanding 测试 ELF**（含双任务切换、模拟 `yield_entry`、结构化 `uk_device_req_t` 传参写回、内核栈高水位 + Canary 校验、XMM6..15 破坏检测）。 | **已于 2026-12-16 实测通过**：① Windows MSVC `19.44` + `ml64` 零告警编译 `libunkernel.dll`（`dumpbin /dependents` 仅依赖 `KERNEL32`/`bcrypt`/CRT）；② 同进程双线程双实例 `arena_base > 4 GiB` 共 20 万次 Central↔Kernel 切栈 + 512 轮双任务切换通过；③ 宿主 MSVC 同步回调 16 KiB `call __chkstk`、7/8 参 `uk_device_req_t`、硬件级 `XMM6..15`/`MXCSR` 校验、`UK_EXIT_BUSY` 重入保护及 `rw_slice` 受保护页隔离全通过；④ VEH 捕获 Guard 页故障并由 `llvm-symbolizer` 还原 `m0_trigger_fault` 源码行号。<br>**未测试项说明**：本机进程 `ProcessUserShadowStackPolicy` 实测为 `EnableUserShadowStack=0`（且 `node.exe` 24.19.0 未启用 `/CETCOMPAT`），**硬件强制开启 CET User Shadow Stack (`EnableUserShadowStack=1`) 的场景尚未测试**，暂不作为第一阶段阻塞项。 |
 | **M1**<br>UP 内核 + `kwemu` + Console | ① `build.zig` 新增 `x86_64-freestanding-none` PIC/no-red-zone `libkwemu.a`；② `arch/wasm` 新增 `CONFIG_KW_NATIVE`（`KW_NATIVE=x86_64`、`kw_native_min_defconfig`、64 KiB 栈 + Canary、空 `free_initmem`、全原子 `xchg` IRQ、方案 B 地址转换）；③ 在 `Ubuntu-WSL2` 编出 `vmlinux.elf`（确认零未定义符号、`modpost` 零告警）；④ Windows 极简 C 冒烟程序加载 `vmlinux.elf` + `base.cpio`。 | ① `abitest` 全用例 PASS；② `rdinit=/init` 成功进入交互式 `/bin/sh`，执行 `uname -a`（`aarch64`）、管道、子进程并干净 `poweroff`；③ 打印并记录实测内核栈最高水位线（Canary 无损坏）。 |
 | **M2**<br>Node N-API + 内存生命周期 + 事件循环 | 实现 `hosts/node/` 纯 C Node-API Addon（Refcounted External `ArrayBuffer`、`napi_detach_arraybuffer`、`host_ops.notify → uv_async_send`、状态机防重入、`uk_resume()` 异步驱动循环）；`js/core/` 放宽 `KernelMemory` TS 类型并在 `js/node/native.ts` 接入 `NativeKernelBackend`。 | Windows Node.js 24 启动 `createKernel({ native: true, kernel: "vmlinux.elf", ... })`：终端交互、Ctrl-C、`SIGWINCH` 正常；循环 50 次 `boot → stop → destroy → gc` 无崩溃、无 `VirtualAlloc` 内存泄漏；重入测试准确返回 `UK_EXIT_BUSY`。 |
 | **M3**<br>全设备复用（Block/Net/vsock/9P） | 编写 `native/tools/gen_device_abi.mjs` 自动生成 64 个设备导入的 `uk_device_req_t` C/TS 胶水；完成 `kwblk`（含 `reap __va()`）、`kwnet`、`kwvsock`、`kwshm`、`kwusb` 偏移对齐；切回完整 `kw_defconfig`。 | 通过现有 `node js/cli.ts --native` 启动 **Alpine 与 Debian**：① erofs 根盘 + ext4 数据盘读写与 `sync()` 正常；② `NetStack` 与本仓库 `WebTransport` 联网正常；③ `vm.spawn()`/`vm.exec()`（`kwtty` over vsock）与 9P 目录挂载读写正常；④ `kwtest` 非快照项全绿。 |

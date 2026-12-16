@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 unkernel contributors */
+/*
+ * Layer 2 internal binary contract between libunkernel (DLL/.so/.dylib)
+ * and the external LP64 PIE kernel image (vmlinux.elf).
+ *
+ * vmlinux.elf has ZERO undefined external symbols (--no-undefined). All
+ * runtime calls cross into libunkernel through uk_boot_info.yield_entry.
+ */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include "uk_device_req.h"
+
+#define UK_RUNTIME_ABI_VERSION 1U
+#define UK_ELF_NOTE_NAME       "UNKERNEL"
+#define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
+
+#define UK_ARCH_X86_64         1U
+#define UK_ARCH_AARCH64        2U
+
+#define UK_IMG_FLAG_SMP        (1U << 0)
+#define UK_IMG_FLAG_DEBUG      (1U << 1)
+
+/* Embedded in vmlinux.elf .note.unkernel (PT_NOTE) for load-time validation */
+struct uk_image_info {
+    uint32_t runtime_abi_version;
+    uint32_t device_abi_version;
+    uint32_t arch;            /* UK_ARCH_* */
+    uint32_t flags;           /* UK_IMG_FLAG_* */
+    uint32_t thread_size;     /* e.g. 65536 (Arena alignment must be >= thread_size) */
+    uint32_t _reserved;
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_image_info) == 24, "uk_image_info must be 24 bytes");
+
+enum uk_yield_kind {
+    UK_YIELD_REGISTER   = 1,  /* Early kernel registration of host_irqs / banner / prof */
+    UK_YIELD_CLOCK_MONO = 2,
+    UK_YIELD_CLOCK_REAL = 3,
+    UK_YIELD_RANDOM     = 4,
+    UK_YIELD_CON_WRITE  = 5,
+    UK_YIELD_CON_READ   = 6,
+    UK_YIELD_CON_SIZE   = 7,
+    UK_YIELD_PANIC_MSG  = 8,
+    UK_YIELD_DEVICE     = 9,  /* Uses uk_yield_req.device (uk_device_req_t) */
+    UK_YIELD_IDLE       = 10,
+    UK_YIELD_SLICE      = 11,
+    UK_YIELD_HALT       = 12,
+    UK_YIELD_CPU_START  = 13, /* M5 SMP */
+    UK_YIELD_FUTEX_WAIT = 14, /* M5 SMP */
+    UK_YIELD_FUTEX_WAKE = 15, /* M5 SMP */
+};
+
+struct uk_kernel_reg {
+    uint64_t host_irqs_gpa;       /* __pa(&wasm_host_irqs) */
+    uint64_t linux_banner_gpa;    /* __pa(linux_banner) */
+    uint64_t prof_gpa;            /* __pa(&kw_prof) */
+    uint64_t secondary_entry_va;  /* M5 SMP: kw_secondary_entry */
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_kernel_reg) == 32, "uk_kernel_reg must be 32 bytes");
+
+struct uk_yield_req {
+    uint32_t kind;                /* enum uk_yield_kind */
+    uint32_t flags;               /* Reserved */
+    union {
+        struct {
+            uint64_t a0;
+            uint64_t a1;
+            uint64_t a2;
+            int64_t  ret;
+        } basic;
+        uk_device_req_t device;   /* Direct embed: identical layout to Layer 1 */
+    };
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_yield_req) == 96, "uk_yield_req must be 96 bytes");
+UK_STATIC_ASSERT(offsetof(struct uk_yield_req, basic) == 8, "uk_yield_req.basic offset");
+UK_STATIC_ASSERT(offsetof(struct uk_yield_req, device) == 8, "uk_yield_req.device offset");
+
+/* SysV ABI callable yield function pointer injected via uk_boot_info.yield_entry */
+typedef int64_t (*uk_yield_fn_t)(uint64_t host_vcpu, struct uk_yield_req *req);
+
+/* Passed to _start(const struct uk_boot_info *boot) in Arena memory */
+struct uk_boot_info {
+    uint32_t runtime_abi_version;
+    uint32_t struct_size;
+    uint32_t nr_cpus;
+    uint32_t _pad;
+    uint64_t arena_base;          /* Scheme B uk_phys_base (>= max(64 KiB, thread_size) aligned) */
+    uint64_t ram_size;
+    uint64_t initrd_gpa;          /* 0 if no initrd */
+    uint64_t initrd_size;
+    uint64_t cmdline_gpa;         /* NUL-terminated command line GPA (0 if none) */
+    uint64_t host_vcpu;           /* Opaque CPU 0 handle returned verbatim to yield_entry */
+    uint64_t yield_entry;         /* uk_yield_fn_t (SysV x64 / AAPCS64 callable) */
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 72, "uk_boot_info must be 72 bytes");

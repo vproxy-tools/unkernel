@@ -10,3 +10,6 @@ web/.vercel/
 web/kernel/
 web/public/distros/
 tmp/
+native/build/
+hosts/node/build/
+hosts/rust/target/
