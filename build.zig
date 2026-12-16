@@ -70,6 +70,15 @@ pub fn build(b: *std.Build) void {
     });
     const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
     const kw_h_native = kwHeader(b, native, optimize);
+    // SysV kernel tasks share their 64 KiB stacks with the decoded interpreter.
+    const kernel = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none });
+    const kernel_opts = kwOptions(b, stats, false, jit_threshold, jit_grow, jit_chain_grow_shift, false, 0, 1);
+    const kernel_mod = kwemuModule(b, kernel, lib_optimize, kwHeader(b, kernel, lib_optimize), kernel_opts);
+    kernel_mod.pic = true;
+    kernel_mod.red_zone = false;
+    const kernel_lib = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kernel_mod });
+    kernel_lib.bundle_compiler_rt = true;
+    b.step("kwemu-native", "Build freestanding x86_64 libkwemu for KW_NATIVE").dependOn(&b.addInstallArtifact(kernel_lib, .{}).step);
     const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a

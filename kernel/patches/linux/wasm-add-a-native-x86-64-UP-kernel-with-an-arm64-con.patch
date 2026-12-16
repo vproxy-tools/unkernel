@@ -1,0 +1,879 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wkgcass <wkgcass@hotmail.com>
+Date: Wed, 16 Dec 2026 14:55:06 +0800
+Subject: [PATCH] wasm: add a native x86-64 UP kernel with an arm64 console
+ guest
+
+Build an external ELF PIE when KW_NATIVE=x86_64 is set. Switch tasks on private kernel stacks, translate physical offsets through the arena base and call the host through the boot-time yield entry. Keep the Wasm build as the default.
+---
+ arch/wasm/Kconfig                         |   9 +-
+ arch/wasm/Makefile                        |   7 +
+ arch/wasm/configs/kw_native_min_defconfig |  64 +++++++
+ arch/wasm/include/asm/asm.h               |   2 +
+ arch/wasm/include/asm/current.h           |   5 +
+ arch/wasm/include/asm/native.h            |  29 ++++
+ arch/wasm/include/asm/page.h              |  17 +-
+ arch/wasm/include/asm/processor.h         |   3 +
+ arch/wasm/include/asm/string.h            |   2 +
+ arch/wasm/include/asm/thread_info.h       |   6 +-
+ arch/wasm/include/asm/wasm.h              |   4 +
+ arch/wasm/kernel/Makefile                 |   9 +
+ arch/wasm/kernel/asm-offsets.c            |   3 +
+ arch/wasm/kernel/irq.c                    |   2 +
+ arch/wasm/kernel/native.c                 | 198 ++++++++++++++++++++++
+ arch/wasm/kernel/native.lds.h             |  67 ++++++++
+ arch/wasm/kernel/process.c                |  11 +-
+ arch/wasm/kernel/prof.c                   |   6 +-
+ arch/wasm/kernel/setup.c                  |   2 +
+ arch/wasm/kernel/switch.S                 |  44 +++++
+ arch/wasm/kernel/vmlinux.lds.S            |   4 +
+ arch/wasm/mm/fault.c                      |   2 +-
+ arch/wasm/mm/init.c                       |   7 +
+ arch/wasm/mm/tlb.c                        |   4 +-
+ scripts/Makefile.clang                    |   2 +-
+ 25 files changed, 494 insertions(+), 15 deletions(-)
+ create mode 100644 arch/wasm/configs/kw_native_min_defconfig
+ create mode 100644 arch/wasm/include/asm/native.h
+ create mode 100644 arch/wasm/kernel/native.c
+ create mode 100644 arch/wasm/kernel/native.lds.h
+ create mode 100644 arch/wasm/kernel/switch.S
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -53,6 +53,10 @@ config WASM
+ config MMU
+ 	def_bool y
+ 
++# KW_NATIVE also selects the compiler target before Kconfig runs.
++config KW_NATIVE
++	def_bool "$(KW_NATIVE)" = "x86_64"
++
+ # One instance of the kernel module per CPU, each on its own host thread
+ # (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch
+ # Makefile). A task's wasm stack lives in the thread that started it, so
+@@ -62,6 +66,7 @@ config MMU
+ # polled at user slice ends, in idle, when interrupts are enabled and in
+ # cpu_relax(). Host devices stay on CPU 0.
+ config SMP
++	depends on !KW_NATIVE
+ 	bool "Symmetric multi-processing (experimental)"
+ 	help
+ 	  Build a kernel that runs on as many CPUs as the host offers
+@@ -74,7 +79,9 @@ config SMP
+ # Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
+ # and the snapshots built on it (kernel.md, Parking).
+ config KW_PARK
+-	def_bool y
++	bool "Task parking"
++	default y
++	depends on !KW_NATIVE
+ 
+ config 64BIT
+ 	def_bool y
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -6,6 +6,11 @@ KBUILD_DEFCONFIG := kw_defconfig
+ UTS_MACHINE := aarch64
+ 
+ KCFLAGS += -nostdlib -fno-builtin
++ifeq ($(KW_NATIVE),x86_64)
++KCFLAGS += -fPIE -mno-red-zone
++KAFLAGS += -fPIE -mno-red-zone
++LDFLAGS_vmlinux += -pie --no-dynamic-linker -Bsymbolic --no-undefined -z notext
++else
+ KCFLAGS += -march=wasm64
+ KAFLAGS += -march=wasm64
+ KBUILD_LDFLAGS += -mwasm64
+@@ -49,6 +54,8 @@ LDFLAGS_vmlinux += --export-if-defined=kw_abi_version
+ LDFLAGS_vmlinux += --export-if-defined=kw_debug_stats
+ LDFLAGS_vmlinux += --export-if-defined=kw_debug_cpu_of_jit_buf
+ 
++endif
++
+ core-y += arch/wasm/kernel/
+ core-y += arch/wasm/mm/
+ libs-y += arch/wasm/lib/
+diff --git a/arch/wasm/configs/kw_native_min_defconfig b/arch/wasm/configs/kw_native_min_defconfig
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_native_min_defconfig
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# Copyright (C) 2026 unkernel contributors
++# Native UP console and arm64 userspace
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_DEFAULT_HOSTNAME="unkernel"
++CONFIG_SYSVIPC=y
++CONFIG_POSIX_MQUEUE=y
++CONFIG_NO_HZ_IDLE=y
++CONFIG_HIGH_RES_TIMERS=y
++# The base shell mounts cgroup2 and sets up loopback.
++CONFIG_CGROUPS=y
++CONFIG_CGROUP_PIDS=y
++CONFIG_NAMESPACES=y
++# unshare -r, bubblewrap, rootless tools, the Chromium sandbox
++CONFIG_USER_NS=y
++# /proc/PID/task/TID/children, map_files; CRIU
++CONFIG_CHECKPOINT_RESTORE=y
++# /proc/pressure (systemd-oomd), /proc/PID/io (iotop, htop)
++CONFIG_PSI=y
++CONFIG_TASKSTATS=y
++CONFIG_TASK_XACCT=y
++CONFIG_TASK_IO_ACCOUNTING=y
++# /proc/PID/mem writable without being a ptracer: programs that patch
++# their own code through /proc/self/mem
++CONFIG_PROC_MEM_ALWAYS_FORCE=y
++# time namespaces (unshare -T); the offsets apply in the syscalls (no vDSO)
++CONFIG_TIME_NS=y
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++# CONFIG_RD_ZSTD is not set
++CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
++CONFIG_EXPERT=y
++CONFIG_KCMP=y
++CONFIG_USERFAULTFD=y
++# CONFIG_KALLSYMS is not set
++# CONFIG_IO_URING is not set
++# CONFIG_BPF_SYSCALL is not set
++# ELF core dumps, their notes from the ptrace regsets (gdb prog core)
++CONFIG_COREDUMP=y
++# CONFIG_COMPAT_BRK is not set
++# CONFIG_MODULES is not set
++CONFIG_SECCOMP=y
++CONFIG_SECCOMP_FILTER=y
++CONFIG_BINFMT_ELF=y
++CONFIG_BINFMT_SCRIPT=y
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++# CONFIG_BLOCK is not set
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_INPUT is not set
++# CONFIG_VT is not set
++CONFIG_UNIX98_PTYS=y
++# CONFIG_LEGACY_PTYS is not set
++CONFIG_HVC_WASM=y
++CONFIG_PROC_FS=y
++CONFIG_SYSFS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
+diff --git a/arch/wasm/include/asm/asm.h b/arch/wasm/include/asm/asm.h
+--- a/arch/wasm/include/asm/asm.h
++++ b/arch/wasm/include/asm/asm.h
+@@ -30,6 +30,7 @@
+ #define __ASM_DECL(name, type) __asm__ (".globaltype " #name ", " type "\n\t");
+ #endif
+ 
++#ifndef CONFIG_KW_NATIVE
+ __ASM_DECL(__stack_pointer, iLONG)
+ __ASM_DECL(current, iLONG)
+ 
+@@ -41,4 +42,5 @@ __ASM_DECL(current, iLONG)
+ #define WASM_MEMORY_GROW	INSN_32_64(memory.grow 0, call wasm_memory_grow)
+ #endif
+ 
++#endif
+ #endif /* _ASM_WASM_ASM_H */
+diff --git a/arch/wasm/include/asm/current.h b/arch/wasm/include/asm/current.h
+--- a/arch/wasm/include/asm/current.h
++++ b/arch/wasm/include/asm/current.h
+@@ -11,6 +11,10 @@
+ 
+ struct task_struct;
+ 
++#ifdef CONFIG_KW_NATIVE
++extern struct task_struct *uk_boot_cpu;
++#define get_current() (uk_boot_cpu)
++#else
+ static __always_inline struct task_struct *get_current(void)
+ {
+ 	struct task_struct *current_task;
+@@ -22,6 +26,7 @@ static __always_inline struct task_struct *get_current(void)
+ 	return current_task;
+ }
+ 
++#endif
+ #define current (get_current())
+ 
+ #endif /* !__ASSEMBLER__ */
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/native.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef _ASM_WASM_NATIVE_H
++#define _ASM_WASM_NATIVE_H
++
++#include <linux/bug.h>
++#include <asm/page.h>
++
++struct task_struct;
++void uk_prepare_stack(struct task_struct *task);
++void uk_check_stack(struct task_struct *task);
++
++static inline void *uk_gpa_to_ptr(unsigned long gpa, unsigned long len)
++{
++	if (!gpa && !len)
++		return NULL;
++	BUG_ON(gpa < memory_start || gpa >= memory_end || len > memory_end - gpa);
++	return __va(gpa);
++}
++
++static inline u32 uk_ptr_to_gpa(const void *p, unsigned long len)
++{
++	if (!p && !len)
++		return 0;
++	BUG_ON(!virt_addr_valid(p) || len > memory_end - __pa(p));
++	return __pa(p);
++}
++
++#endif
+diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
+--- a/arch/wasm/include/asm/page.h
++++ b/arch/wasm/include/asm/page.h
+@@ -19,10 +19,17 @@
+ #define WASM_PAGE_SHIFT		16
+ #define WASM_PAGE_SIZE		(1UL << WASM_PAGE_SHIFT)
+ 
+-#define PAGE_OFFSET		(0UL)
++#ifdef CONFIG_KW_NATIVE
++#define PAGE_OFFSET		(uk_phys_base)
++#else
++#define PAGE_OFFSET (0UL)
++#endif
+ #define ARCH_PFN_OFFSET		(0UL)
+ 
+ #ifndef __ASSEMBLER__
++#ifdef CONFIG_KW_NATIVE
++extern unsigned long uk_phys_base;
++#endif
+ 
+ #define clear_page(page)	memset((page), 0, PAGE_SIZE)
+ #define copy_page(to, from)	memcpy((to), (from), PAGE_SIZE)
+@@ -52,8 +59,8 @@ typedef struct page *pgtable_t;
+ #define __pgd(x)	((pgd_t) { (x) })
+ #define __pgprot(x)	((pgprot_t) { (x) })
+ 
+-#define __va(x)		((void *)((unsigned long)(x)))
+-#define __pa(x)		((unsigned long)(x))
++#define __va(x)		((void *)((unsigned long)(x) + PAGE_OFFSET))
++#define __pa(x)		((unsigned long)(x) - PAGE_OFFSET)
+ #define __pa_symbol(x)	__pa(x)
+ #define phys_to_virt(x)	__va(x)
+ #define virt_to_phys(x)	__pa(x)
+@@ -67,8 +74,8 @@ typedef struct page *pgtable_t;
+ extern unsigned long memory_start;
+ extern unsigned long memory_end;
+ 
+-#define virt_addr_valid(kaddr)	((unsigned long)(kaddr) >= memory_start && \
+-				 (unsigned long)(kaddr) < memory_end)
++#define virt_addr_valid(kaddr)	(__pa(kaddr) >= memory_start && \
++				 __pa(kaddr) < memory_end)
+ 
+ #include <asm-generic/memory_model.h>
+ #include <asm-generic/getorder.h>
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -48,6 +48,9 @@ void kw_cond_resched_poll(void);
+ #define arch_cond_resched_poll kw_cond_resched_poll
+ 
+ struct thread_struct {
++#ifdef CONFIG_KW_NATIVE
++	unsigned long sp;
++#endif
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+ 	void *fn_arg;
+ 	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
+diff --git a/arch/wasm/include/asm/string.h b/arch/wasm/include/asm/string.h
+--- a/arch/wasm/include/asm/string.h
++++ b/arch/wasm/include/asm/string.h
+@@ -3,6 +3,7 @@
+ #ifndef _ASM_WASM_STRING_H
+ #define _ASM_WASM_STRING_H
+ 
++#ifndef CONFIG_KW_NATIVE
+ #define __HAVE_ARCH_MEMSET
+ static inline void *memset(void *dst, int value, size_t size)
+ {
+@@ -27,4 +28,5 @@ static inline void *memmove(void *dst, const void *src, size_t size)
+ 	return dst;
+ }
+ 
++#endif
+ #endif /* _ASM_WASM_STRING_H */
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -12,7 +12,11 @@
+  * engine's own stack (one per task, switched with JSPI), so usage is modest,
+  * but the emulator and deep VFS paths share it: use 16 KiB.
+  */
+-#define THREAD_SIZE_ORDER	(2)
++#ifdef CONFIG_KW_NATIVE
++#define THREAD_SIZE_ORDER	4
++#else
++#define THREAD_SIZE_ORDER	2
++#endif
+ #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
+ #define THREAD_MASK		(~(THREAD_SIZE - 1))
+ 
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -26,8 +26,12 @@
+  * Functions marked (JSPI) may suspend the current Wasm stack: in the
+  * JavaScript host they are WebAssembly.Suspending imports.
+  */
++#ifdef CONFIG_KW_NATIVE
++#define __unkernel_import(name)
++#else
+ #define __unkernel_import(name) \
+ 	__attribute__((import_module("unkernel"), import_name(#name)))
++#endif
+ 
+ struct task_struct;
+ 
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -3,15 +3,22 @@
+ extra-y += vmlinux.lds
+ 
+ obj-y += cpu.o
++ifeq ($(CONFIG_KW_NATIVE),y)
++obj-y += native.o switch.o
++CFLAGS_native.o += -I$(KW_INCLUDE)
++else
+ obj-y += entry.o
+ obj-y += head.o
++endif
+ obj-y += irq.o
+ obj-y += irqflags.o
+ obj-$(CONFIG_KW_PARK) += park.o
+ obj-y += process.o
+ obj-y += prof.o
+ obj-y += ptrace.o
++ifneq ($(CONFIG_KW_NATIVE),y)
+ obj-y += random.o
++endif
+ obj-y += reboot.o
+ obj-y += setup.o
+ obj-$(CONFIG_SMP) += smp.o wait.o
+@@ -21,7 +28,9 @@ obj-y += sys.o
+ obj-y += syscall_table.o
+ obj-y += time.o
+ obj-y += traps.o
++ifneq ($(CONFIG_KW_NATIVE),y)
+ obj-y += wasi.o
++endif
+ 
+ # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
+ # given (path to libkwemu.a or kwemu.o), otherwise a stub that cannot run
+diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
+--- a/arch/wasm/kernel/asm-offsets.c
++++ b/arch/wasm/kernel/asm-offsets.c
+@@ -14,6 +14,9 @@ void asm_offsets(void)
+ {
+ 	DEFINE(_WASM_PAGE_SIZE, WASM_PAGE_SIZE);
+ 	OFFSET(TASK_STRUCT_STACK, task_struct, stack);
++#ifdef CONFIG_KW_NATIVE
++	OFFSET(TASK_SP, task_struct, thread.sp);
++#endif
+ 	/* Kernel C stack starts below pt_regs at the top of the stack area. */
+ 	DEFINE(THREAD_STACK_START,
+ 	       ALIGN_DOWN(THREAD_SIZE - sizeof(struct pt_regs), STACK_ALIGN));
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -124,6 +124,8 @@ static u32 wasm_pending_irqs(void)
+ 
+ 	if (pending)
+ 		pending = xchg(word, 0);
++#elif defined(CONFIG_KW_NATIVE)
++	u32 pending = xchg(&wasm_host_irqs, 0);
+ #else
+ 	u32 pending = READ_ONCE(wasm_host_irqs);
+ 
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native.c
+@@ -0,0 +1,198 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#include <linux/init.h>
++#include <linux/types.h>
++#include <linux/initrd.h>
++#include <linux/memblock.h>
++#include <linux/random.h>
++#include <linux/sched/task_stack.h>
++#include <linux/start_kernel.h>
++#include <asm/kwprof.h>
++#include <asm/native.h>
++#include <asm/random.h>
++#include <asm/wasm.h>
++#include <uk_runtime_abi.h>
++
++static const struct {
++	u32 namesz, descsz, type;
++	char name[12];
++	struct uk_image_info info;
++} image_note __used __aligned(4) __section(".note.unkernel") = {
++	sizeof(UK_ELF_NOTE_NAME), sizeof(struct uk_image_info), UK_ELF_NOTE_TYPE_INFO,
++	UK_ELF_NOTE_NAME,
++	{ UK_RUNTIME_ABI_VERSION, UK_DEVICE_ABI_VERSION, UK_ARCH_X86_64, 0, THREAD_SIZE }
++};
++
++unsigned long uk_phys_base;
++struct task_struct *uk_boot_cpu = &init_task;
++static struct uk_boot_info boot;
++static unsigned long peak;
++
++#define UK_CANARY 0x6b77537461636b21UL
++#define UK_PAINT  0xa5a5a5a5a5a5a5a5UL
++
++static void stack_header(struct task_struct *p)
++{
++	unsigned long *base = task_stack_page(p);
++
++	/* Word zero belongs to STACK_END_MAGIC. */
++	base[1] = (unsigned long)p;
++	base[2] = UK_CANARY;
++}
++
++extern void ret_from_fork_asm(void);
++
++void uk_prepare_stack(struct task_struct *p)
++{
++	unsigned long *base = task_stack_page(p);
++	unsigned long *sp = (unsigned long *)task_pt_regs(p);
++
++	stack_header(p);
++	memset(base + 4, 0xa5, (char *)sp - (char *)(base + 4));
++	*--sp = (unsigned long)ret_from_fork_asm;
++	sp -= 6;
++	memset(sp, 0, 6 * sizeof(*sp));
++	p->thread.sp = (unsigned long)sp;
++}
++
++static s64 host(u32 kind, u64 a0, u64 a1)
++{
++	struct uk_yield_req req = { .kind = kind, .basic = { a0, a1 } };
++
++	return ((uk_yield_fn_t)boot.yield_entry)(boot.host_vcpu, &req);
++}
++
++void uk_check_stack(struct task_struct *p)
++{
++	unsigned long *base = task_stack_page(p);
++	unsigned long *top = (unsigned long *)task_pt_regs(p);
++	unsigned long *q = base + 4;
++
++	if (unlikely(base[1] != (unsigned long)p || base[2] != UK_CANARY)) {
++		host(UK_YIELD_HALT, 253, 0);
++		BUG();
++	}
++	/* At switch-out (including TASK_DEAD), count touched words below pt_regs. */
++	while (q < top && *q == UK_PAINT)
++		q++;
++	peak = max(peak, (unsigned long)(top - q) * sizeof(*q));
++}
++
++void __init __noreturn uk_start(const struct uk_boot_info *info);
++void __init __noreturn uk_start(const struct uk_boot_info *info)
++{
++	struct uk_kernel_reg reg;
++
++	boot = *info;
++	uk_phys_base = boot.arena_base;
++	memory_start = CONFIG_KERNEL_START;
++	memory_end = boot.ram_size;
++	stack_header(current);
++	if (boot.runtime_abi_version != UK_RUNTIME_ABI_VERSION ||
++	    boot.struct_size != sizeof(boot) || boot.nr_cpus != 1 ||
++	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, THREAD_SIZE))
++		wasm_halt(1);
++
++	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
++	reg.linux_banner_gpa = uk_ptr_to_gpa(linux_banner, 1);
++	reg.prof_gpa = uk_ptr_to_gpa(&kw_prof, sizeof(kw_prof));
++	reg.secondary_entry_va = 0;
++	if (host(UK_YIELD_REGISTER, uk_ptr_to_gpa(&reg, sizeof(reg)), 0))
++		wasm_halt(1);
++	start_kernel();
++}
++
++void __init wasm_setup_cmdline(void)
++{
++	const char *cmd;
++	unsigned long len;
++
++	if (!boot.cmdline_gpa)
++		return;
++	cmd = uk_gpa_to_ptr(boot.cmdline_gpa, 1);
++	len = min_t(unsigned long, COMMAND_LINE_SIZE, memory_end - boot.cmdline_gpa);
++	strscpy(boot_command_line, cmd, len);
++}
++
++void __init wasm_load_initrd(void)
++{
++	if (!boot.initrd_size)
++		return;
++	initrd_start = (unsigned long)uk_gpa_to_ptr(boot.initrd_gpa, boot.initrd_size);
++	initrd_end = initrd_start + boot.initrd_size;
++	if (memblock_reserve(boot.initrd_gpa, PAGE_ALIGN(boot.initrd_size)))
++		panic("Cannot reserve native initrd");
++}
++
++void __init setup_boot_rng(void)
++{
++	u8 seed[32];
++	u32 gpa = uk_ptr_to_gpa(seed, sizeof(seed));
++
++	if (!WARN_ON(host(UK_YIELD_RANDOM, gpa, sizeof(seed))))
++		add_bootloader_randomness(seed, sizeof(seed));
++	memzero_explicit(seed, sizeof(seed));
++}
++
++u64 wasm_cpu_clock_get_monotonic(void)
++{
++	return host(UK_YIELD_CLOCK_MONO, 0, 0);
++}
++
++u64 wasm_clock_get_realtime(void)
++{
++	return host(UK_YIELD_CLOCK_REAL, 0, 0);
++}
++
++void wasm_idle(long long timeout_ns)
++{
++	host(UK_YIELD_IDLE, timeout_ns, 0);
++}
++
++void wasm_yield(void)
++{
++	host(UK_YIELD_SLICE, 0, 0);
++}
++
++ssize_t wasm_console_write(const u8 *buf, size_t count)
++{
++	return host(UK_YIELD_CON_WRITE, uk_ptr_to_gpa(buf, count), count);
++}
++
++ssize_t wasm_console_read(u8 *buf, size_t count)
++{
++	return host(UK_YIELD_CON_READ, uk_ptr_to_gpa(buf, count), count);
++}
++
++u32 wasm_driver_console_size(void)
++{
++	return host(UK_YIELD_CON_SIZE, 0, 0);
++}
++
++void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
++{
++	if (max_size)
++		buffer[0] = 0;
++}
++
++void __noreturn wasm_halt(int code)
++{
++	char buf[128];
++	int n;
++
++	uk_check_stack(current);
++	n = scnprintf(buf, sizeof(buf),
++		      "native stack peak %lu/%zu bytes below pt_regs, canary OK\n",
++		      peak, THREAD_SIZE - sizeof(struct pt_regs) - 32);
++	wasm_console_write(buf, n);
++	host(UK_YIELD_HALT, code, 0);
++	BUG();
++}
++
++void __noreturn wasm_panic(const char *msg)
++{
++	size_t len = strlen(msg);
++
++	host(UK_YIELD_PANIC_MSG, uk_ptr_to_gpa(msg, len), len);
++	wasm_halt(253);
++}
+diff --git a/arch/wasm/kernel/native.lds.h b/arch/wasm/kernel/native.lds.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native.lds.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#include <asm/thread_info.h>
++#include <asm/cache.h>
++#include <asm/page.h>
++#include <asm/vmlinux.lds.h>
++
++ENTRY(_start)
++PHDRS
++{
++	text PT_LOAD FLAGS(5);
++	ro PT_LOAD FLAGS(4);
++	note PT_NOTE FLAGS(4);
++	rw PT_LOAD FLAGS(6);
++	dynamic PT_DYNAMIC FLAGS(6);
++}
++
++SECTIONS
++{
++	. = CONFIG_KERNEL_START;
++	.text : {
++		_text = .;
++		_stext = .;
++		TEXT_TEXT
++		SCHED_TEXT
++		LOCK_TEXT
++		KPROBES_TEXT
++		ENTRY_TEXT
++		IRQENTRY_TEXT
++		SOFTIRQENTRY_TEXT
++		_etext = .;
++	} :text
++	__init_begin = .;
++	INIT_TEXT_SECTION(PAGE_SIZE)
++
++	. = ALIGN(PAGE_SIZE);
++	.note.unkernel : { KEEP(*(.note.unkernel)) } :ro :note
++	.rela.dyn : { *(.rela.dyn) } :ro
++	.dynsym : { *(.dynsym) }
++	.dynstr : { *(.dynstr) }
++	.gnu.hash : { *(.gnu.hash) }
++	.hash : { *(.hash) }
++#undef RO_AFTER_INIT_DATA
++#define RO_AFTER_INIT_DATA
++	RO_DATA(PAGE_SIZE)
++	/* ro_after_init stays writable during boot. */
++	. = ALIGN(PAGE_SIZE);
++	.dynamic : { *(.dynamic) } :rw :dynamic
++	.got : { *(.got .got.*) } :rw
++	.data..ro_after_init : {
++		__start_ro_after_init = .;
++		*(.data..ro_after_init)
++		__end_ro_after_init = .;
++	}
++	INIT_DATA_SECTION(16)
++	PERCPU_SECTION(L1_CACHE_BYTES)
++	__init_end = .;
++	_sdata = .;
++	RW_DATA(L1_CACHE_BYTES, PAGE_SIZE, THREAD_SIZE)
++	.data..kw_irq0 : { *(.data..kw_irq0) }
++	_edata = .;
++	EXCEPTION_TABLE(16)
++	BSS_SECTION(8, 8, 8)
++	_end = .;
++	DISCARDS
++}
++jiffies = jiffies_64;
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -2,7 +2,8 @@
+ /*
+  * Tasks and context switching.
+  *
+- * Every kernel task runs on its own Wasm stack. __switch_to() calls the host
++ * Native UP switches the task stack directly (switch.S).
++ * On Wasm every task runs on its own Wasm stack. __switch_to() calls the host
+  * (wasm_switch_to, a JSPI suspending import) which suspends the current stack
+  * and resumes the next task's suspended stack, or starts a new one through
+  * the ret_from_fork export. The kernel C stack (__stack_pointer) and
+@@ -25,6 +26,9 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/park.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <asm/wasm.h>
+ 
+ #ifdef CONFIG_SMP
+@@ -206,6 +210,11 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	}
+ #endif
+ 
++#ifdef CONFIG_KW_NATIVE
++	uk_check_stack(prev);
++	if (is_new)
++		uk_prepare_stack(next);
++#endif
+ 	return wasm_arch_switch(prev, next, is_new,
+ 				READ_ONCE(prev->__state) == TASK_DEAD);
+ }
+diff --git a/arch/wasm/kernel/prof.c b/arch/wasm/kernel/prof.c
+--- a/arch/wasm/kernel/prof.c
++++ b/arch/wasm/kernel/prof.c
+@@ -103,11 +103,11 @@ static int __init kw_prof_init(void)
+ 
+ 	for_each_possible_cpu(cpu)
+ #ifdef CONFIG_SMP
+-		kw_prof.irq_word[cpu] = (u32)(unsigned long)kw_irq_word_of(cpu);
++		kw_prof.irq_word[cpu] = __pa(kw_irq_word_of(cpu));
+ #else
+-		kw_prof.irq_word[cpu] = (u32)(unsigned long)&wasm_host_irqs;
++		kw_prof.irq_word[cpu] = __pa(&wasm_host_irqs);
+ #endif
+-	kw_prof.files = (u32)(unsigned long)kw_prof_files;
++	kw_prof.files = __pa(kw_prof_files);
+ 	return 0;
+ }
+ early_initcall(kw_prof_init);
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -18,6 +18,7 @@ EXPORT_SYMBOL(memory_start);
+ unsigned long memory_end;
+ EXPORT_SYMBOL(memory_end);
+ 
++#ifndef CONFIG_KW_NATIVE
+ __visible unsigned long wasm_memory_size(void)
+ {
+ 	return __builtin_wasm_memory_size(0);
+@@ -27,6 +28,7 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
+ {
+ 	return __builtin_wasm_memory_grow(0, delta_pages);
+ }
++#endif
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
+diff --git a/arch/wasm/kernel/switch.S b/arch/wasm/kernel/switch.S
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/switch.S
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#include <asm/asm-offsets.h>
++
++	.section .init.text,"ax"
++	.globl _start
++_start:
++	/* Leave the loader stack before memblock can recycle it. */
++	leaq init_stack+THREAD_STACK_START(%rip), %rsp
++	movq %rdi, %rdx
++	leaq init_stack+32(%rip), %rdi
++	movl $((THREAD_STACK_START - 32) / 8), %ecx
++	movabsq $0xa5a5a5a5a5a5a5a5, %rax
++	rep stosq
++	movq %rdx, %rdi
++	call uk_start
++	ud2
++
++	.text
++	.globl wasm_arch_switch
++wasm_arch_switch:
++	pushq %rbp
++	pushq %rbx
++	pushq %r12
++	pushq %r13
++	pushq %r14
++	pushq %r15
++	movq %rsp, TASK_SP(%rdi)
++	movq %rsi, uk_boot_cpu(%rip)
++	movq TASK_SP(%rsi), %rsp
++	movq %rdi, %rax
++	popq %r15
++	popq %r14
++	popq %r13
++	popq %r12
++	popq %rbx
++	popq %rbp
++	ret
++
++	.globl ret_from_fork_asm
++ret_from_fork_asm:
++	/* %rdi still names prev. The new stack ends just below pt_regs. */
++	call __ret_from_fork
++	ud2
+diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
+--- a/arch/wasm/kernel/vmlinux.lds.S
++++ b/arch/wasm/kernel/vmlinux.lds.S
+@@ -1,6 +1,9 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <asm/asm-offsets.h>
++#ifdef CONFIG_KW_NATIVE
++#include "native.lds.h"
++#else
+ 
+ #include <asm/vmlinux.lds.h>
+ #include <asm/thread_info.h>
+@@ -104,3 +107,4 @@ SECTIONS
+  * assignments have to happen after the symbol has been placed into the output.
+  */
+ jiffies = jiffies_64;
++#endif
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -256,7 +256,7 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
+ 				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+ 						   (addr & PAGE_MASK) + PAGE_SIZE);
+ 			}
+-			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
++			return __va((__page_val_to_pfn(v) << PAGE_SHIFT) |
+ 					(addr & ~PAGE_MASK));
+ 		}
+ 
+diff --git a/arch/wasm/mm/init.c b/arch/wasm/mm/init.c
+--- a/arch/wasm/mm/init.c
++++ b/arch/wasm/mm/init.c
+@@ -45,3 +45,10 @@ static const pgprot_t protection_map[16] = {
+ 	[VM_SHARED | VM_EXEC | VM_WRITE | VM_READ]	= PAGE_SHARED_EXEC
+ };
+ DECLARE_VM_GET_PAGE_PROT
++
++#ifdef CONFIG_KW_NATIVE
++/* The loader keeps init text executable and read-only. */
++void __init free_initmem(void)
++{
++}
++#endif
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -52,7 +52,7 @@ static int __init kw_cpu_setup(void)
+ 		      kw_abi_version(), KW_ABI_VERSION);
+ 	kw_cpu_init(cpu);
+ 	kw_isa_init(cpu);
+-	cpu->phys_base = 0;
++	cpu->phys_base = PAGE_OFFSET;
+ 	cpu->irq_pending = &wasm_host_irqs;
+ 	kw_set_pgd(cpu, __pa(swapper_pg_dir));
+ 	kw_loaded_mm = &init_mm;
+@@ -68,7 +68,7 @@ void kw_cpu_start(void)
+ 
+ 	kw_cpu_init(cpu);
+ 	kw_set_isa(cpu, kw_isa_enabled());
+-	cpu->phys_base = 0;
++	cpu->phys_base = PAGE_OFFSET;
+ 	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
+ 	kw_set_pgd(cpu, __pa(swapper_pg_dir));
+ 	kw_loaded_mm = &init_mm;
+diff --git a/scripts/Makefile.clang b/scripts/Makefile.clang
+--- a/scripts/Makefile.clang
++++ b/scripts/Makefile.clang
+@@ -11,7 +11,7 @@ CLANG_TARGET_FLAGS_powerpc	:= powerpc64le-linux-gnu
+ CLANG_TARGET_FLAGS_riscv	:= riscv64-linux-gnu
+ CLANG_TARGET_FLAGS_s390		:= s390x-linux-gnu
+ CLANG_TARGET_FLAGS_sparc	:= sparc64-linux-gnu
+-CLANG_TARGET_FLAGS_wasm		:= wasm-linux-musl
++CLANG_TARGET_FLAGS_wasm		:= $(if $(filter x86_64,$(KW_NATIVE)),x86_64-unknown-none,wasm-linux-musl)
+ CLANG_TARGET_FLAGS_x86		:= x86_64-linux-gnu
+ # This is only for i386 UM builds, which need the 32-bit target not -m32
+ CLANG_TARGET_FLAGS_i386		:= i386-linux-gnu

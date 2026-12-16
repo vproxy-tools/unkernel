@@ -9,8 +9,6 @@
  */
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
 #include "uk_device_req.h"
 
 #define UK_RUNTIME_ABI_VERSION 1U

@@ -37,3 +37,6 @@ add_executable(uk_m0_test
 )
 target_link_libraries(uk_m0_test PRIVATE libunkernel)
 target_include_directories(uk_m0_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+
+add_executable(uk_m1_test tests/uk_m1_test.c)
+target_link_libraries(uk_m1_test PRIVATE libunkernel)

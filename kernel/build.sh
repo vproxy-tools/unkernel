@@ -29,6 +29,9 @@
 # (the kernels' banners, kernel/tools/bundle.mjs --smp), and otherwise
 # leaves it out with a warning (run `smp` after `kernel`).
 #
+# `native` builds the x86_64 UP PIE and base.cpio for the Windows C host.
+# On WSL use Linux storage for KSRC, Kbuild, Zig and guest staging.
+#
 # `stats` builds a profiling variant next to the normal outputs, which it
 # leaves alone: kwemu with -Dkwemu-stats (exit counters, the kw_debug_stats
 # export) in vendor/build/kwemu-stats, the UP kernel in
@@ -109,7 +112,7 @@ set -euo pipefail
 . "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
 jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
-use_real_host_tools
+if [ "$what" != native ]; then use_real_host_tools; fi
 
 # Kernel base: Linux v7.3.4 from kernel.org, fetched by exact commit (shallow).
 # arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
@@ -328,6 +331,31 @@ check_config() {
 	fi
 }
 
+build_native() {
+	local out="$build/native" dest="$root/native/build"
+	if [[ "$root" == /mnt/[a-z]/* ]]; then
+		local cache="${XDG_CACHE_HOME:-$HOME/.cache}/unkernel"
+		ksrc="${KSRC:-$cache/src/linux-wasm-kernel}"
+		out="${KW_BUILD:-$cache/build}/native"
+	fi
+	need_zig
+	prepare_kernel_tree
+	mkdir -p "$out" "$dest"
+	(cd "$root" && "$zig" build kwemu-native --cache-dir "$out/zig-cache" -p "$out")
+	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE=x86_64
+		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
+	"${k[@]}" kw_native_min_defconfig
+	check_config "$out" kw_native_min_defconfig
+	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
+	"${k[@]}" vmlinux 2>&1 | tee "$out/build.log"
+	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
+	llvm-nm -u "$out/vmlinux" >"$out/undefined"
+	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
+	KW_BASE_OUT="$out/initramfs" KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
+	cp "$out/vmlinux" "$dest/vmlinux.elf"
+	cp "$out/initramfs/base.cpio" "$dest/"
+}
+
 # build_kernel [up|smp]: the UP kernel (kw_defconfig) into KOUT, or the SMP
 # kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into KOUT_SMP,
 # from the same tree, then lowered (vmlinux32.wasm).
@@ -544,6 +572,7 @@ case "$what" in
 patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
 toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
+native) build_native ;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
 lower)
@@ -571,5 +600,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|native|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
 esac

@@ -7,8 +7,13 @@
  */
 #pragma once
 
+#ifdef __KERNEL__
+#include <linux/stddef.h>
+#include <linux/types.h>
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #if defined(__cplusplus)
 #  define UK_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
