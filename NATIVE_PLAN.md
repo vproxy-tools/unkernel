@@ -6,7 +6,9 @@
 >
 > **第二阶段 G0–G3**　Go 1.26 实现独立的设备栈、SDK 与 CLI。Windows 用 Win32 调用动态库，Linux 和 macOS 通过 cgo 调用。网络协议与 `server/` 共用 `transport/framing`。
 >
-> **AArch64**　Apple Silicon 上由 OrbStack 的 Linux arm64 容器构建内核和 `base.cpio`。两端共用同一套 ELF，分别编译宿主动态库、Node.js 插件及 Go CLI。ELF 段按链接器最大页大小对齐，加载器按宿主页大小设置权限，来宾页保持 4 KiB。详见 [macOS 与 OrbStack](native/README.md#apple-silicon-and-orbstack)。
+> **桌面 AArch64**　Apple Silicon 上由 OrbStack 的 Linux arm64 容器构建内核和 `base.cpio`。两端共用同一套 ELF，分别编译宿主动态库、Node.js 插件及 Go CLI。ELF 段按链接器最大页大小对齐，加载器按宿主页大小设置权限，来宾页保持 4 KiB。详见 [macOS 与 OrbStack](native/README.md#apple-silicon-and-orbstack)。
+>
+> **iOS AArch64 原型**　签名 Mach-O Framework、启动时选择内存大小及 Linux 空闲页回收已在独立实验中验证。正式构建与 SDK 尚未接入，见[第 9 节](#9-ios-aarch64-适配方案)。
 
 ---
 
@@ -14,11 +16,11 @@
 
 | 决策项 | 最终选型 | 关键说明 |
 | --- | --- | --- |
-| **1. 内核镜像构建环境** | **WSL2 (`Ubuntu-WSL2`)** 编 `vmlinux.elf` + `base.cpio`，**Windows 原生**编 `libunkernel.dll` / N-API 并测试 | 本机默认 `Ubuntu` 为 WSL1，脚本必须显式指定 `wsl -d Ubuntu-WSL2`；规避 NTFS 大小写冲突与 Kbuild 缺 POSIX API 问题 |
+| **1. 内核镜像构建环境** | 在 Linux 环境构建 `vmlinux.elf` 和 `base.cpio`，在目标宿主工具链下构建运行库和绑定 | Windows 使用 WSL2，macOS 可使用 Linux arm64 容器。内核源码和 Kbuild 输出放在支持 POSIX 语义的 Linux 文件系统中。 |
 | **2. Windows 首选工具链** | **MSVC (`cl.exe` + `ml64.exe`) 或 Clang-MSVC** | 与 Windows Node.js `24.19.0` N-API 原生 100% 兼容；配合 VEH 诊断 + `llvm-symbolizer` 定位内核 ELF 符号 |
 | **3. 内核树架构目录** | 在现有 **`arch/wasm`** 下新增 **`CONFIG_KW_NATIVE`**（命令行传 `KW_NATIVE=x86_64` 或 `KW_NATIVE=aarch64`） | 最大复用 arm64 uapi/signal/ptrace/mm 与现有补丁；`KW_NATIVE=` 确保 Kconfig 探测前即切好 `--target` |
 | **4. 跨平台上下文切换** | **零 Boost 依赖双层极简汇编**（覆盖 `win-x64` / `linux-x64` / `linux-aarch64` / `macos-aarch64`） | **已取消 `-ffixed-r15` 依赖**（实测 Clang 21.1.8 不支持）；`__switch_to_asm` 正常保存/恢复全部 ABI 非易失寄存器 |
-| **5. `vmlinux.elf` 交付方式** | **总是外置加载，不嵌入 DLL**；`uk_create()` 传入文件路径 | 便于独立升级内核、切换 UP/SMP/Debug 镜像，通过内部 ABI 头校验镜像兼容性 |
+| **5. 内核镜像交付方式** | 桌面平台通过 `uk_create()` 指定外置 ELF 路径。iOS 方案在构建时将 ELF 转为随应用签名的 Framework。 | 两种路径均校验内部 ABI 和镜像能力。桌面平台可独立替换 UP/SMP/Debug 镜像。 |
 | **6. Per-CPU / `current` 寻址** | **UP：实例私有全局 `uk_boot_cpu`；SMP：对齐内核栈底 `+0x08` 定位**（保留 `+0x00` 给 Linux `STACK_END_MAGIC`） | 零编译器特殊 flag、零 Zig/汇编冲突，兼容 Linux 原生栈溢出检测，x86_64 与 aarch64 通用 |
 | **7. 设备与三层 ABI** | **三层严格契约**：`unkernel.h`（Host↔DLL）+ **`uk_runtime_abi.h`（DLL↔ELF）** + `kw_emu.h`（ELF↔kwemu） | `uk_device_req_t`（`args[8]`）抽取公共定义直接嵌入 `uk_yield_req` union（附 `sizeof`/`offsetof` 静态断言），覆盖全部 64 个驱动接口（含 7 参 `kwcam`），由声明文件代码生成 |
 | **8. 内存上限与基址模型** | **单实例 Guest RAM `≤ 4 GiB`**，**宿主 `arena_base` 支持任意 64 位地址（含 `> 4 GiB`）** | 所有 GPA 偏移天然落在 32 位以内，无需扩宽现有 64 个驱动与 JS 层的 `u32` 偏移语义；同时兼容 Windows 高熵 ASLR、V8 指针压缩笼与多实例并发 |
@@ -56,12 +58,12 @@
 
 ## 2. 源码真实性核查与已确认缺陷清单
 
-以下 **12 处源码级问题** 均经代码核查或本机 WSL2 实测确认，全部纳入对应里程碑修复：
+以下 **12 处源码级问题** 均经代码核查或 WSL2 实测确认，全部纳入对应里程碑修复：
 
 | # | 优先级 | 涉及位置 | 核查事实与风险 | 锁定处理方案 |
 | :-: | :-: | --- | --- | --- |
-| 1 | **P0** | `NATIVE_PLAN` 旧方案 | 本机 WSL2 `clang 21.1.8` 实测 `-ffixed-r15` 直接报错 `unknown argument`。 | 取消固定寄存器假设；UP 用 `uk_boot_cpu`，SMP 用对齐内核栈底（`sp & ~(THREAD_SIZE - 1)`）取 `current` 与 `cpu`。 |
-| 2 | **P0** | ELF ↔ DLL 边界 | 本机实测 ELF 直接调用 DLL 的 `uk_arch_yield` 会报 `undefined symbol`；缺少内部版本/能力校验。 | 新增 `include/uk_runtime_abi.h`，通过 `uk_boot_info->yield_entry` 函数指针注入切出入口，并在 ELF 中嵌入能力元信息节（`.note.unkernel`）。 |
+| 1 | **P0** | `NATIVE_PLAN` 旧方案 | WSL2 下 `clang 21.1.8` 实测 `-ffixed-r15` 直接报错 `unknown argument`。 | 取消固定寄存器假设；UP 用 `uk_boot_cpu`，SMP 用对齐内核栈底（`sp & ~(THREAD_SIZE - 1)`）取 `current` 与 `cpu`。 |
+| 2 | **P0** | ELF ↔ DLL 边界 | 实测 ELF 直接调用 DLL 的 `uk_arch_yield` 会报 `undefined symbol`；缺少内部版本/能力校验。 | 新增 `include/uk_runtime_abi.h`，通过 `uk_boot_info->yield_entry` 函数指针注入切出入口，并在 ELF 中嵌入能力元信息节（`.note.unkernel`）。 |
 | 3 | **P0** | `js/core/display.ts:249`<br>`shm.ts:434` / `block.ts:218` | JS 设备与调用方可能跨 `destroy()` 持有外部 `ArrayBuffer` 视图；且实测 `new Uint8Array(arena, rwStart, len).buffer` 仍可反查完整底层 `ArrayBuffer` 并触碰 Guard/`RX`/`RO` 页导致进程崩溃。 | `uk_arena_t` 引用计数与 `uk_vm_t` 分离 + N-API finalizer 释放 + `destroy()` 时调用 `napi_detach_arraybuffer()`；内部设备使用全量 Arena，**对外零拷贝接口必须构造绑定 RW 子区间的独立 External `ArrayBuffer`（共享 Arena 引用计数并纳入 detach），无法做到时返回副本**。 |
 | 4 | **P0** | `wasm-kwcam...patch:262` | 扫描全部补丁共 **64 个** `wasm_driver_*` 导入，含 2 个 6 参和 **1 个 7 参**（`wasm_driver_camera_stream`），6 参数接口无法覆盖。 | 改为结构化 `uk_device_req_t`（`args[8]`），并由一份声明式设备清单自动生成 C 包装、TS 分发与第二阶段 Go 绑定。 |
 | 5 | **P0** | `page.h:2009` / `wasi.h:3694`<br>`prof.c:7761` / `kwblk.c:301`<br>`fault.c:10528` / `tlb.c:10797`<br>`kwshm.c:404` / `kwusb.c:569` | 方案 B（`VA = PA + uk_phys_base`）下的完整地址转换清单：`virt_addr_valid` 比较范围错、`wasi_ptr` 4GiB panic、`kw_prof` 截断 `u32`、**`kwblk_reap()` 异步返回的 GPA 须 `__va()` 还原且保留 `0 → NULL`**、`fault.c:10528` 缺 `__va()`、`tlb.c` 硬编码 `phys_base=0`、`kwshm` 截断 `u32`、`kwblk`/`kwusb` 需统一传 `__pa()`。 | 统一封装带边界检查的 `uk_ptr_to_gpa()` 与 `uk_gpa_to_ptr()`；在 M1/M2 增加强制 `arena_base > 4 GiB` 的专项回归测试。 |
@@ -409,23 +411,16 @@ unkernel/
 
 ---
 
-## 6. 本机环境预检状态（已实测）
+## 6. 构建环境预检
 
-| 环境项 | 实测版本 / 状态 | M0/M1 动作说明 |
-| --- | :---: | --- |
-| Visual Studio 2022 Community | ✅ `17.14.45` | **M0 已就绪** |
-| Windows MSVC (`cl.exe`) | ✅ `14.44.35207` | **M0 已就绪** |
-| Windows `ml64.exe` | ✅ 汇编编译/链接/运行验证通过 | **M0 已就绪** |
-| Windows CMake | ✅ `3.31.6` | **M0 已就绪** |
-| Windows SDK | ✅ `10.0.26100.0` | **M0 已就绪** |
-| Windows Node.js | ✅ `24.19.0` | **M0/M2 已就绪** |
-| WSL2 发行版 | ✅ `Ubuntu-WSL2`（注意默认 `Ubuntu` 是 WSL1！） | 所有脚本固定使用 `wsl -d Ubuntu-WSL2` |
-| WSL2 Clang / LLD / `llvm-readelf` / `llvm-symbolizer` | ✅ Clang `21.1.8` + 全套 LLVM 工具已装 | **M0 已就绪** |
-| WSL2 `make` / `bc` / `flex` / `bison` | ✅ 已装 | **M1 已就绪** |
-| Zig 0.16 | ✅ `0.16.0`（`~/.local/zig/zig`） | **M1 已就绪**（非交互式 `wsl -- bash -lc` 需将 `~/.local/zig` 加入 `PATH`） |
-| Linux 源码树与 Kbuild 输出目录 | ⚠️ 当前工作区在 `/mnt/d/`（`v9fs`） | **M1 须将内核源码树与 Kbuild `O=` 输出置于 WSL2 本地 `ext4` 文件系统**（如 `~/build/unkernel-linux`），仅回拷产物 `vmlinux.elf` / `base.cpio` |
+先运行 `node native/build.mjs check`，按[构建说明](native/README.md)检查目标平台所需的工具。
 
-> **结论**：M0 所需 Windows 与 WSL2 工具链已 100% 齐备，无需额外安装任何软件即可立即启动 M0。
+| 范围 | 检查项 |
+| --- | --- |
+| 内核与基础镜像 | 在 Linux 构建环境中检查 Clang、LLD、LLVM 工具、`make`、`bc`、`flex`、`bison` 和 Zig 0.16。确认非交互式构建也能找到这些工具。 |
+| Windows x86_64 | 检查 MSVC、`ml64.exe`、Windows SDK 和 CMake。构建脚本自动选择 WSL2 发行版，可通过 `WSL_DISTRO` 覆盖。使用 Linux 文件系统保存内核源码和 Kbuild 输出，向宿主复制构建产物。 |
+| Linux 与 macOS | 检查宿主 C 编译器、汇编器和 CMake。跨环境构建时核对内核架构、宿主架构及加载段对齐。 |
+| 宿主绑定 | 按需检查 Node.js 24 和 Go 1.26 工具链。 |
 
 ---
 
@@ -435,16 +430,16 @@ unkernel/
 
 | 里程碑 | 核心工作内容 | 强制验收标准 |
 | :-: | --- | --- |
-| **M0** *(已验证)*<br>基础机制隔离验证 | 实现 `include/uk_device_req.h`、`include/unkernel.h`、`include/uk_runtime_abi.h`（含 `sizeof`/`offsetof` 静态断言）、ELF64 PIE Loader（`.note.unkernel` + `RELATIVE` + `GLOB_DAT`）、`win64_x86_64.asm`、Refcounted Arena 与一个 **50 行最小 freestanding 测试 ELF**（含双任务切换、模拟 `yield_entry`、结构化 `uk_device_req_t` 传参写回、内核栈高水位 + Canary 校验、XMM6..15 破坏检测）。 | **已于 2026-12-16 实测通过**：① Windows MSVC `19.44` + `ml64` 零告警编译 `libunkernel.dll`（`dumpbin /dependents` 仅依赖 `KERNEL32`/`bcrypt`/CRT）；② 同进程双线程双实例 `arena_base > 4 GiB` 共 20 万次 Central↔Kernel 切栈 + 512 轮双任务切换通过；③ 宿主 MSVC 同步回调 16 KiB `call __chkstk`、7/8 参 `uk_device_req_t`、硬件级 `XMM6..15`/`MXCSR` 校验、`UK_EXIT_BUSY` 重入保护及 `rw_slice` 受保护页隔离全通过；④ VEH 捕获 Guard 页故障并由 `llvm-symbolizer` 还原 `m0_trigger_fault` 源码行号。<br>**未测试项说明**：本机进程 `ProcessUserShadowStackPolicy` 实测为 `EnableUserShadowStack=0`（且 `node.exe` 24.19.0 未启用 `/CETCOMPAT`），**硬件强制开启 CET User Shadow Stack (`EnableUserShadowStack=1`) 的场景尚未测试**，暂不作为第一阶段阻塞项。 |
-| **M1**<br>UP 内核 + `kwemu` + Console | ① `build.zig` 新增 `x86_64-freestanding-none` PIC/no-red-zone `libkwemu.a`；② `arch/wasm` 新增 `CONFIG_KW_NATIVE`（`KW_NATIVE=x86_64`、`kw_native_min_defconfig`、64 KiB 栈 + Canary、空 `free_initmem`、全原子 `xchg` IRQ、方案 B 地址转换）；③ 在 `Ubuntu-WSL2` 编出 `vmlinux.elf`（确认零未定义符号、`modpost` 零告警）；④ Windows 极简 C 冒烟程序加载 `vmlinux.elf` + `base.cpio`。 | ① `abitest` 全用例 PASS；② `rdinit=/init` 成功进入交互式 `/bin/sh`，执行 `uname -a`（`aarch64`）、管道、子进程并干净 `poweroff`；③ 打印并记录实测内核栈最高水位线（Canary 无损坏）。<br>**2026-12-16 实测通过**。WSL2 构建的 x86_64 PIE 无未定义符号，modpost 零告警。Windows MSVC 的 `uk_m1_test` 使用 512 MiB RAM，强制 Arena 基址高于 4 GiB。`abi` 模式 17/17 通过，栈峰值 2768 B。`shell` 模式从 `/init` 进入交互式 shell，`uname -a` 返回 `aarch64 Linux`，管道输出 `M1_PIPE`，子进程输出 `child=42`，栈峰值 3192 B。两次均以 `halt=0` 关机，Canary 完好。峰值按 64 KiB 栈扣除 848 B 的 `pt_regs` 和 32 B 栈底保留区后的 64656 B 统计。 |
+| **M0** *(已验证)*<br>基础机制隔离验证 | 实现 `include/uk_device_req.h`、`include/unkernel.h`、`include/uk_runtime_abi.h`（含 `sizeof`/`offsetof` 静态断言）、ELF64 PIE Loader（`.note.unkernel` + `RELATIVE` + `GLOB_DAT`）、`win64_x86_64.asm`、Refcounted Arena 与一个 **50 行最小 freestanding 测试 ELF**（含双任务切换、模拟 `yield_entry`、结构化 `uk_device_req_t` 传参写回、内核栈高水位 + Canary 校验、XMM6..15 破坏检测）。 | **已于 2026-12-16 实测通过**：① Windows MSVC `19.44` + `ml64` 零告警编译 `libunkernel.dll`（`dumpbin /dependents` 仅依赖 `KERNEL32`/`bcrypt`/CRT）；② 同进程双线程双实例 `arena_base > 4 GiB` 共 20 万次 Central↔Kernel 切栈 + 512 轮双任务切换通过；③ 宿主 MSVC 同步回调 16 KiB `call __chkstk`、7/8 参 `uk_device_req_t`、硬件级 `XMM6..15`/`MXCSR` 校验、`UK_EXIT_BUSY` 重入保护及 `rw_slice` 受保护页隔离全通过；④ VEH 捕获 Guard 页故障并由 `llvm-symbolizer` 还原 `m0_trigger_fault` 源码行号。<br>**尚未验证硬件强制开启 CET User Shadow Stack（`EnableUserShadowStack=1`）的场景。** |
+| **M1**<br>UP 内核 + `kwemu` + Console | ① `build.zig` 新增 `x86_64-freestanding-none` PIC/no-red-zone `libkwemu.a`；② `arch/wasm` 新增 `CONFIG_KW_NATIVE`（`KW_NATIVE=x86_64`、`kw_native_min_defconfig`、64 KiB 栈 + Canary、空 `free_initmem`、全原子 `xchg` IRQ、方案 B 地址转换）；③ 在 WSL2 编出 `vmlinux.elf`（确认零未定义符号、`modpost` 零告警）；④ Windows 极简 C 冒烟程序加载 `vmlinux.elf` + `base.cpio`。 | ① `abitest` 全用例 PASS；② `rdinit=/init` 成功进入交互式 `/bin/sh`，执行 `uname -a`（`aarch64`）、管道、子进程并干净 `poweroff`；③ 打印并记录实测内核栈最高水位线（Canary 无损坏）。<br>**2026-12-16 实测通过**。WSL2 构建的 x86_64 PIE 无未定义符号，modpost 零告警。Windows MSVC 的 `uk_m1_test` 使用 512 MiB RAM，强制 Arena 基址高于 4 GiB。`abi` 模式 17/17 通过，栈峰值 2768 B。`shell` 模式从 `/init` 进入交互式 shell，`uname -a` 返回 `aarch64 Linux`，管道输出 `M1_PIPE`，子进程输出 `child=42`，栈峰值 3192 B。两次均以 `halt=0` 关机，Canary 完好。峰值按 64 KiB 栈扣除 848 B 的 `pt_regs` 和 32 B 栈底保留区后的 64656 B 统计。 |
 | **M2** *(已验证)*<br>Node N-API + 内存生命周期 + 事件循环 | 实现 `hosts/node/` 纯 C Node-API Addon（Refcounted External `ArrayBuffer`、`napi_detach_arraybuffer`、`host_ops.notify → uv_async_send`、状态机防重入、`uk_resume()` 异步驱动循环）；`js/core/` 放宽 `KernelMemory` TS 类型并在 `js/node/native.ts` 接入 `NativeKernelBackend`。 | Windows Node.js 24 启动 `createKernel({ native: true, kernel: "vmlinux.elf", ... })`：终端交互、Ctrl-C、`SIGWINCH` 正常；循环 50 次 `boot → stop → destroy → gc` 无崩溃、无 `VirtualAlloc` 内存泄漏；重入测试准确返回 `UK_EXIT_BUSY`。<br>**2026-12-16 实测通过**（`node --expose-gc --test test/native-m2.test.ts` 3/3 PASS，`npx tsc -p .` 零错误）：① MSVC `/W4 /WX` 零告警编出 `hosts/node/build/Release/unkernel_node.node`；② 交互终端、`stty size`（`24 80`→`43 132`）+ `SIGWINCH`、Ctrl-C 中断 `sleep`、干净 `poweroff` 及 `ArrayBuffer` detach 全通过；③ 回调重入返回 `UK_EXIT_BUSY`（4）、`onConsoleWrite` 内延迟销毁安全、`retainRwSlice` 拒绝 Guard/RX/RO 越界并在 `destroy()` 后统一 detach；④ 50 轮 `boot → stop → destroy → gc` 用时 2.46s，`liveVms=0`、`liveBuffers=0`、`privateMiB=49.0`（`delta=0.3 MiB`）。 |
-| **M3** *(已验证)*<br>全设备复用（Block/Net/vsock/9P） | 编写 `native/tools/gen_device_abi.mjs` 自动生成 64 个设备导入的 `uk_device_req_t` C/TS 胶水；完成 `kwblk`（含 `reap __va()`）、`kwnet`、`kwvsock`、`kwshm`、`kwusb` 偏移对齐；切回完整 `kw_defconfig`。 | 通过现有 `node js/cli.ts --native` 启动 **Alpine 与 Debian**：① erofs 根盘 + ext4 数据盘读写与 `sync()` 正常；② `NetStack` 与本仓库 `WebTransport` 联网正常；③ `vm.spawn()`/`vm.exec()`（`kwtty` over vsock）与 9P 目录挂载读写正常；④ `kwtest` 非快照项全绿。<br>**2026-12-16 实测通过**（完整 `kw_defconfig` 编出 `native/build/vmlinux.elf`，零未定义符号、`modpost` 零告警；`node --test --test-force-exit test/native-m3.test.ts` 5/5 PASS）：① `node js/cli.ts --native` 启动 Alpine（erofs + ext4 `--data` + `sync()` + 跨重启持久化）与 Debian（`--distro debian` + glibc + `apt`）全通过；② `NetStack` 直连 + `vm.spawn()` PTY + `vm.exec()` + `vm.fetch()` + 9P（`MemoryFs` 与 Windows `nodeFs`）全通过；③ 真实 HTTP/3 `WebTransportNetDevice`（QUIC Datagrams 连接 WSL2 `unkernel-net-server` + TAP `kwtap9`）ICMP `ping` 与 TCP HTTP 全通过；④ `abitest` 0 失败、`kwtest --display --shm` 全部非快照项绿灯（仅跳过无 `/proc/kwpark`），Canary 完好。 |
+| **M3** *(已验证)*<br>全设备复用（Block/Net/vsock/9P） | 编写 `native/tools/gen_device_abi.mjs` 自动生成 64 个设备导入的 `uk_device_req_t` C/TS 胶水；完成 `kwblk`（含 `reap __va()`）、`kwnet`、`kwvsock`、`kwshm`、`kwusb` 偏移对齐；切回完整 `kw_defconfig`。 | 通过现有 `node js/cli.ts --native` 启动 **Alpine 与 Debian**：① erofs 根盘 + ext4 数据盘读写与 `sync()` 正常；② `NetStack` 与本仓库 `WebTransport` 联网正常；③ `vm.spawn()`/`vm.exec()`（`kwtty` over vsock）与 9P 目录挂载读写正常；④ `kwtest` 非快照项全绿。<br>**2026-12-16 实测通过**（完整 `kw_defconfig` 编出 `native/build/vmlinux.elf`，零未定义符号、`modpost` 零告警；`node --test --test-force-exit test/native-m3.test.ts` 5/5 PASS）：① `node js/cli.ts --native` 启动 Alpine（erofs + ext4 `--data` + `sync()` + 跨重启持久化）与 Debian（`--distro debian` + glibc + `apt`）全通过；② `NetStack` 直连 + `vm.spawn()` PTY + `vm.exec()` + `vm.fetch()` + 9P（`MemoryFs` 与 Windows `nodeFs`）全通过；③ 真实 HTTP/3 `WebTransportNetDevice`（QUIC Datagrams 连接 WSL2 `unkernel-net-server` + TAP 接口）ICMP `ping` 与 TCP HTTP 全通过；④ `abitest` 0 失败、`kwtest --display --shm` 全部非快照项绿灯（仅跳过无 `/proc/kwpark`），Canary 完好。 |
 | **M4** *(已验证，首个可发布 UP Native 版)*<br>多实例 + 性能基线 | 跑通现有 `test/api.test.ts` 并发多实例与全量 SDK 核心测试；验证 `dumpbin /dependents libunkernel.dll` 零 WASM/V8/Node/libuv 依赖；完成系统级性能基准采集。 | ① 同进程并发 ≥ 4 个 Native 实例稳定通过；② 长时间运行无句柄/Arena/内存泄漏；③ 产出完整基线报告（启动时间、磁盘/网络吞吐、syscall 延迟、RSS、Node 事件循环延迟、`kwbench` 对比 WASM interp/JIT）。<br>**2026-12-16 实测通过**：① `UNKERNEL_TEST_NATIVE=1 UNKERNEL_TEST_CONCURRENCY=4 node --expose-gc --test test/api.test.ts` **67/67 PASS**（0 失败，25.0s；17 项 WASM/worker/snapshot 专用用例跳过），涵盖 display/evdev/sound/sound-in/camera(I420+NV12+YUYV+H.264)/shm(隔离视图)/vsock/NetStack/9P/kwtty/kwcmd/Alpine/GC；② `test/native-m4.test.ts` 3/3 PASS：`libunkernel.dll` 仅依赖 `bcrypt.dll`/`KERNEL32.dll`/`VCRUNTIME140.dll` 及 4 个 CRT DLL（零 WASM/V8/Node/libuv）；同进程 **6 并发 Native 实例**（2×Alpine+Net+9P、2×FileDisk+sync、2×CPU/vsock）1.66s 全通；长稳压测 12 轮×4 并发 = **48 VM 生命周期**（6.9s）`liveVms=0`、`liveBuffers=0`、`privateMiB=95.3`（`delta=-3.8 MiB`）、Win32 `handles=236`（`delta=0`）；③ 完整系统级性能基线见下节 7.1。 |
 | **M5** *(已验证)*<br>*(独立高风险里程碑)*<br>Native SMP 多核 | ① 启用对齐栈底 `current`/`cpu` 定位（`+0x08` 放 `task_struct *self`、`+0x18` 放 `cpu` id、`arch/wasm/include/asm/topology.h` 提供 `MC` 调度域、`user_mode_loop` 跨核迁移重读 `wasm_kw_cpu`、PID 1 initcall 绑核与跨核设备调用经 `kw_host_call` 转发至 CPU 0）；② 全面审计修复 `kwemu`（`build.zig` `-Dkwemu-atomics=true` 关闭 `.single_threaded`、`core.zig` `smp` 开关、`tier.zig` `code_epoch` `.acquire` 与 `irq_pending` 原子加载、`run.zig`、`excl.zig` 128B 对齐 `pair_lock`、`kwemu.zig` 原子 PTE 读取；`llvm-objdump` 实测生成 114 条 `lock`/`xchg` 指令）；③ `libunkernel.dll` 原生 Win32 `CreateThread` 承载从核 + `WaitOnAddress`/`WakeByAddressAll`（`Synchronization.lib`）+ 从核 console/panic 缓冲与停机 `KW_IPI_STOP` 安全回收；④ 新增 `uk_atomic_{load,store}_{u16,u32}` 与 `uk_atomic_and_u32` 修复 `virtio.ts`/`profile.ts`/`kernel.ts` 在 External `ArrayBuffer` 上的共享队列与 IRQ 原子访问；支持 `kernel/build.sh native-smp` 产出 `native/build/vmlinux-smp.elf`。 | `--cpus 2` 与 `--cpus 4` 下稳定通过并发 `fork`、`mprotect` TLB shootdown 压测、并发磁盘/网络/vsock I/O 与多核 `kwtest`，无死锁、无丢中断、无内存破坏。<br>**2026-12-16 实测通过**：① `node --expose-gc --test test/native-m5.test.ts` **9/9 PASS**（38.6s）：`.note.unkernel` 准确拦截 UP 内核 `--cpus > 1`，`--native --cpus 2/4` 干净启动；`kwtest -- smp`（LSE/exclusives/move/signals/IC-IVAU/mprotect TLB shootdown，Arena > 4 GiB）在 2 核与 4 核均 **0 失败**（栈峰值 2960~3080 / 64656 B，Canary 完好）；完整 `kwtest --display --shm` 在 4 核全部非快照项绿灯；2 核与 4 核 Alpine 并发 `fork` 风暴 + ext4 `FileDisk` + `NetStack` HTTP + 9P + `kwtty` PTY 全通（`/proc/kwmove` 迁移 126/298 次，各从核 `/proc/stat` 均活跃）；Virtio/Virtqueue 原子共享队列验证 `virtio0 status=0xf`；6 轮 4 核满载自旋中途强停 `vm.stop()`：`liveVms=0`、`liveBuffers=0`、`privateMiB=96.1`（`delta=-0.6 MiB`）、Win32 `handles=236`（`delta=0`）、`threads=17`（`delta=0`）；4 核 `reboot`（`halt/2`）与 `rdinit=/bin/true` `panic`（`panic/253`）从核回收无泄漏；`cpus=17` 正确截断至 `MAX_CPUS=16`（`stats().cpuLimit` + 16 核实测 `nproc=16`）；4 核 inline 本地 Wisp 连通（`echo.test:80`）。② `UNKERNEL_TEST_NATIVE=1 UNKERNEL_TEST_CPUS=2` 与 `UNKERNEL_TEST_CPUS=4` 跑通全量 `test/api.test.ts` 均 **67/67 PASS**（0 失败，37.6~37.8s）。③ UP 回归全绿：`test/native-m2.test.ts` 3/3、`native-m3.test.ts` 5/5、`native-m4.test.ts` 3/3（`libunkernel.dll` 仍零 WASM/V8/Node/libuv 依赖，仅新增 `api-ms-win-core-synch-l1-2-0.dll`）、UP `test/api.test.ts` **67/67 PASS**、`npx tsc -p .` 零错误。 |
 
 ### 7.1 M4 系统级性能基线（2026-12-16）
 
-测试环境：Intel Core Ultra X7 358H（16C/16T）、31.5 GiB RAM、Windows 11 10.0.26200、Node.js `v24.19.0`。
+以下为 Windows x86_64 与 Node.js `v24.19.0` 下的对照结果，仅用于比较同一环境中的执行模式。
 测试命令：`node --experimental-wasm-jspi --expose-gc native/tests/bench_m4.ts`（3 轮交替轮转顺序取中位数，`memoryMiB: 256`；RSS/PrivateBytes 通过独立子进程 `GetProcessMemoryInfo` 采集）。
 
 | 指标 | Native (decoded tier) | WASM interp (`--no-jit`) | WASM JIT (默认) | Native vs WASM interp | Native vs WASM JIT |
@@ -474,7 +469,7 @@ unkernel/
 > **核心选型原则**：**全纯 Go 设备生态，彻底规避 C 依赖链（零 `libslirp`、零 GLib、零 `vcpkg`、零 Windows MinGW `cgo`）**；通用网络/传输/9P 协议全部采用成熟纯 Go 组件，并通过独立模块 `transport/framing` 与本仓库 `server/` 共享分片协议。
 >
 > **工具链与实测基线（2026-12-17 复审实测）**：
-> - `hosts/go/go.mod` 直接声明 **`go 1.26.0`**（本机已缓存 `Go 1.27.4`）：`os.Root` 的完整 9P 所需方法（`Rename`/`Chmod`/`Chown`/`Chtimes`/`Link`/`Symlink`/`Readlink`）于 Go 1.25 引入，且 `gvisor-tap-vsock v0.9.1`、`hugelgupf/p9 v0.5.1`、`webtransport-go v0.14.0` 最低要求 Go 1.26。
+> - `hosts/go/go.mod` 直接声明 **`go 1.26.0`**：`os.Root` 的完整 9P 所需方法（`Rename`/`Chmod`/`Chown`/`Chtimes`/`Link`/`Symlink`/`Readlink`）于 Go 1.25 引入，且 `gvisor-tap-vsock v0.9.1`、`hugelgupf/p9 v0.5.1`、`webtransport-go v0.14.0` 最低要求 Go 1.26。
 > - **零 `cgo` 启动可行性已实测通过**：使用现有 `libunkernel.dll` + `vmlinux.elf` / `vmlinux-smp.elf` + `base.cpio`（零修改 DLL/内核），在 `Go 1.24.6` 与 `Go 1.27.4`（`CGO_ENABLED=0`）下均实测通过动态加载 DLL、`syscall.NewCallback`、512 MiB 高址 Arena（`> 4 GiB`）零拷贝、Console 读写、单核与 **4 核 SMP 启动**（`/sys/devices/system/cpu/online 0-3`、96 次跨线程 `notify`、运行中主动 GC、栈峰值 `3320/64656 B` Canary OK）及干净 `poweroff`；同时四项核心 Go 依赖均在 Windows 零 `cgo` 编译通过。
 
 ### 8.1 核心交付范围、技术选型与审阅修正项
@@ -577,3 +572,159 @@ unkernel/
 | **G2b**<br>直连纯 Go NAT + 端口转发 + 访问策略 | 实现 `netdev/nat/`（基于 `gvisor/pkg/tcpip` + 修复 `gvisor-tap-vsock` 生命周期回收，完整关闭并等待 DNS/DHCP/TCP/UDP/Stack），支持 IPv4 NAT、ARP/DHCP/DNS、Host→Guest 端口转发及自研 `AllowHostLoopback` 策略。 | ① Guest 可 `apk`/`curl` 访问外网、宿主机经端口转发访问 Guest HTTP 服务；② 默认拦截 Guest 访问宿主机 loopback，显式开启后放行；③ **硬门禁**：预热 2 轮建立稳定基线后，循环 20 轮创建→联网→`Close()` + 等待退出 + GC，经 `goleak` + 句柄/内存检查零泄漏（异常时自动输出 goroutine profile）。 |
 | **G3**<br>9P 宿主机文件访问（`os.Root` 沙箱） | 实现 `fs9p/`：`hugelgupf/p9 v0.5.1` + `kwvsock:564` `ExportRouter`（按首次 `Tattach.aname` 独占绑定 Export，拒绝同 Export 二次连接 `EBUSY`）+ Go 1.26 `os.Root`（含 `Rename`/`Chmod`/`Symlink`/`Readlink` 等完整能力）+ `:ro` 与 Windows 保留名过滤；经 `kwtty` 执行 `kw9p`。 | ① 多挂载点并发挂载进 Alpine/Debian，读写/创建/重命名/删除与宿主机实时同步；② `:ro` 拒绝写入（`EROFS`），重复 attach 同一 Export 返回 `EBUSY`；③ `../`、符号链接越界、Windows 保留名均被拦截；④ 4 核并发读写与反复挂载/卸载经 `goleak` 验证零泄漏。 |
 | **G4**<br>跨平台与周边完善 | Linux/macOS 的汇编、动态库加载与终端支持已实现。镜像管理可独立扩展。 | 在 Linux/macOS 原生运行 G0–G3 验收套件，构建各平台 CLI。 |
+
+---
+
+## 9. iOS AArch64 适配方案
+
+**目标**是在应用内运行 Native Linux 和 kwemu，首版必须提供**可交互终端和来宾联网**。保留连续的 Guest 物理地址空间（Arena），允许同一份签名镜像在创建 VM 时选择 RAM 大小，并将 Linux 不再使用的完整宿主页归还给 iOS。以下设计仍需接入正式构建、运行库和内核补丁。
+
+**应用标识与真机迭代。** 原型验证、日常开发和正式应用统一使用 Bundle ID `io.vproxy.unkernel`，显示名称为 `unkernel`。真机始终覆盖安装，测试结束后保留应用，不另建测试 ID、不卸载。首次联网由用户授权，后续自动化不依赖用户在场。测试数据盘与用户数据盘分开存放。
+
+### 9.1 构建与加载签名内核
+
+1. **构建时转换格式。** 复用 AArch64 Native 内核构建，检查 ELF 架构、`.note.unkernel`、入口、加载段和重定位表。按 ELF 虚拟偏移布置 Mach-O，低地址预留镜像头和加载命令，代码放在只读可执行的 `__TEXT`，只读数据和可写数据放在不可执行的 `__DATA`，再用零填充区延伸至容量上限。`__LINKEDIT` 位于 Arena 之外。将生成的 Framework 嵌入应用并签名。
+2. **应用启动后先加载内核，再初始化 Go。** 应用包内的 `Kernel.framework` 和 `UKHost.framework` 均签名嵌入，均不作为启动依赖。应用串行调用 `dlopen`，先为内核取得完整的连续地址区间，成功后再加载 Host。通过 `_dyld_get_image_name` 匹配内核完整路径，用 `_dyld_get_image_header` 取得 Mach-O 头，遍历 `LC_SEGMENT_64` 校验各段的偏移、范围和权限。以映射后的镜像头作为 `arena_base`，用构建时记录的入口偏移定位内核。
+3. **避免依赖内核导出符号。** 上限恰为 4 GiB 时，`__LINKEDIT` 从偏移 `0x100000000` 开始。原型观察到使用 32 位镜像相对偏移的 dyld 导出查找路径会截断该偏移。使用镜像头和经校验的段布局即可定位内核，无需 `dlsym` 或链接到内核数据符号。
+4. **仅重定位数据。** 原型仅接受目标位于已装载数据区的 `R_AARCH64_RELATIVE`。校验后写入重定位结果，再用 `mprotect` 恢复只读区权限。运行时只执行随应用签名的内核代码，无需修改代码页或申请可写可执行映射。后续复用 [ELF 加载器](native/memory/elf_loader.c) 的启动参数、initramfs 和启动栈布局逻辑。
+
+### 9.2 连续内存与实例生命周期
+
+**构建时决定容量上限，创建 VM 时决定有效大小。** 同一种内核配置只需一份 Framework。沿用 [`uk_config_t.memory_bytes`](include/unkernel.h)，要求容量和有效大小按宿主页对齐，且有效范围能容纳镜像、启动数据和来宾所需内存。
+
+```text
+GPA 0                 镜像末尾                 memory_bytes       capacity ≤ 4 GiB
+  | 头、代码、数据、BSS | 启动数据及 Linux 可用 RAM |   PROT_NONE    | __LINKEDIT
+  ^ arena_base                              ^ 交给 Linux 的上界
+```
+
+- 将有效大小写入 `uk_boot_info.ram_size`，用 `mprotect` 将有效范围与容量上限之间的尾部设为 `PROT_NONE`。地址转换仍为 `host_va = arena_base + gpa`。范围检查使用 64 位长度，先检查起点，再检查 `len <= limit - gpa`，允许右开区间上界等于 4 GiB。
+- 零填充区预留连续虚拟地址，实际写入会增加物理内存占用。禁用尾部不参与分配。运行时选定大小不涉及在线扩缩容，也不保证应用能实际写满容量上限。
+- dyld 给出的基址可能只按宿主页对齐。保留 64 KiB 任务栈，统一按 `base + ((sp - base) & ~(THREAD_SIZE - 1))` 定位栈底。启动校验、`current`、CPU 编号和 AArch64 切栈汇编必须使用相同规则。通过[内部 Runtime ABI](include/uk_runtime_abi.h) 明确标识该能力，旧镜像仍须满足原有基址对齐约束。
+- 同一进程内重复加载同一 Framework 可能复用已有映射及其可写数据。首版按每份映射同时运行一个 VM 设计。Arena 借用 dyld 映射，禁止沿用桌面端整段释放逻辑。重启前先停止所有 vCPU 和设备访问，等待宿主视图释放，再恢复初始数据、清空可复用 RAM 并重新定位。重复调用 `dlopen` 不能用作多实例隔离。
+
+### 9.3 通过 Free Page Reporting 归还空闲页
+
+Linux 将页面放回伙伴分配器后，宿主仍可能保留其物理内存。采用 **Linux 隔离并报告空闲块，宿主同步原址重映射** 的方式，保持 GPA 和宿主虚拟地址不变。
+
+**启动配置。** 构建内核时通过 `CONFIG_PAGE_REPORTING` 编入空闲页报告支持。创建 VM 时，宿主通过 [`uk_boot_info`](include/uk_runtime_abi.h) 中拟新增的 `UK_BOOT_FLAG_PAGE_REPORTING` 配置位决定是否启用回收。iOS 默认开启，Windows、Linux 和 macOS 默认关闭。加载时通过 `UK_RUNTIME_ABI_VERSION` 校验接口兼容性，内核无需发送 yield 请求探测宿主。
+
+1. **内核报告。** 仅当内核已编入报告支持且宿主设置了启动配置位时，内核才调用 `page_reporting_register()`。来宾页为 4 KiB、宿主页为 16 KiB 时，最小报告阶数取 `order = 2`。按实际页大小验证这一条件，只接受覆盖完整宿主页的空闲块。
+2. **跨层传递。** Linux 在回调期间隔离这些空闲块。将散列表转为有数量上限的 `(gpa, length)` 数组，通过内部 yield 请求传递数组 GPA 和条目数。[Runtime](native/runtime/vm.c) 的主、从 vCPU 路径使用同一处理函数。
+3. **验证所有权和边界。** 宿主先校验并复制描述数组，再校验整批范围。拒绝零长度、越界、未对齐或与内核镜像、描述数组、受保护区重叠的请求。异步 I/O、共享视图和设备仍在访问的页必须保持占用，直至引用释放。仅凭 GPA 合法无法判断页面能否丢弃。
+4. **原址回收。** 对验证通过且由 VM 独占的空闲块，用 `mmap` 配合 `MAP_FIXED | MAP_PRIVATE | MAP_ANON` 原址替换为可读写、不可执行的匿名映射。后续访问由宿主按需提供零页。检查返回地址并向内核返回处理结果。**所有丢弃操作必须在回调返回前完成**，否则 Linux 可能已把页面重新分配给其他任务。
+
+**碎片边界。** 同一个 16 KiB 宿主页内只要还有一个 4 KiB 活页，剩余 12 KiB 就不能单独归还。禁止向外取整覆盖活页。报告还受内核延迟调度、空闲水位和扫描预算影响。若碎片成为主要开销，再评估集中分配或迁移可移动页。
+
+### 9.4 验证结果与接入条件
+
+2026-12-18，在 iPhone SE 第三代（iOS 27.0.1，宿主页 16 KiB）上复测开发签名原型，未附加调试器。双核内存对照实验使用同一份容量上限为 4 GiB 的 Framework，分别以 256 MiB 和 512 MiB 有效 RAM 启动。应用通过 `dlopen` 主动加载，连续启动 7 次，每次完成 3 轮分配、释放和重用，共 21 轮。7 次均通过数据校验，栈 Canary 完好，正常关机。
+
+| 验证项 | 方法与结果 |
+| --- | --- |
+| 宿主实际回收 | 每轮写满 128 MiB 伪随机数据。512 MiB 原址重映射组首轮全部解除映射后，应用的 `phys_footprint` 在 3 秒内从 184.0 降至 54.1 MiB，驻留内存从 212.1 降至 82.3 MiB，压缩内存未增加。`mincore` 显示处理后的范围内无驻留页。3 秒仅为采样窗口。 |
+| 机制对照 | 同一负载下，关闭报告、只统计报告、使用 `MADV_FREE` 三组在首轮全部释放 3 秒后仍分别占用 183.2、185.5、184.1 MiB。`vm_copy` 组降至 56.3 MiB，但部分处理范围仍有驻留页。首选原址重映射。 |
+| 碎片与数据完整性 | 512 MiB 原址重映射组同样保留 32 MiB，按每四页保留一页和保留连续区间两种方式分配。`/proc/self/pagemap` 显示保留页分别分布在 8192 和 2049 个宿主页上，3 秒后应用分别占用 184.0 和 99.1 MiB。两组均通过保留内容和重新分配后清零检查。 |
+
+**真机扩展验证**
+
+- **同进程冷重启与容量边界。** UP 和双核各自加载一次对应的 Framework，在同一进程内依次以 512 → 256 → 512 → 4096 → 256 MiB 启动，各正常关机 5 次。每次重置均确认 Arena 引用已释放、尾字节哨兵已清零。4 GiB 有效 RAM 下两种内核均通过 `abitest`，偏移 `0xffffffff` 可写，`0x100000000` 处的 `__LINKEDIT` 只读。缩回 256 MiB 后原尾页恢复为 `PROT_NONE`。未验证实际写满 4 GiB 的工作负载。
+- **栈对齐。** 双核原型的 Arena 基址除以 64 KiB 的余数分别为 0、16、32、48 KiB 时，采用第 9.2 节的相对寻址均通过 `kwtest -- smp`，栈 Canary 完好。
+- **部分回收失败。** UP 和双核各在首批 32 段中处理完第 1 段后模拟一次 `-EIO`。Linux 后续继续报告空闲页，数据校验和关机正常。该测试未模拟 `mmap` 失败后原映射损坏的情形。
+
+**发现的问题与接入要求**
+
+| 来源 | 问题与处理要求 |
+| --- | --- |
+| 真机启动 | 将 Framework 声明为启动依赖时，dyld 曾在进入应用前映射失败（`errno=13`），启动器仍可能返回 0。回归测试须同时检查应用启动标记、Linux 测试结果和 `halt=0`。 |
+| 真机低地址保护 | 主动加载后实测 GPA 0 为可读可执行的 Mach-O 头，Linux 的 Normal 区从 `0x10000` 开始。宿主处理来宾 GPA 时须显式拒绝对低 64 KiB 保留区的读写请求，不能依赖[桌面端的不可访问保护](native/memory/arena.c)。 |
+| 加载器与生命周期代码审阅 | 原型仅按路径子串和部分段属性识别镜像。正式加载器须核对完整路径、镜像标识及构建记录中的段、入口和重定位范围。修改映射前须取得独占权。[`uk_destroy()`](native/runtime/vm.c) 在回调中可能延迟销毁，必须等所有 vCPU、设备访问和宿主视图退出后才能重置或复用映射。 |
+| macOS arm64 兼容性复测 | 实验 UP 内核向现有 [Runtime](native/runtime/vm.c) 发送探测请求 `0x465052` 时，主 vCPU 返回 `UK_EXIT_ERROR`（`-ENOSYS`，-38），启动中止。按第 9.3 节使用启动配置和 ABI 版本校验，关闭回收时不发送报告请求。 |
+| macOS arm64 合成回收请求 | [`uk_arena_retain_rw_slice()`](native/runtime/vm.c) 只增加 Arena 引用计数。持有切片时向原型提交覆盖同一 16 KiB 页的合成请求，引用计数保持为 2，首字节仍从 `0xa5` 变为 0。该请求由测试程序构造，未经过 Linux 空闲页报告路径。异步 I/O 和共享视图须在访问期间持有来宾页，无法保证时应复制数据。仅跳过宿主重映射也无法阻止 Linux 重用已释放的页。 |
+
+**Go Host 真机复测（2026-12-18）。** 在同一台 iPhone SE 上，将 [Go Host](hosts/go/) 编为 iOS arm64 静态库，改用静态绑定的 C Runtime，主动加载签名内核。双核、512 MiB 有效 RAM、开启空闲页回收，启动 Alpine 3.24.4，挂载独立的 ext4 测试数据盘。以下结果来自实验应用。
+
+| 验证项 | 结果与限制 |
+| --- | --- |
+| 连续地址空间 | Go 静态链接进应用时，4 GiB 上限组加载成功 4/7，1 GiB 组 7/7。增加地址布局探针后，4 GiB 组再次失败 3/12。三次失败时，单独申请同样大小的匿名映射也返回 `KERN_NO_SPACE`（3）。 |
+| 终端 | 1 GiB 组 7 次均通过 `OpenPTY` 打开 Alpine shell，确认 `/dev/pts/*`、`TERM=xterm-256color`、中文读写、`stty size` 从 24×80 变为 43×132。发送 Ctrl-C 中断 `sleep 30`，shell 返回 130 并继续响应。输入由测试程序发送，尚未验证屏幕渲染和软键盘操作。 |
+| NAT 与访问策略 | 来宾通过 DHCP 获得 `10.0.2.15/24`，网关为 `10.0.2.2`，DNS 为 `10.0.2.3`。默认拒绝宿主回环访问。测试时显式放行后，通过宿主别名访问 HTTP 服务，UDP 回显内容一致。 |
+| 公网与软件源 | 1 GiB 组的 3 次公网测试均解析成功，只有 1 次在 14 秒内从 PTY 收到 HTTPS 成功标记。另做两次宿主与来宾对照，均成功下载 `example.com` 和 Alpine 镜像站页面。补测中通过 PTY 下载并检查 HTTPS 响应内容，通过 `Exec` 运行 `apk update` 成功，随后原 PTY 仍可交互并正常关机。此前超时原因待定位。 |
+
+**4 GiB 加载失败定位（2026-12-18）。** Go 1.26.0 的 arm64 `c-archive` 由全局构造器启动运行时，静态链接进主程序时，即使推迟调用 Go 接口，Go 也可能在内核加载前随机选址建堆。该机实测高地址区为 `[0x7000000000, 0x7180000000)`，共 6 GiB。一次失败中，Go 堆对象位于 `0x70ca684000`，所在 4 MiB 映射将该区分成 3236 和 2904 MiB 两段。dyld 需要连续的 4 GiB 加 48 KiB（含 `__LINKEDIT`），两段均不足。此时尚未配置来宾 RAM，调低 `memory_bytes` 无效。此故障与启动依赖方式下的 `errno=13` 分开跟踪。
+
+**加载顺序对照。** 将 Go 静态库和 C Runtime 链入独立的签名 `UKHost.framework`，保留 Go 默认堆地址随机化。同一次安装交替冷启动，只切换两个框架的加载顺序。先初始化 Go 时成功 28/30，两次失败均在阻塞区间内定位到 Go 堆对象。先加载内核时成功 30/30，均完成 Go 初始化。另在主程序静态链接组关闭 Go 堆基址随机化，加载成功 20/20，仅用于验证成因。正式方案采用内核优先，其他机型及系统版本仍需复测。
+
+**内核优先的完整启动复测（2026-12-18）。** `io.vproxy.unkernel` 使用 4 GiB 容量上限、512 MiB 有效 RAM 和双核。初次请求公网时宿主返回离线（`-1009`），来宾解析失败。随后同一次安装连续 8 次冷启动均通过 Alpine、自动化 PTY、测试盘读写和关机检查，栈 Canary 完好，空闲页回收无错误。4 次检查默认回环拦截，3 次放行受控 TCP/UDP，另 1 次通过公网 DNS、PTY 内 HTTPS 下载和内容校验、`apk update` 及原会话继续输入检查。该组未测试写满 4 GiB。
+
+**仍待验证。** 正式接入前需覆盖真实设备并发 I/O 与共享视图、同一镜像的并发创建和销毁、映射失败后的恢复、持续内存压力及应用前后台切换，并跟踪长期运行时的映射数量、回收延迟和性能开销。
+
+### 9.5 iOS 正式接入里程碑（I0 → I5）
+
+首版按每份签名内核映射同时运行一个 VM 设计。以下阶段均待验收。第 9.4 节的原型数据用于对照，验收使用仓库中的正式构建、内核补丁和 Runtime。真机验收统一使用开发签名，每次测试记录机型、系统版本、镜像哈希及 VM 配置。正常关机用例须同时取得应用启动标记、预期的 Linux 测试结果、完好的栈 Canary 和 `halt=0`，任一缺失即判失败。
+
+#### I0 · 内核构建、启动配置与签名打包
+
+将相对栈寻址和空闲页报告纳入内核补丁，更新[内部 Runtime ABI](include/uk_runtime_abi.h) 的版本、镜像标志和启动配置位。接入 AArch64 ELF 到 Mach-O Framework 的转换与校验。
+
+**验收标准**
+
+- 从干净构建目录生成 UP、SMP 两种内核、测试 initramfs 和对应的签名 Framework，无需复制独立实验产物。应用和内嵌 Framework 均通过签名校验，应用的启动依赖中不含内核 Framework。
+- 签名后复核段偏移、权限、入口和重定位表。4 GiB 镜像的 `__LINKEDIT` 起点为 `0x100000000`，代码段重定位为 0。错误架构、损坏的 note、越界段和指向代码页的重定位均被拒绝。
+- ABI 不匹配时在进入内核前报错。桌面平台默认关闭回收，使用配套 ELF 通过 `node native/build.mjs test-c`，探测和报告请求数均为 0。
+
+#### I1 · 主动加载与单核启动
+
+接入包内 Framework 加载器和借用 dyld 映射的 Arena，复用现有启动参数、initramfs 和启动栈布局。先关闭回收，单独验证加载路径。
+
+**验收标准**
+
+- 同一次安装后，开发签名真机无调试器连续冷启动应用 7 次，交替使用 256 和 512 MiB。两种内存配置均覆盖 `abitest` 和 shell 启动用例，要求 `abitest` 为 0 失败，`uname -m` 输出 `aarch64`，管道和子进程结果正确。
+- 完整路径、镜像标识或段布局不符时，在写入重定位前拒绝加载。实测代码区 RX、重定位后的只读区 R、可写区 RW、禁用尾部 `PROT_NONE`，全程无可写可执行映射。
+- 拒绝未对齐、容量不足和超过上限的 RAM 配置。宿主拒绝低 64 KiB 保留区读写、跨越有效上界和长度溢出的请求，恰好结束于上界的合法 RW 切片可用。
+
+#### I2 · SMP、镜像独占与冷重启
+
+统一按 Arena 相对地址定位任务栈，接入从核唤醒与停机。将镜像独占期延长至所有 vCPU、回调和外部引用释放完毕。
+
+**验收标准**
+
+- 在真机上运行双核 VM，覆盖 Arena 基址对 64 KiB 取模为 0、16、32、48 KiB 的四种情况，逐次记录实际基址，`kwtest -- smp` 均为 0 失败。缺少相对寻址标志的镜像在基址不满足原对齐约束时拒绝启动。
+- UP 和双核各在同一进程内加载一次，按 512 → 256 → 512 → 4096 → 256 MiB 完成 5 次启动和关机。每次重置后旧数据哨兵清零，4 GiB 时末字节可写且 `__LINKEDIT` 只读，缩回后原尾页不可访问。
+- 两个有效的创建请求同时竞争同一空闲映射时，恰好一个成功，另一个返回占用错误。覆盖回调内销毁、持有切片时销毁和启动中途失败。旧引用存续期间不能重置，最后一个引用释放后可再次启动，无残留 vCPU 或重复释放。
+
+#### I3 · 空闲页回收与页面所有权
+
+主、从 vCPU 共用同步回收处理函数，落实第 9.3 节的启动配置、整批校验和页面保护。通过以下检查后在 iOS 默认开启回收。
+
+**验收标准**
+
+- 未编入报告支持或启动配置关闭时，不注册报告器、不发送回收请求。开启时只处理完整宿主页，回调返回后无待执行的重映射。批次中混入零长度、未对齐、越界或覆盖镜像、描述数组、仍被引用页面的范围时，整批拒绝，首段内容保持不变。
+- UP 和双核均注入首段处理后返回 `-EIO` 的故障，后续报告、保留页校验、重新分配清零和关机均通过。另测原址映射失败，无法确认原范围仍可读写时须停止 VM 并报告错误。
+- 真机按第 9.4 节复测关闭、只统计、原址重映射三组。512 MiB 双核分散组每轮写满 128 MiB，连续 3 轮，记录全部释放时和 3 秒后的 `phys_footprint`。以第 9.4 节机型为基准，原址重映射组降幅中位数至少 64 MiB，且高于两个对照组各自的中位数。每次重映射后立即用 `mincore` 检查该范围，驻留页数须为 0。另测 256 MiB 和连续保留组，数据校验均须通过。3 秒仅作对照采样窗口。
+
+#### I4 · iOS Host、交互终端与联网
+
+**Host 选型。** 复用 [`hosts/go`](hosts/go/) 的 VM 生命周期、块设备、vsock、PTY 和网络栈。iOS 目标通过 `go build -buildmode=c-archive` 生成静态库，借助 cgo 直接绑定 [C Runtime](include/unkernel.h)，与 `libresolv` 一同链接到 `UKHost.framework`。按第 9.1 节顺序主动加载，仅在 Host 句柄内查找 C 接口，进程内保持加载。包内资源和沙箱数据盘路径由应用传入，保留桌面端的动态库和 ELF 加载路径。
+
+- **应用接口。** Swift 通过薄 C 接口管理 VM 和 PTY 会话，使用不透明句柄和有界字节队列。启动、阻塞读写、等待和关机在后台执行，主线程负责界面。异步访问期间持有来宾页，无法保证生命周期时使用副本。
+- **交互终端。** 启动日志和故障诊断走 `hvc0`。日常操作使用 [`VM.OpenPTY`](hosts/go/unkernel.go) 经 `kwvsock` 连接来宾 `kwtty:1022`，将 [`Read / Write / Resize / Close`](hosts/go/internal/kwtty/kwtty.go) 接到支持 ANSI 转义序列和 UTF-8 的终端视图。`Exec` 用于自动化测试。终端在断网时仍须可用。
+- **来宾网络。** 默认启用 [`kwnet`](hosts/go/internal/netdev/netdev.go) 和 [gVisor IPv4 NAT](hosts/go/internal/netdev/nat/)，提供 DHCP、DNS 转发、TCP 和 UDP 出站，无需外部桥接服务器。显式传入 `Config.NAT`，默认禁止访问宿主回环地址，不自动监听入站端口。另在仅 IPv6 的宿主网络上验证 DNS 和出站连接，记录 IPv4 NAT 的适用范围。
+
+**验收标准**
+
+- **启动与存储。** 示例应用只使用 SDK 公开接口，能配置内存和 CPU 数、启动 Alpine、停止并重启。检查启动依赖中不含两个框架，主程序未静态链接 Go。使用 4 GiB 上限的签名内核和完整 Host，同一次安装连续冷启动 7 次均成功，日志确认内核加载先于 Go 初始化。向独立测试数据盘写入文件并执行 `sync`，重启后校验内容一致。
+- **终端必测。** 在真机界面使用软键盘输入命令，检查中文粘贴、方向键、Tab、Esc 和 Ctrl-C。在 `vi` 中编辑、保存并退出，确认光标和屏幕恢复。旋转屏幕或收起键盘后 `stty size` 与视图行列数一致。关闭会话后可重新打开，VM 持续运行。
+- **网络必测。** 检查 DHCP 地址、默认路由和 DNS 解析。受控端点完成 TCP 请求与 UDP 回显，默认策略拒绝访问宿主回环服务。在 PTY 中通过 HTTPS 下载并校验已知文件，运行 `apk update` 成功。断网期间仍能执行本地命令和中断等待，恢复联网后无需重启 VM 即可再次下载。失败时分别记录宿主对照、来宾 DNS、TCP 连接和 HTTPS 请求结果。
+- 双核开启回收，并发执行磁盘读写、共享视图访问和内存分配释放。人为延迟 I/O 完成并触发回收和停机，数据校验无误，完成或取消后无悬挂请求、销毁后回调或未释放视图。
+- 在空闲、CPU 满载和 I/O 进行中分别切换前后台并触发停止。返回前台后可继续交互或按已记录的停止状态重新启动，无死锁、重复启动或数据盘损坏。
+
+#### I5 · 稳定性与回归验收
+
+将前述用例纳入可重复运行的回归流程，归档构建配置、日志及结果。
+
+**验收标准**
+
+- 真机持续运行混合负载至少 30 分钟，覆盖内存压力，并另做 20 轮创建、运行、停止和销毁。记录映射数量、`phys_footprint`、回收延迟及启用与关闭回收时的吞吐差异。每轮结束后活动 VM、vCPU、外部视图和未完成 I/O 计数归零，无崩溃、死锁、数据错误或逐轮累积的残留映射。
+- Windows、Linux、macOS 运行适用的 Native C、Node.js 和 Go 回归测试，外置 ELF 加载、UP/SMP 启动及多实例用例均通过。
+- 在未附加调试器的真机上复测主动加载、双核启动、交互终端、来宾联网与断网恢复、空闲页回收、数据盘持久化和冷重启，全部通过。
