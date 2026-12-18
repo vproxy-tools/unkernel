@@ -16,7 +16,7 @@
 //   NODE_LIB=...         Override node.lib path on Windows for hosts/node
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -313,6 +313,23 @@ function runCTests() {
 	const host = path.join(out, isWin ? "win64" : "unix", config);
 	const exe = isWin ? ".exe" : "";
 	run(path.join(host, "uk_m0_test" + exe), [path.join(out, "m0_test.elf")]);
+	// Refuse an incompatible boot block before entering any kernel code.
+	const bad = path.join(out, "wrong-abi.elf");
+	const image = readFileSync(path.join(out, "vmlinux.elf"));
+	const note = image.indexOf(Buffer.from("UNKERNEL\0"));
+	if (note < 0) throw new Error("missing image note");
+	image.writeUInt32LE(0, note + 12);
+	writeFileSync(bad, image);
+	try {
+		const result = spawnSync(path.join(host, "uk_m1_test" + exe), [bad, path.join(out, "base.cpio"), "abi"], {
+			encoding: "utf8",
+		});
+		if (result.status !== 1 || !result.stderr.includes("runtime ABI mismatch")) {
+			throw new Error("incompatible kernel not rejected at load time");
+		}
+	} finally {
+		unlinkSync(bad);
+	}
 	for (const mode of ["abi", "shell"]) {
 		run(path.join(host, "uk_m1_test" + exe), [path.join(out, "vmlinux.elf"), path.join(out, "base.cpio"), mode]);
 	}

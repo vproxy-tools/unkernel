@@ -8,7 +8,7 @@
 >
 > **桌面 AArch64**　Apple Silicon 上由 OrbStack 的 Linux arm64 容器构建内核和 `base.cpio`。两端共用同一套 ELF，分别编译宿主动态库、Node.js 插件及 Go CLI。ELF 段按链接器最大页大小对齐，加载器按宿主页大小设置权限，来宾页保持 4 KiB。详见 [macOS 与 OrbStack](native/README.md#apple-silicon-and-orbstack)。
 >
-> **iOS AArch64 原型**　签名 Mach-O Framework、启动时选择内存大小及 Linux 空闲页回收已在独立实验中验证。正式构建与 SDK 尚未接入，见[第 9 节](#9-ios-aarch64-适配方案)。
+> **iOS AArch64 原型**　签名 Mach-O Framework、启动时选择内存大小及 Linux 空闲页回收已在独立实验中验证。签名打包已接入，SDK 尚未接入，见[第 9 节](#9-ios-aarch64-适配方案)。
 
 ---
 
@@ -261,7 +261,7 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask);
 #pragma once
 #include <stdint.h>
 
-#define UK_RUNTIME_ABI_VERSION 1
+#define UK_RUNTIME_ABI_VERSION 2
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -270,8 +270,8 @@ struct uk_image_info {
     uint32_t runtime_abi_version;
     uint32_t device_abi_version;
     uint32_t arch;            /* 1 = x86_64, 2 = aarch64 */
-    uint32_t flags;           /* bit 0 = SMP, bit 1 = DEBUG */
-    uint32_t thread_size;     /* 如 65536 (校验 Arena 对齐粒度 >= thread_size) */
+    uint32_t flags;           /* bit 0 = SMP, bit 1 = DEBUG, bit 2 = REL_STACK, bit 3 = PAGE_REPORTING */
+    uint32_t thread_size;     /* 如 65536，REL_STACK 允许相对基址对齐 */
     uint32_t _reserved;
 };
 
@@ -292,6 +292,7 @@ enum uk_yield_kind {
     UK_YIELD_CPU_START  = 13, /* M5 SMP */
     UK_YIELD_FUTEX_WAIT = 14, /* M5 SMP */
     UK_YIELD_FUTEX_WAKE = 15, /* M5 SMP */
+    UK_YIELD_REPORT_FREE = 16,
 };
 
 struct uk_kernel_reg {
@@ -325,13 +326,14 @@ struct uk_boot_info {
     uint32_t runtime_abi_version;
     uint32_t struct_size;
     uint32_t nr_cpus;
-    uint32_t _pad;
-    uint64_t arena_base;          /* 方案 B 的 uk_phys_base（至少 64 KiB 对齐） */
+    uint32_t flags;              /* UK_BOOT_FLAG_* */
+    uint64_t arena_base;          /* uk_phys_base */
     uint64_t ram_size;
     uint64_t initrd_gpa;          /* 0 表示无 initrd */
     uint64_t initrd_size;
     uint64_t cmdline_gpa;         /* 以 '\0' 结尾的启动命令行 */
     uint64_t host_vcpu;           /* CPU 0 的 uk_vcpu_t*（内核不透明保存，原样回传） */
+    uint64_t host_page_size;
     uint64_t yield_entry;         /* SysV 可调用函数指针: int64_t (*)(uint64_t host_vcpu, struct uk_yield_req *) */
 };
 ```
@@ -577,7 +579,7 @@ unkernel/
 
 ## 9. iOS AArch64 适配方案
 
-**目标**是在应用内运行 Native Linux 和 kwemu，首版必须提供**可交互终端和来宾联网**。保留连续的 Guest 物理地址空间（Arena），允许同一份签名镜像在创建 VM 时选择 RAM 大小，并将 Linux 不再使用的完整宿主页归还给 iOS。以下设计仍需接入正式构建、运行库和内核补丁。
+**目标**是在应用内运行 Native Linux 和 kwemu，首版必须提供**可交互终端和来宾联网**。保留连续的 Guest 物理地址空间（Arena），允许同一份签名镜像在创建 VM 时选择 RAM 大小，并将 Linux 不再使用的完整宿主页归还给 iOS。内核补丁与签名打包已接入，运行库和应用接入见下文。
 
 **应用标识与真机迭代。** 原型验证、日常开发和正式应用统一使用 Bundle ID `io.vproxy.unkernel`，显示名称为 `unkernel`。真机始终覆盖安装，测试结束后保留应用，不另建测试 ID、不卸载。首次联网由用户授权，后续自动化不依赖用户在场。测试数据盘与用户数据盘分开存放。
 
@@ -607,7 +609,7 @@ GPA 0                 镜像末尾                 memory_bytes       capacity �
 
 Linux 将页面放回伙伴分配器后，宿主仍可能保留其物理内存。采用 **Linux 隔离并报告空闲块，宿主同步原址重映射** 的方式，保持 GPA 和宿主虚拟地址不变。
 
-**启动配置。** 构建内核时通过 `CONFIG_PAGE_REPORTING` 编入空闲页报告支持。创建 VM 时，宿主通过 [`uk_boot_info`](include/uk_runtime_abi.h) 中拟新增的 `UK_BOOT_FLAG_PAGE_REPORTING` 配置位决定是否启用回收。iOS 默认开启，Windows、Linux 和 macOS 默认关闭。加载时通过 `UK_RUNTIME_ABI_VERSION` 校验接口兼容性，内核无需发送 yield 请求探测宿主。
+**启动配置。** 构建内核时通过 `CONFIG_PAGE_REPORTING` 编入空闲页报告支持。创建 VM 时，宿主通过 [`uk_boot_info`](include/uk_runtime_abi.h) 中的 `UK_BOOT_FLAG_PAGE_REPORTING` 配置位决定是否启用回收。iOS 默认开启，Windows、Linux 和 macOS 默认关闭。加载时通过 `UK_RUNTIME_ABI_VERSION` 校验接口兼容性，内核无需发送 yield 请求探测宿主。
 
 1. **内核报告。** 仅当内核已编入报告支持且宿主设置了启动配置位时，内核才调用 `page_reporting_register()`。来宾页为 4 KiB、宿主页为 16 KiB 时，最小报告阶数取 `order = 2`。按实际页大小验证这一条件，只接受覆盖完整宿主页的空闲块。
 2. **跨层传递。** Linux 在回调期间隔离这些空闲块。将散列表转为有数量上限的 `(gpa, length)` 数组，通过内部 yield 请求传递数组 GPA 和条目数。[Runtime](native/runtime/vm.c) 的主、从 vCPU 路径使用同一处理函数。
@@ -661,7 +663,7 @@ Linux 将页面放回伙伴分配器后，宿主仍可能保留其物理内存�
 
 ### 9.5 iOS 正式接入里程碑（I0 → I5）
 
-首版按每份签名内核映射同时运行一个 VM 设计。以下阶段均待验收。第 9.4 节的原型数据用于对照，验收使用仓库中的正式构建、内核补丁和 Runtime。真机验收统一使用开发签名，每次测试记录机型、系统版本、镜像哈希及 VM 配置。正常关机用例须同时取得应用启动标记、预期的 Linux 测试结果、完好的栈 Canary 和 `halt=0`，任一缺失即判失败。
+首版按每份签名内核映射同时运行一个 VM 设计。以下阶段按顺序验收。第 9.4 节的原型数据用于对照，验收使用仓库中的正式构建、内核补丁和 Runtime。真机验收统一使用开发签名，每次测试记录机型、系统版本、镜像哈希及 VM 配置。正常关机用例须同时取得应用启动标记、预期的 Linux 测试结果、完好的栈 Canary 和 `halt=0`，任一缺失即判失败。
 
 #### I0 · 内核构建、启动配置与签名打包
 

@@ -4,27 +4,28 @@ Date: Thu, 17 Dec 2026 19:04:54 +0000
 Subject: [PATCH] wasm: support native AArch64 UP and SMP kernels
 
 ---
- arch/wasm/Kconfig                |  2 +-
+ arch/wasm/Kconfig                |  3 +-
  arch/wasm/Makefile               |  6 ++-
- arch/wasm/include/asm/current.h  |  4 ++
- arch/wasm/include/asm/irqflags.h |  4 ++
+ arch/wasm/include/asm/current.h  |  8 ++-
+ arch/wasm/include/asm/irqflags.h |  8 ++-
  arch/wasm/kernel/Makefile        |  2 +-
  arch/wasm/kernel/irq.c           |  4 +-
- arch/wasm/kernel/native.c        | 10 +++++
+ arch/wasm/kernel/native.c        | 65 +++++++++++++++++++++++--
  arch/wasm/kernel/native.lds.h    |  4 +-
- arch/wasm/kernel/switch-arm64.S  | 77 ++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/switch-arm64.S  | 83 ++++++++++++++++++++++++++++++++
  scripts/Makefile.clang           |  2 +-
- 10 files changed, 108 insertions(+), 7 deletions(-)
+ 10 files changed, 173 insertions(+), 12 deletions(-)
  create mode 100644 arch/wasm/kernel/switch-arm64.S
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -56,7 +56,7 @@ config MMU
+@@ -56,7 +56,8 @@ config MMU
  
  # KW_NATIVE also selects the compiler target before Kconfig runs.
  config KW_NATIVE
 -	def_bool "$(KW_NATIVE)" = "x86_64"
++	select PAGE_REPORTING
 +	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
  
  # One instance of the kernel module per CPU, each on its own host thread
@@ -48,33 +49,45 @@ diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
 diff --git a/arch/wasm/include/asm/current.h b/arch/wasm/include/asm/current.h
 --- a/arch/wasm/include/asm/current.h
 +++ b/arch/wasm/include/asm/current.h
-@@ -17,7 +17,11 @@ static __always_inline struct task_struct *get_current(void)
+@@ -15,10 +15,16 @@ struct task_struct;
+ #ifdef CONFIG_SMP
+ static __always_inline struct task_struct *get_current(void)
  {
++	extern unsigned long uk_phys_base;
  	unsigned long sp;
  
 +#ifdef __aarch64__
 +	__asm__ volatile("mov %0, sp" : "=r"(sp));
 +#else
  	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+-	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
 +#endif
- 	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
++	sp = uk_phys_base + ((sp - uk_phys_base) & ~(THREAD_SIZE - 1UL));
++	return *(struct task_struct **)(sp + 8);
  }
  #else
+ extern struct task_struct *uk_boot_cpu;
 diff --git a/arch/wasm/include/asm/irqflags.h b/arch/wasm/include/asm/irqflags.h
 --- a/arch/wasm/include/asm/irqflags.h
 +++ b/arch/wasm/include/asm/irqflags.h
-@@ -44,7 +44,11 @@ static __always_inline unsigned int uk_raw_cpu(void)
+@@ -42,10 +42,16 @@ extern struct uk_cpu_irq_state uk_cpu_irqs[];
+ 
+ static __always_inline unsigned int uk_raw_cpu(void)
  {
++	extern unsigned long uk_phys_base;
  	unsigned long sp;
  
 +#ifdef __aarch64__
 +	__asm__ volatile("mov %0, sp" : "=r"(sp));
 +#else
  	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+-	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
 +#endif
- 	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
++	sp = uk_phys_base + ((sp - uk_phys_base) & ~((1UL << 16) - 1UL));
++	return *(unsigned int *)(sp + 24);
  }
  
+ #define arch_local_save_flags arch_local_save_flags
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
@@ -104,7 +117,28 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
 --- a/arch/wasm/kernel/native.c
 +++ b/arch/wasm/kernel/native.c
-@@ -27,7 +27,11 @@ static const struct {
+@@ -5,6 +5,7 @@
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+ #include <linux/random.h>
++#include <linux/page_reporting.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/preempt.h>
+ #include <linux/smp.h>
+@@ -17,6 +18,12 @@
+ #include <asm/wasm.h>
+ #include <uk_runtime_abi.h>
+ 
++#ifdef __aarch64__
++#define UK_BASE_ALIGN SZ_16K
++#else
++#define UK_BASE_ALIGN THREAD_SIZE
++#endif
++
+ static const struct {
+ 	u32 namesz, descsz, type;
+ 	char name[12];
+@@ -27,8 +34,14 @@ static const struct {
  	{
  		UK_RUNTIME_ABI_VERSION,
  		UK_DEVICE_ABI_VERSION,
@@ -112,11 +146,24 @@ diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
 +		UK_ARCH_AARCH64,
 +#else
  		UK_ARCH_X86_64,
+-		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
 +#endif
- 		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
++		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
++		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
++		(UK_BASE_ALIGN < THREAD_SIZE ? UK_IMG_FLAG_REL_STACK : 0),
  		THREAD_SIZE,
  	}
-@@ -67,8 +71,14 @@ void uk_prepare_stack(struct task_struct *p)
+ };
+@@ -51,7 +64,7 @@ static void stack_header(struct task_struct *p)
+ {
+ 	unsigned long *base = task_stack_page(p);
+ 
+-	BUG_ON(!IS_ALIGNED((unsigned long)base, THREAD_SIZE));
++	BUG_ON(!IS_ALIGNED((unsigned long)base - uk_phys_base, THREAD_SIZE));
+ 	/* Word zero belongs to STACK_END_MAGIC. */
+ 	base[1] = (unsigned long)p;
+ 	base[2] = UK_CANARY;
+@@ -67,8 +80,14 @@ void uk_prepare_stack(struct task_struct *p)
  	stack_header(p);
  	memset(base + 4, 0xa5, (char *)sp - (char *)(base + 4));
  	*--sp = (unsigned long)ret_from_fork_asm;
@@ -131,6 +178,62 @@ diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
  	p->thread.sp = (unsigned long)sp;
  }
  
+@@ -93,6 +112,46 @@ static inline s64 host(u32 kind, u64 a0, u64 a1)
+ 	return host3(kind, a0, a1, 0);
+ }
+ 
++#ifdef CONFIG_PAGE_REPORTING
++/* The allocator keeps the blocks isolated only until this yield returns. */
++static int uk_report_free(struct page_reporting_dev_info *dev,
++			  struct scatterlist *sgl, unsigned int nents)
++{
++	struct uk_free_range vec[UK_REPORT_MAX];
++	struct scatterlist *sg;
++	unsigned int i;
++
++	if (!nents || nents > ARRAY_SIZE(vec))
++		return -EINVAL;
++	for_each_sg(sgl, sg, nents, i) {
++		vec[i].gpa = page_to_phys(sg_page(sg)) + sg->offset;
++		vec[i].bytes = sg->length;
++		if (!IS_ALIGNED(vec[i].gpa | vec[i].bytes, boot.host_page_size))
++			return -EINVAL;
++	}
++	return host(UK_YIELD_REPORT_FREE,
++		    uk_ptr_to_gpa(vec, nents * sizeof(*vec)), nents);
++}
++
++static struct page_reporting_dev_info uk_reporter = {
++	.report = uk_report_free,
++	.capacity = UK_REPORT_MAX,
++};
++
++static int __init uk_report_init(void)
++{
++	if (!(boot.flags & UK_BOOT_FLAG_PAGE_REPORTING))
++		return 0;
++	if (!is_power_of_2(boot.host_page_size) ||
++	    boot.host_page_size < PAGE_SIZE || boot.host_page_size > THREAD_SIZE ||
++	    !IS_ALIGNED(uk_phys_base, boot.host_page_size))
++		return -EINVAL;
++	uk_reporter.order = get_order(boot.host_page_size);
++	return page_reporting_register(&uk_reporter);
++}
++late_initcall(uk_report_init);
++#endif
++
+ #ifdef CONFIG_SMP
+ static long uk_host_device_cpu0(void *arg)
+ {
+@@ -164,7 +223,7 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
+ #else
+ 	    boot.nr_cpus != 1 ||
+ #endif
+-	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, THREAD_SIZE))
++	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
+ 		wasm_halt(1);
+ 
+ 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
 diff --git a/arch/wasm/kernel/native.lds.h b/arch/wasm/kernel/native.lds.h
 --- a/arch/wasm/kernel/native.lds.h
 +++ b/arch/wasm/kernel/native.lds.h
@@ -156,7 +259,7 @@ diff --git a/arch/wasm/kernel/switch-arm64.S b/arch/wasm/kernel/switch-arm64.S
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/switch-arm64.S
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,83 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Copyright (C) 2026 unkernel contributors */
 +#include <asm/asm-offsets.h>
@@ -203,9 +306,15 @@ new file mode 100644
 +	ldr	x3, [x1, #TASK_SP]
 +#ifdef CONFIG_SMP
 +	/* Tasks migrate. Carry this CPU's id to the incoming stack. */
++	adrp	x5, uk_phys_base
++	ldr	x5, [x5, :lo12:uk_phys_base]
++	sub	x2, x2, x5
 +	and	x2, x2, #-_THREAD_SIZE
++	add	x2, x2, x5
 +	ldr	w4, [x2, #24]
-+	and	x2, x3, #-_THREAD_SIZE
++	sub	x2, x3, x5
++	and	x2, x2, #-_THREAD_SIZE
++	add	x2, x2, x5
 +	str	w4, [x2, #24]
 +#else
 +	adrp	x2, uk_boot_cpu

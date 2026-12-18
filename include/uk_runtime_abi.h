@@ -11,7 +11,7 @@
 
 #include "uk_device_req.h"
 
-#define UK_RUNTIME_ABI_VERSION 1U
+#define UK_RUNTIME_ABI_VERSION 2U
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -21,13 +21,24 @@
 #define UK_IMG_FLAG_SMP        (1U << 0)
 #define UK_IMG_FLAG_DEBUG      (1U << 1)
 
+#define UK_IMG_FLAG_REL_STACK  (1U << 2)
+#define UK_IMG_FLAG_PAGE_REPORTING (1U << 3)
+
+#define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)
+#define UK_REPORT_MAX 32U
+
+struct uk_free_range {
+    uint64_t gpa;
+    uint64_t bytes;
+};
+
 /* Embedded in vmlinux.elf .note.unkernel (PT_NOTE) for load-time validation */
 struct uk_image_info {
     uint32_t runtime_abi_version;
     uint32_t device_abi_version;
     uint32_t arch;            /* UK_ARCH_* */
     uint32_t flags;           /* UK_IMG_FLAG_* */
-    uint32_t thread_size;     /* e.g. 65536 (Arena alignment must be >= thread_size) */
+    uint32_t thread_size;     /* e.g. 65536 */
     uint32_t _reserved;
 };
 
@@ -49,6 +60,7 @@ enum uk_yield_kind {
     UK_YIELD_CPU_START  = 13, /* M5 SMP */
     UK_YIELD_FUTEX_WAIT = 14, /* M5 SMP */
     UK_YIELD_FUTEX_WAKE = 15, /* M5 SMP */
+    UK_YIELD_REPORT_FREE = 16, /* a0: uk_free_range[] GPA, a1: count, synchronous */
 };
 
 struct uk_kernel_reg {
@@ -98,14 +110,15 @@ struct uk_boot_info {
     uint32_t runtime_abi_version;
     uint32_t struct_size;
     uint32_t nr_cpus;
-    uint32_t _pad;
-    uint64_t arena_base;          /* Scheme B uk_phys_base (>= max(64 KiB, thread_size) aligned) */
+    uint32_t flags;              /* UK_BOOT_FLAG_* */
+    uint64_t arena_base;          /* uk_phys_base, thread-aligned unless REL_STACK */
     uint64_t ram_size;
     uint64_t initrd_gpa;          /* 0 if no initrd */
     uint64_t initrd_size;
     uint64_t cmdline_gpa;         /* NUL-terminated command line GPA (0 if none) */
     uint64_t host_vcpu;           /* Opaque CPU 0 handle returned verbatim to yield_entry */
+    uint64_t host_page_size;     /* bytes, required when reporting */
     uint64_t yield_entry;         /* uk_yield_fn_t (SysV x64 / AAPCS64 callable) */
 };
 
-UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 72, "uk_boot_info must be 72 bytes");
+UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 80, "uk_boot_info must be 80 bytes");

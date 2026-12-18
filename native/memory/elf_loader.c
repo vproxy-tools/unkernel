@@ -619,6 +619,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     bi->initrd_size         = initrd_size;
     bi->cmdline_gpa         = cmdline_gpa;
     bi->host_vcpu           = (uint64_t)(uintptr_t)cpu0;
+    bi->host_page_size      = page;
     bi->yield_entry         = (uint64_t)(uintptr_t)&uk_arch_yield;
 
     out->arena             = arena;
