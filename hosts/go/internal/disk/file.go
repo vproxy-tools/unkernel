@@ -256,6 +256,10 @@ func unpackKwsparseGzip(srcPath, dstPath string) error {
 
 // --- Host controller for kwblk ---
 
+// Optional instrumentation runs on the worker while kwblk still owns the
+// request, immediately before publishing completion to Linux.
+var BeforeCompletion atomic.Pointer[func(*runtime.VM, uint64, uint64)]
+
 type segDesc struct {
 	gpa uint64
 	len uint64
@@ -268,6 +272,7 @@ type blkJob struct {
 	off    uint64
 	bytes  uint64
 	segs   []segDesc
+	views  []uintptr
 }
 
 type diskWorker struct {
@@ -283,6 +288,8 @@ type Stats struct {
 	BytesRead    uint64
 	BytesWritten uint64
 	AsyncCount   uint64
+	InFlight     uint64
+	Views        uint64
 }
 
 // Host bridges kwblk device calls to one or more BlockDevice backends with
@@ -303,6 +310,8 @@ type Host struct {
 	bytesRead    atomic.Uint64
 	bytesWritten atomic.Uint64
 	asyncCount   atomic.Uint64
+	inFlight     atomic.Uint64
+	views        atomic.Uint64
 }
 
 // NewHost attaches disks (index i -> /dev/wd('a'+i)) to vm and starts one FIFO worker per disk.
@@ -337,6 +346,7 @@ func (h *Host) Stats() Stats {
 		BytesRead:    h.bytesRead.Load(),
 		BytesWritten: h.bytesWritten.Load(),
 		AsyncCount:   h.asyncCount.Load(),
+		InFlight:     h.inFlight.Load(), Views: h.views.Load(),
 	}
 }
 
@@ -494,12 +504,34 @@ func (h *Host) submit(reqGPA uint64) int32 {
 		segs:   segs,
 	}
 
+	// Keep both the header and data live from enqueue until before publishing
+	// the completion. Segments already have their bounds checked above.
+	pin := func(addr, n uint64) bool {
+		view, err := h.vm.RetainBlock(addr, n)
+		if view != 0 {
+			job.views = append(job.views, view)
+			h.views.Add(1)
+		}
+		return err == nil
+	}
+	h.inFlight.Add(1)
+	if !pin(reqGPA, reqSegs) {
+		h.release(job)
+		return int32(abi.ErrnoEFAULT)
+	}
+	for _, seg := range segs {
+		if !pin(seg.gpa, seg.len) {
+			h.release(job)
+			return int32(abi.ErrnoEFAULT)
+		}
+	}
 	select {
 	case w.ch <- job:
 		h.asyncCount.Add(1)
 		return 1 // async completion via reap + IRQBlock
 	default:
 		// Fallback to synchronous completion if queue is saturated.
+		defer h.release(job)
 		return h.executeJob(w.dev, job)
 	}
 }
@@ -545,16 +577,29 @@ func (h *Host) executeJob(d BlockDevice, job blkJob) int32 {
 	}
 }
 
+func (h *Host) release(job blkJob) {
+	for _, handle := range job.views {
+		h.vm.ReleaseBlock(handle)
+		h.views.Add(^uint64(0))
+	}
+	h.inFlight.Add(^uint64(0))
+}
+
 func (h *Host) runWorker(w *diskWorker) {
 	defer h.wg.Done()
 	for job := range w.ch {
 		status := h.executeJob(w.dev, job)
+		if hook := BeforeCompletion.Load(); hook != nil && len(job.segs) > 0 {
+			(*hook)(h.vm, job.segs[0].gpa, job.segs[0].len)
+		}
 		if h.closed.Load() {
+			h.release(job)
 			continue
 		}
 		if stSlice, ok := h.vm.SliceRW(job.reqGPA+reqStatus, 4); ok {
 			binary.LittleEndian.PutUint32(stSlice, uint32(status))
 		}
+		h.release(job)
 		h.doneMu.Lock()
 		h.done = append(h.done, job.reqGPA)
 		h.doneMu.Unlock()

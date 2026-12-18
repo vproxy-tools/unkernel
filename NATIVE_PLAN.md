@@ -8,7 +8,7 @@
 >
 > **桌面 AArch64**　Apple Silicon 上由 OrbStack 的 Linux arm64 容器构建内核和 `base.cpio`。两端共用同一套 ELF，分别编译宿主动态库、Node.js 插件及 Go CLI。ELF 段按链接器最大页大小对齐，加载器按宿主页大小设置权限，来宾页保持 4 KiB。详见 [macOS 与 OrbStack](native/README.md#apple-silicon-and-orbstack)。
 >
-> **iOS AArch64 原型**　签名 Mach-O Framework、启动时选择内存大小及 Linux 空闲页回收已在独立实验中验证。签名打包已接入，SDK 尚未接入，见[第 9 节](#9-ios-aarch64-适配方案)。
+> **iOS AArch64**　[构建脚本](hosts/ios/build.sh) 打包签名内核和 Go Host。[Swift SDK](hosts/ios/SDK/) 与[示例应用](hosts/ios/App/) 支持 Alpine 终端和 IPv4 NAT，见[第 9 节](#9-ios-aarch64-适配方案)。
 
 ---
 
@@ -588,7 +588,7 @@ unkernel/
 1. **构建时转换格式。** 复用 AArch64 Native 内核构建，检查 ELF 架构、`.note.unkernel`、入口、加载段和重定位表。按 ELF 虚拟偏移布置 Mach-O，低地址预留镜像头和加载命令，代码放在只读可执行的 `__TEXT`，只读数据和可写数据放在不可执行的 `__DATA`，再用零填充区延伸至容量上限。`__LINKEDIT` 位于 Arena 之外。将生成的 Framework 嵌入应用并签名。
 2. **应用启动后先加载内核，再初始化 Go。** 应用包内的 `Kernel.framework` 和 `UKHost.framework` 均签名嵌入，均不作为启动依赖。应用串行调用 `dlopen`，先为内核取得完整的连续地址区间，成功后再加载 Host。通过 `_dyld_get_image_name` 匹配内核完整路径，用 `_dyld_get_image_header` 取得 Mach-O 头，遍历 `LC_SEGMENT_64` 校验各段的偏移、范围和权限。以映射后的镜像头作为 `arena_base`，用构建时记录的入口偏移定位内核。
 3. **避免依赖内核导出符号。** 上限恰为 4 GiB 时，`__LINKEDIT` 从偏移 `0x100000000` 开始。原型观察到使用 32 位镜像相对偏移的 dyld 导出查找路径会截断该偏移。使用镜像头和经校验的段布局即可定位内核，无需 `dlsym` 或链接到内核数据符号。
-4. **仅重定位数据。** 原型仅接受目标位于已装载数据区的 `R_AARCH64_RELATIVE`。校验后写入重定位结果，再用 `mprotect` 恢复只读区权限。运行时只执行随应用签名的内核代码，无需修改代码页或申请可写可执行映射。后续复用 [ELF 加载器](native/memory/elf_loader.c) 的启动参数、initramfs 和启动栈布局逻辑。
+4. **仅重定位数据。** 原型仅接受目标位于已装载数据区的 `R_AARCH64_RELATIVE`。校验后写入重定位结果，再用 `mprotect` 恢复只读区权限。运行时只执行随应用签名的内核代码，无需修改代码页或申请可写可执行映射。两种加载路径复用 [ELF 加载器](native/memory/elf_loader.c) 的启动参数、initramfs 和启动栈布局逻辑。
 
 ### 9.2 连续内存与实例生命周期
 
@@ -711,7 +711,7 @@ Linux 将页面放回伙伴分配器后，宿主仍可能保留其物理内存�
 
 - **应用接口。** Swift 通过薄 C 接口管理 VM 和 PTY 会话，使用不透明句柄和有界字节队列。启动、阻塞读写、等待和关机在后台执行，主线程负责界面。异步访问期间持有来宾页，无法保证生命周期时使用副本。
 - **交互终端。** 启动日志和故障诊断走 `hvc0`。日常操作使用 [`VM.OpenPTY`](hosts/go/unkernel.go) 经 `kwvsock` 连接来宾 `kwtty:1022`，将 [`Read / Write / Resize / Close`](hosts/go/internal/kwtty/kwtty.go) 接到支持 ANSI 转义序列和 UTF-8 的终端视图。`Exec` 用于自动化测试。终端在断网时仍须可用。
-- **来宾网络。** 默认启用 [`kwnet`](hosts/go/internal/netdev/netdev.go) 和 [gVisor IPv4 NAT](hosts/go/internal/netdev/nat/)，提供 DHCP、DNS 转发、TCP 和 UDP 出站，无需外部桥接服务器。显式传入 `Config.NAT`，默认禁止访问宿主回环地址，不自动监听入站端口。另在仅 IPv6 的宿主网络上验证 DNS 和出站连接，记录 IPv4 NAT 的适用范围。
+- **来宾网络。** 默认启用 [`kwnet`](hosts/go/internal/netdev/netdev.go) 和 [gVisor IPv4 NAT](hosts/go/internal/netdev/nat/)，提供 DHCP、DNS 转发、TCP 和 UDP 出站，无需外部桥接服务器。显式传入 `Config.NAT`，默认禁止访问宿主回环地址，不自动监听入站端口。NAT 使用 IPv4 地址和 tcp4/udp4 出站，依赖宿主的 IPv4 可达性。仅 IPv6 的宿主网络仍需单独验证 DNS 和出站连接。
 
 **验收标准**
 

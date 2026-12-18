@@ -66,6 +66,7 @@ uint32_t uk_unix_current_tid(void)
 #endif
 }
 
+#ifndef UK_IOS
 static void set_err(char *buf, size_t cap, const char *msg)
 {
     if (!buf || cap == 0)
@@ -75,20 +76,25 @@ static void set_err(char *buf, size_t cap, const char *msg)
 
 #define RESOLVE_SYM(dst, name) do { \
     dlerror(); \
-    void *sym = dlsym(h, name); \
+    void *sym = dlsym(h, #name); \
     const char *e = dlerror(); \
     if (!sym || e) { \
         if (err_buf && err_cap > 0) \
-            snprintf(err_buf, err_cap, "resolve %s: %s", name, e ? e : "not found"); \
+            snprintf(err_buf, err_cap, "resolve %s: %s", #name, e ? e : "not found"); \
         dlclose(h); \
         return -1; \
     } \
     memcpy(&(dst), &sym, sizeof(sym)); \
 } while (0)
 
+#else
+#define RESOLVE_SYM(dst, name) ((dst) = (name))
+#endif
+
 int uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err_cap)
 {
     memset(out, 0, sizeof(*out));
+#ifndef UK_IOS
     dlerror();
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -96,24 +102,26 @@ int uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err
         return -1;
     }
 
-    RESOLVE_SYM(out->p_create,                "uk_create");
-    RESOLVE_SYM(out->p_request_stop,          "uk_request_stop");
-    RESOLVE_SYM(out->p_destroy,               "uk_destroy");
-    RESOLVE_SYM(out->p_arena_retain,          "uk_arena_retain");
-    RESOLVE_SYM(out->p_arena_release,         "uk_arena_release");
-    RESOLVE_SYM(out->p_arena_retain_rw_slice, "uk_arena_retain_rw_slice");
-    RESOLVE_SYM(out->p_arena_release_handle,  "uk_arena_release_handle");
-    RESOLVE_SYM(out->p_irq_word_offset,       "uk_irq_word_offset");
-    RESOLVE_SYM(out->p_linux_banner,          "uk_linux_banner");
-    RESOLVE_SYM(out->p_resume_out,            "uk_resume_out");
-    RESOLVE_SYM(out->p_raise_irq_mask,        "uk_raise_irq_mask");
-    RESOLVE_SYM(out->p_atomic_load_u16,       "uk_atomic_load_u16");
-    RESOLVE_SYM(out->p_atomic_store_u16,      "uk_atomic_store_u16");
-    RESOLVE_SYM(out->p_atomic_load_u32,       "uk_atomic_load_u32");
-    RESOLVE_SYM(out->p_atomic_store_u32,      "uk_atomic_store_u32");
-    RESOLVE_SYM(out->p_atomic_and_u32,        "uk_atomic_and_u32");
-
     out->dl_handle = h;
+#endif
+
+    RESOLVE_SYM(out->p_create,                uk_create);
+    RESOLVE_SYM(out->p_request_stop,          uk_request_stop);
+    RESOLVE_SYM(out->p_destroy,               uk_destroy);
+    RESOLVE_SYM(out->p_arena_retain,          uk_arena_retain);
+    RESOLVE_SYM(out->p_arena_release,         uk_arena_release);
+    RESOLVE_SYM(out->p_arena_retain_rw_slice, uk_arena_retain_rw_slice);
+    RESOLVE_SYM(out->p_arena_release_handle,  uk_arena_release_handle);
+    RESOLVE_SYM(out->p_irq_word_offset,       uk_irq_word_offset);
+    RESOLVE_SYM(out->p_linux_banner,          uk_linux_banner);
+    RESOLVE_SYM(out->p_resume_out,            uk_resume_out);
+    RESOLVE_SYM(out->p_raise_irq_mask,        uk_raise_irq_mask);
+    RESOLVE_SYM(out->p_atomic_load_u16,       uk_atomic_load_u16);
+    RESOLVE_SYM(out->p_atomic_store_u16,      uk_atomic_store_u16);
+    RESOLVE_SYM(out->p_atomic_load_u32,       uk_atomic_load_u32);
+    RESOLVE_SYM(out->p_atomic_store_u32,      uk_atomic_store_u32);
+    RESOLVE_SYM(out->p_atomic_and_u32,        uk_atomic_and_u32);
+
     return 0;
 }
 

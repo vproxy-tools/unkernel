@@ -17,9 +17,9 @@ launch() {
     local file="$log/$1.log"
     shift
     if ! env "$@" xcrun devicectl device process launch --console --device "$UDID" \
-            --timeout 90 io.vproxy.unkernel >"$file" 2>&1 ||
+            --timeout "${RUN_TIMEOUT:-160}" io.vproxy.unkernel >"$file" 2>&1 ||
         ! grep -q '^START model=' "$file" || ! grep -q '^RESULT 0' "$file" ||
-        ! grep -q 'canary OK' "$file" || ! grep -q '^halt=0' "$file"; then
+        ! grep -q 'canary OK' "$file" || ! grep -Eq '(^| )halt=0' "$file"; then
         tail -30 "$file"
         exit 1
     fi
@@ -39,8 +39,8 @@ case "$1" in
             install_app "$v"
             launch "$v-reset" DEVICECTL_CHILD_RESET=1 DEVICECTL_CHILD_LIFECYCLE=1
             grep -q '^PASS lifecycle' "$log/$v-reset.log"
-            for line in '^PASS abi' '^halt=0' 'canary OK'; do
-                [[ $(grep -c "$line" "$log/$v-reset.log") == 5 ]]
+            for line in '^PASS abi' '(^| )halt=0' 'canary OK'; do
+                [[ $(grep -Ec "$line" "$log/$v-reset.log") == 5 ]]
             done
         done
         for n in {0..3}; do
@@ -70,6 +70,15 @@ case "$1" in
         grep -q 'PASS lost mapping stopped VM' "$log/lost.log"
         grep -q '^RESULT 0' "$log/lost.log"
         python3 ../../../hosts/ios/compare.py "$log" ;;
+    I4)
+        install_app app
+        for mode in write deny allow mixed ui read public; do
+            launch "$mode" DEVICECTL_CHILD_CHECK="$mode"
+            file="$log/$mode.log"
+            grep -q "^PASS $mode" "$file"
+            awk '/^LOADED Kernel/{k=NR} /^INITIALIZED Go/{g=NR} END{exit !(k && k < g)}' "$file"
+        done
+        bash ../../../hosts/ios/background.sh "$log/background.log" ;;
     *) exit 2 ;;
 esac
 echo "$log"

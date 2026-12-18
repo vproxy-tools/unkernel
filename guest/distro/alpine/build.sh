@@ -78,7 +78,15 @@ echo 'hvc0' >> "$stage/etc/securetty"
 ALPINE_EXTRA_PACKAGES="${ALPINE_EXTRA_PACKAGES-iproute2 iproute2-tc bridge-utils net-tools ethtool tcpdump iptables iptables-legacy nftables ipset conntrack-tools ipvsadm wireguard-tools-wg ndisc6 bind-tools iputils-ping iputils-arping netcat-openbsd socat busybox-extras curl wget openssl ca-certificates lsof strace vim python3 git zip tar procps-ng nginx openssh}"
 gen=alpine-apkgen
 pkg_owners=()
-if [ ! -f "$base_bundle" ] || ! command -v node >/dev/null; then
+apk_kernel="$base_bundle"
+apk_boot=()
+if [ -n "${KW_ALPINE_NATIVE:-}" ]; then
+	apk_kernel="$KW_ALPINE_NATIVE/vmlinux.elf"
+	apk_boot=(--initrd "$KW_ALPINE_NATIVE/base.cpio")
+	test -s "$apk_kernel" && test -s "$KW_ALPINE_NATIVE/base.cpio" && command -v node >/dev/null ||
+		{ echo "alpine: native package install requires Node, vmlinux.elf and base.cpio" >&2; exit 1; }
+fi
+if [ ! -f "$apk_kernel" ] || ! command -v node >/dev/null; then
 	echo "alpine: WARNING: no $base_bundle (kernel/build.sh base) or no node: no doas, no sudo," \
 		"so no user: every session is root's" >&2
 else
@@ -101,11 +109,15 @@ else
 			awk '\$2 == \"00000000\" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null && [ -s /etc/resolv.conf ] && break
 			sleep 0.5
 		done"
+		# Use an optional build mirror only for this transaction.
+		mirror="${ALPINE_BUILD_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+		[[ "$mirror" =~ ^https://[a-zA-Z0-9./_-]+$ ]] || exit 1
 		vm_apk_cmd="/etc/kw-apk-enable
-		apk add --no-cache /kw-apks/*.apk $ALPINE_EXTRA_PACKAGES
+		sed 's|https://dl-cdn.alpinelinux.org/alpine|${mirror%/}|g' /etc/apk/repositories >/tmp/build-repositories
+		apk add --repositories-file /tmp/build-repositories --no-cache /kw-apks/*.apk $ALPINE_EXTRA_PACKAGES
 		rm -rf /var/cache/apk/* /tmp/apk-*"
 	fi
-	node "$guest/tools/vm-run.ts" "$base_bundle" "$distro_out/$gen.erofs" "${vm_args[@]}" \
+	node "$guest/tools/vm-run.ts" "$apk_kernel" "$distro_out/$gen.erofs" "${apk_boot[@]}" "${vm_args[@]}" \
 		--get /tmp/kw-pkgs.tar="$distro_out/$gen.pkgs.tar" --get /tmp/kw-gone="$distro_out/$gen.gone" "
 		set -e
 		BB=/run/kw-lower/bin/busybox

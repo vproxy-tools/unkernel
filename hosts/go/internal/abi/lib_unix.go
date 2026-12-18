@@ -7,6 +7,7 @@ package abi
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../../../include
+#cgo ios CFLAGS: -DUK_IOS
 #cgo linux LDFLAGS: -ldl
 #include <stdlib.h>
 #include "bridge_unix.h"
@@ -89,7 +90,9 @@ func FindDefaultDLL() string {
 
 // Load loads libunkernel.so/.dylib and keeps it resident for the process lifetime.
 func Load(dllPath string) (*Library, error) {
-	if dllPath == "" {
+	if runtime.GOOS == "ios" {
+		dllPath = "static"
+	} else if dllPath == "" {
 		dllPath = FindDefaultDLL()
 	}
 	if abs, err := filepath.Abs(dllPath); err == nil {

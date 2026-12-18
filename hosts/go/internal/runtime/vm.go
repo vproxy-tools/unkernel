@@ -313,6 +313,34 @@ func (vm *VM) SliceRW(gpa, length uint64) ([]byte, bool) {
 	return vm.arena[gpa : gpa+length], true
 }
 
+// RetainBlock holds the writable portion of a live kwblk request against
+// host remapping. Linux owns the allocation until the completion is reaped.
+func (vm *VM) RetainBlock(gpa, length uint64) (uintptr, error) {
+	if runtime.GOOS != "ios" || length == 0 {
+		return 0, nil
+	}
+	if gpa > vm.arenaSize || length > vm.arenaSize-gpa {
+		return 0, errors.New("block view outside guest RAM")
+	}
+	if gpa+length <= vm.arenaRWStart {
+		return 0, nil
+	}
+	if gpa < vm.arenaRWStart {
+		length -= vm.arenaRWStart - gpa
+		gpa = vm.arenaRWStart
+	}
+	_, h, err := vm.lib.ArenaRetainRWSlice(vm.handle, gpa, length)
+	return h, err
+}
+
+func (vm *VM) RetainView(gpa, length uint64) ([]byte, uintptr, error) {
+	return vm.lib.ArenaRetainRWSlice(vm.handle, gpa, length)
+}
+
+func (vm *VM) ReleaseBlock(h uintptr) {
+	vm.lib.ArenaReleaseHandle(h)
+}
+
 // CopyFromGuest safely copies [gpa..gpa+length) out of the guest Arena.
 func (vm *VM) CopyFromGuest(gpa, length uint64) ([]byte, bool) {
 	src, ok := vm.SliceRO(gpa, length)

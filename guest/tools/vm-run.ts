@@ -5,7 +5,7 @@
 // source) and run a shell script in it: for build steps that need the
 // image's own programs (distro/debian/build.sh: apt's source cache).
 //
-//   node vm-run.ts KERNEL IMAGE [--mem MiB] [--net] [--shm] [--append ARGS] [--data FILE]
+//   node vm-run.ts KERNEL IMAGE [--initrd CPIO] [--mem MiB] [--net] [--shm] [--append ARGS] [--data FILE]
 //                  [--timeout s] [--shell PROGRAM] [--get GUESTFILE=HOSTFILE]... [--trace FILE] SCRIPT
 //
 // SCRIPT runs as `sh -c SCRIPT` (or PROGRAM -c SCRIPT) as root through the
@@ -30,10 +30,12 @@ import { bundledBoot, createKernel, directBackend, FileDisk, NetStack, type Bloc
 const args = process.argv.slice(2);
 const pos: string[] = [];
 const gets: Array<[string, string]> = [];
+let initrd: string | undefined;
 let mem = 512, net = false, shm = false, append = "", data: string | undefined, timeout = 600, shell = "sh", trace: string | undefined;
 while (args.length) {
 	const a = args.shift()!;
-	if (a === "--mem") mem = Number(args.shift());
+	if (a === "--initrd") initrd = args.shift();
+	else if (a === "--mem") mem = Number(args.shift());
 	else if (a === "--net") net = true;
 	else if (a === "--shm") shm = true;
 	else if (a === "--append") append = args.shift()!;
@@ -53,7 +55,8 @@ if (pos.length !== 3) {
 }
 const [kernel, image, script] = pos as [string, string, string];
 
-const module = await WebAssembly.compile(readFileSync(kernel));
+// A native ELF needs a separate initramfs and has no bundled command line.
+const module = initrd ? undefined : await WebAssembly.compile(readFileSync(kernel));
 let reads: string[] | null = null, distro: string | BlockDevice = image;
 if (trace) {
 	const file = new FileDisk(image, { readOnly: true });
@@ -83,8 +86,9 @@ const onOutput = (b: Uint8Array) => {
 	if (/[#$⇒] $/.test(tail.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?!]*[A-Za-z]/g, ""))) prompted();
 };
 const vm = await createKernel({
-	kernel: module, memoryMiB: mem, distro, log: () => {}, onOutput, shm,
-	...(append ? { cmdline: `${bundledBoot(module).cmdline} ${append}` } : {}),
+	...(module ? { kernel: module, ...(append ? { cmdline: `${bundledBoot(module).cmdline} ${append}` } : {}) }
+		: { native: true, kernel, initrd, cmdline: `console=hvc0 rdinit=/init ${append}`.trimEnd() }),
+	memoryMiB: mem, distro, log: () => {}, onOutput, shm,
 	// A traced boot is a boot as the page and the CLI make it: with a console size, the
 	// login shell also reads the kernel console's terminfo entry (linux).
 	...(trace ? { consoleSize: { cols: 120, rows: 30 } } : {}),

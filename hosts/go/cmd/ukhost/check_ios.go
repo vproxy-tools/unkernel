@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 unkernel contributors
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	uk "unkernel-host"
+	"unkernel-host/internal/disk"
+	"unkernel-host/internal/netdev/nat"
+	"unkernel-host/internal/runtime"
+)
+
+// Drop guest traffic without changing the phone's network settings.
+type testLink struct {
+	*nat.Device
+	offline atomic.Bool
+}
+
+func (l *testLink) Send(frame []byte) {
+	if !l.offline.Load() {
+		l.Device.Send(frame)
+	}
+}
+
+type shell struct {
+	*uk.PTYSession
+	data chan string
+	rest string
+	ctx  context.Context
+}
+
+func openShell(ctx context.Context, vm *uk.VM) (*shell, error) {
+	s, err := vm.OpenPTY(ctx, uk.PTYOptions{Term: "xterm-256color", Rows: 24, Cols: 80})
+	if err != nil {
+		return nil, err
+	}
+	sh := &shell{s, make(chan string, 16), "", ctx}
+	go func() {
+		defer close(sh.data)
+		buf := make([]byte, 4096)
+		for {
+			n, err := s.Read(buf)
+			if n > 0 {
+				select {
+				case sh.data <- string(buf[:n]):
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return sh, nil
+}
+
+func (sh *shell) command(cmd string, markers ...string) error {
+	if n, err := sh.Write([]byte(cmd)); err != nil || n != len(cmd) {
+		return fmt.Errorf("PTY write %d: %v", n, err)
+	}
+	timer := time.NewTimer(35 * time.Second)
+	defer timer.Stop()
+	for _, m := range markers {
+		for !strings.Contains(sh.rest, m) {
+			select {
+			case s, ok := <-sh.data:
+				if !ok {
+					return fmt.Errorf("PTY closed before %q", m)
+				}
+				fmt.Printf("PTY %q\n", s)
+				sh.rest += s
+				if len(sh.rest) > 65536 {
+					return fmt.Errorf("PTY output limit")
+				}
+			case <-timer.C:
+				return fmt.Errorf("PTY timeout waiting for %q", m)
+			case <-sh.ctx.Done():
+				return sh.ctx.Err()
+			}
+		}
+		sh.rest = strings.SplitN(sh.rest, m, 2)[1]
+	}
+	return nil
+}
+
+func run(ctx context.Context, vm *uk.VM, cmd string, markers ...string) error {
+	r, err := vm.Exec(ctx, "sh", []string{"-c", cmd}, uk.ExecOptions{User: "root"})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("EXEC %s rc=%d out=%q err=%q\n", cmd, r.ExitCode, r.Stdout, r.Stderr)
+	if r.ExitCode != 0 {
+		return fmt.Errorf("guest command exited %d", r.ExitCode)
+	}
+	for _, m := range markers {
+		if !strings.Contains(string(r.Stdout), m) {
+			return fmt.Errorf("missing %q", m)
+		}
+	}
+	return nil
+}
+
+func check(cfg uk.Config, mode string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
+	defer cancel()
+	fmt.Printf("VM ram=%d cpus=%d mode=%s\n", cfg.MemoryMiB, cfg.CPUs, mode)
+	var link *testLink
+	if mode == "public" || mode == "allow" || mode == "deny" {
+		opts := *cfg.NAT
+		opts.AllowHostLoopback = mode == "allow"
+		dev, err := nat.New(opts)
+		if err != nil {
+			return err
+		}
+		link = &testLink{Device: dev}
+		cfg.NetDevice = link
+		defer func() { fmt.Println("NAT", link.Stats()) }()
+	}
+	vm, err := uk.Start(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer vm.Close()
+	s, err := openShell(ctx, vm)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err = s.command("echo TERM=$TERM; stty size; tty; printf '%s%s\\n' 中 文\n", "TERM=xterm-256color", "24 80", "/dev/pts/", "中文"); err != nil {
+		return err
+	}
+	if err = s.Resize(43, 132); err != nil {
+		return err
+	}
+	if err = s.command("stty size; echo start''ing; sleep 30\n", "43 132", "starting"); err != nil {
+		return err
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err = s.command("\x03"); err != nil {
+		return err
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err = s.command("echo INT=$?\n", "INT=130"); err != nil {
+		return err
+	}
+	if err = s.Close(); err != nil {
+		return err
+	}
+	s, err = openShell(ctx, vm)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err = s.command("echo re''opened\n", "reopened"); err != nil {
+		return err
+	}
+	fmt.Println("PASS PTY")
+	if mode == "write" {
+		if err = run(ctx, vm, "echo ios-persistent >/data/ios-check && sync"); err != nil {
+			return err
+		}
+	} else {
+		if err = run(ctx, vm, "cat /data/ios-check", "ios-persistent"); err != nil {
+			return err
+		}
+	}
+	if err = run(ctx, vm, "ip -4 addr show eth0; ip route; cat /etc/resolv.conf", "10.0.2.15/24", "default via 10.0.2.2", "10.0.2.3"); err != nil {
+		return err
+	}
+	if mode == "allow" || mode == "deny" {
+		if err = controlled(ctx, vm, link, mode == "allow"); err != nil {
+			return err
+		}
+	}
+	if mode == "public" {
+		if err = internet(ctx, vm, s, link); err != nil {
+			return err
+		}
+	}
+	var held, corrupt atomic.Uint64
+	if mode == "mixed" {
+		hook := func(rt *runtime.VM, gpa, length uint64) {
+			view, handle, err := rt.RetainView(gpa, length)
+			if err != nil {
+				corrupt.Add(1)
+				return
+			}
+			defer rt.ReleaseBlock(handle)
+			before := crc32.ChecksumIEEE(view)
+			if held.Add(1) == 1 {
+				time.Sleep(3 * time.Second)
+			} else {
+				time.Sleep(8 * time.Millisecond)
+			}
+			if before != crc32.ChecksumIEEE(view) {
+				corrupt.Add(1)
+			}
+		}
+		disk.BeforeCompletion.Store(&hook)
+		defer disk.BeforeCompletion.Store(nil)
+		// Keep real kwblk requests in flight while the buddy is reporting.
+		cmd := "set -e; /run/kw-lower/pressure scatter 1 & p=$!; " +
+			"dd if=/dev/urandom of=/data/mixed bs=64K count=32; cd /data; " +
+			"sha256sum mixed >sum; sync; for i in 1 2 3; do cp mixed other; sync; cmp mixed other; done; " +
+			"wait $p; sha256sum -c sum"
+		if err = run(ctx, vm, cmd, "MEMORY_OK", "mixed: OK"); err != nil {
+			return err
+		}
+		if err = s.command("while :; do dd if=/dev/zero of=$HOME/load bs=64K count=64 conv=fsync 2>/dev/null || break; done\n"); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(8 * time.Second)
+		for vm.BlockStats().Views == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if vm.BlockStats().Views == 0 {
+			return fmt.Errorf("no I/O view at shutdown")
+		}
+		fmt.Printf("STOP with I/O %+v\n", vm.BlockStats())
+	}
+	s.Close()
+	fmt.Println("PASS", mode)
+	err = shutdown(vm)
+	stats := vm.BlockStats()
+	fmt.Printf("IO %+v\n", stats)
+	if mode == "mixed" {
+		fmt.Println("DELAYED", held.Load(), "corrupt", corrupt.Load())
+		if held.Load() == 0 || corrupt.Load() != 0 {
+			return fmt.Errorf("delayed I/O check failed")
+		}
+	}
+	if stats.InFlight != 0 || stats.Views != 0 {
+		return fmt.Errorf("outstanding I/O")
+	}
+	return err
+}
+
+func controlled(ctx context.Context, vm *uk.VM, link *testLink, allow bool) error {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "TCP_OK") }))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	cmd := "wget -T 4 -qO- http://10.0.2.2:" + port + "/"
+	if !allow {
+		if err := run(ctx, vm, "! "+cmd); err != nil {
+			return err
+		}
+		if link.Stats().BlockedLoopback == 0 {
+			return fmt.Errorf("no blocked loopback request")
+		}
+		return nil
+	}
+	if err := run(ctx, vm, cmd, "TCP_OK"); err != nil {
+		return err
+	}
+	u, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer u.Close()
+	go func() {
+		b := make([]byte, 128)
+		n, a, err := u.ReadFrom(b)
+		if err == nil {
+			u.WriteTo(b[:n], a)
+		}
+	}()
+	_, port, _ = net.SplitHostPort(u.LocalAddr().String())
+	return run(ctx, vm, "echo UDP_OK | nc -u -w 2 10.0.2.2 "+port+"; true", "UDP_OK")
+}
+
+func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {
+	host := http.Client{Timeout: 15 * time.Second}
+	res, err := host.Get("https://example.com/")
+	if err != nil {
+		return fmt.Errorf("host HTTPS: %w", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 65536))
+	if err != nil || res.StatusCode != 200 || !strings.Contains(string(body), "Example Domain") {
+		return fmt.Errorf("host response %v: %v", res.Status, err)
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256(body))
+	fmt.Println("HOST HTTPS", sum)
+	if err = run(ctx, vm, "timeout 10 nslookup -type=A example.com 10.0.2.3", "example.com"); err != nil {
+		return err
+	}
+	if err = run(ctx, vm, "timeout 10 nc -w 5 example.com 443 </dev/null"); err != nil {
+		return err
+	}
+	download := "timeout 25 wget -T 12 -O /tmp/check https://example.com/ && sha256sum /tmp/check\n"
+	if err = s.command(download, sum); err != nil {
+		return err
+	}
+	if err = run(ctx, vm, "timeout 50 apk update", "packages available"); err != nil {
+		return err
+	}
+	link.offline.Store(true)
+	if err = s.command("echo off''line; wget -T 30 -O- https://example.com/\n", "offline"); err != nil {
+		return err
+	}
+	time.Sleep(time.Second)
+	if err = s.command("\x03"); err != nil {
+		return err
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err = s.command("echo RC=$?; uname -m\n", "RC=130", "aarch64"); err != nil {
+		return err
+	}
+	link.offline.Store(false)
+	return s.command(download, sum)
+}
