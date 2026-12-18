@@ -15,6 +15,7 @@
 static uk_rwlock_t g_arena_lock = UK_RWLOCK_INIT;
 static uk_arena_t *g_arena_head = NULL;
 
+#ifndef UK_IOS
 static void arena_register(uk_arena_t *a)
 {
     uk_rwlock_wrlock(&g_arena_lock);
@@ -22,6 +23,8 @@ static void arena_register(uk_arena_t *a)
     g_arena_head = a;
     uk_rwlock_wrunlock(&g_arena_lock);
 }
+
+#endif
 
 static void arena_unregister(uk_arena_t *a)
 {
@@ -37,6 +40,34 @@ static void arena_unregister(uk_arena_t *a)
     uk_rwlock_wrunlock(&g_arena_lock);
 }
 
+#ifdef UK_IOS
+uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
+                            char *err, uint64_t err_cap)
+{
+    uk_arena_t *a = calloc(1, sizeof(*a));
+    if (!a) {
+        uk_set_err(err, err_cap, "out of memory borrowing arena");
+        return NULL;
+    }
+    a->base = base;
+    a->size = size;
+    a->rw_start = rw;
+    a->alignment = getpagesize();
+    a->refcnt = 1;
+    static int used;
+    uk_rwlock_wrlock(&g_arena_lock);
+    if (used) {
+        uk_rwlock_wrunlock(&g_arena_lock);
+        free(a);
+        uk_set_err(err, err_cap, "kernel mapping busy");
+        return NULL;
+    }
+    used = 1;
+    g_arena_head = a;
+    uk_rwlock_wrunlock(&g_arena_lock);
+    return a;
+}
+#else
 #ifndef _WIN32
 static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align)
 {
@@ -214,6 +245,8 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
     return a;
 }
 
+#endif
+
 void uk_arena_ref(uk_arena_t *arena)
 {
     if (arena)
@@ -226,6 +259,7 @@ void uk_arena_unref(uk_arena_t *arena)
         return;
     if (uk_a_dec_i32(&arena->refcnt) == 0) {
         arena_unregister(arena);
+#ifndef UK_IOS
         if (arena->base) {
 #ifdef _WIN32
             VirtualFree(arena->base, 0, MEM_RELEASE);
@@ -233,6 +267,7 @@ void uk_arena_unref(uk_arena_t *arena)
             munmap(arena->base, (size_t)arena->size);
 #endif
         }
+#endif
         free(arena);
     }
 }

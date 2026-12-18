@@ -266,8 +266,22 @@ typedef struct uk_elf_loaded {
     struct uk_image_info  image_info;
 } uk_elf_loaded_t;
 
+int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
+                   uk_arena_t *arena, struct uk_image_info img_info, uint64_t entry,
+                   uint64_t max_load_end, uint64_t page, char *err, uint64_t err_cap);
+#ifdef UK_IOS
+uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
+                            char *err, uint64_t err_cap);
+int uk_macho_matches(const void *header);
+int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
+                  char *err, uint64_t err_cap);
+#define uk_load_image uk_macho_load
+#else
+#define uk_load_image uk_elf_load
 int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
                 char *err, uint64_t err_cap);
+
+#endif
 
 /* Crash diagnostics (native/runtime/veh.c: Windows VEH / Linux signal handler) */
 void uk_veh_ensure_installed(void);

@@ -293,6 +293,24 @@ void _start(const struct uk_boot_info *boot)
         }
     }
 
+    /* The low 64 KiB can contain a readable Mach-O header. Reject guest
+     * ranges here, before dispatch to host callbacks, on every platform. */
+    for (unsigned kind = UK_YIELD_CON_WRITE; kind <= UK_YIELD_CON_READ; ++kind) {
+        struct uk_yield_req req = { .kind = kind };
+        req.basic.a0 = 65535;
+        req.basic.a1 = 1;
+        if (do_yield(&req) != -14) {
+            exit_code = 41;
+            goto halt_now;
+        }
+        req.basic.a0 = g_boot.ram_size - 1;
+        req.basic.a1 = UINT64_MAX;
+        if (do_yield(&req) != -14) {
+            exit_code = 42;
+            goto halt_now;
+        }
+    }
+
     /* 3. Optional VEH test trigger via cmdline */
     if (g_boot.cmdline_gpa != 0) {
         const char *cmdline = (const char *)(uintptr_t)(g_boot.arena_base + g_boot.cmdline_gpa);

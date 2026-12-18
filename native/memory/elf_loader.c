@@ -232,6 +232,7 @@ static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
 #endif
 }
 
+#ifndef UK_IOS
 static int parse_unkernel_note(const uint8_t *file_buf, uint64_t file_size,
                                const Elf64_Phdr *ph, struct uk_image_info *out_info)
 {
@@ -276,8 +277,6 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         return -1;
 
     uk_arena_t *arena = NULL;
-    uint8_t *initrd_file_buf = NULL;
-    uint64_t initrd_file_size = 0;
     int rc = -1;
 
     if (file_size < sizeof(Elf64_Ehdr)) {
@@ -545,6 +544,30 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
 
     arena->rw_start = max_non_rw_end;
 
+    rc = uk_boot_layout(cfg, cpu0, out, arena, img_info, eh.e_entry, max_load_end,
+                        page, err, err_cap);
+    arena = NULL;
+cleanup:
+    if (arena)
+        uk_arena_unref(arena);
+#ifdef _WIN32
+    free(file_buf);
+#else
+    munmap(file_buf, (size_t)file_size);
+#endif
+    return rc;
+}
+#endif
+
+/* Consumes the arena reference on both success and failure. */
+int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
+                   uk_arena_t *arena, struct uk_image_info img_info, uint64_t entry,
+                   uint64_t max_load_end, uint64_t page, char *err, uint64_t err_cap)
+{
+    uint8_t *initrd_file_buf = NULL;
+    uint64_t initrd_file_size = 0;
+    int rc = -1;
+
     /* Lay out cmdline, optional initrd, uk_boot_info, and CPU 0 initial boot stack */
     uint64_t cursor = align_up(max_load_end, 4096ULL);
 
@@ -594,7 +617,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     uint64_t boot_info_gpa = cursor;
     cursor = align_up(cursor + sizeof(struct uk_boot_info), (uint64_t)img_info.thread_size);
 
-    /* CPU 0 boot stack (aligned to thread_size so (sp & ~(thread_size - 1)) works identically) */
+    /* CPU 0 stack, aligned relative to the arena */
     if (cursor > arena->size || (uint64_t)img_info.thread_size > arena->size - cursor) {
         uk_set_err(err, err_cap, "arena too small for CPU 0 boot stack");
         goto cleanup;
@@ -623,7 +646,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     bi->yield_entry         = (uint64_t)(uintptr_t)&uk_arch_yield;
 
     out->arena             = arena;
-    out->entry_va          = (uint64_t)(uintptr_t)arena->base + eh.e_entry;
+    out->entry_va          = (uint64_t)(uintptr_t)arena->base + entry;
     out->boot_info_va      = (uint64_t)(uintptr_t)arena->base + boot_info_gpa;
     out->boot_stack_top_va = (uint64_t)(uintptr_t)arena->base + boot_stack_top_gpa;
     out->image_info        = img_info;
@@ -635,11 +658,9 @@ cleanup:
         uk_arena_unref(arena);
 #ifdef _WIN32
     free(initrd_file_buf);
-    free(file_buf);
 #else
     if (initrd_file_buf)
         munmap(initrd_file_buf, (size_t)initrd_file_size);
-    munmap(file_buf, (size_t)file_size);
 #endif
     return rc;
 }

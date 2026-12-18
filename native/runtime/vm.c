@@ -175,6 +175,11 @@ void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...)
     buf[cap - 1] = '\0';
 }
 
+static int validate_read_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
+{
+    return a && gpa >= 65536 && gpa <= a->size && len <= a->size - gpa;
+}
+
 static int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
 {
     if (!a || gpa < a->rw_start || gpa > a->size || len > a->size - gpa)
@@ -642,7 +647,7 @@ UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_ca
 
     uk_elf_loaded_t loaded;
     memset(&loaded, 0, sizeof(loaded));
-    if (uk_elf_load(cfg, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0) {
+    if (uk_load_image(cfg, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0) {
         uk_mutex_destroy(&vm->sec_io_lock);
         free(vm);
         return NULL;
@@ -745,7 +750,7 @@ UK_API const char *uk_linux_banner(uk_vm_t *vm)
 {
     if (!vm || !vm->arena || vm->linux_banner_gpa == 0)
         return NULL;
-    if (vm->linux_banner_gpa >= vm->arena->size)
+    if (!validate_read_range(vm->arena, vm->linux_banner_gpa, 1))
         return NULL;
     return (const char *)(vm->arena->base + vm->linux_banner_gpa);
 }
@@ -923,6 +928,10 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         }
 
         case UK_YIELD_RANDOM: {
+            if (!validate_rw_range(a, req->basic.a0, req->basic.a1)) {
+                req->basic.ret = cpu0->ctx.yield_ret = -14;
+                continue;
+            }
             int32_t r;
             if (ops->random_get) {
                 uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
@@ -937,6 +946,10 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         }
 
         case UK_YIELD_CON_WRITE: {
+            if (!validate_read_range(a, req->basic.a0, req->basic.a1)) {
+                req->basic.ret = cpu0->ctx.yield_ret = -14;
+                continue;
+            }
             vm_flush_sec_io(vm);
             int64_t r = (int64_t)req->basic.a1;
             if (ops->console_write) {
@@ -950,6 +963,10 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         }
 
         case UK_YIELD_CON_READ: {
+            if (!validate_rw_range(a, req->basic.a0, req->basic.a1)) {
+                req->basic.ret = cpu0->ctx.yield_ret = -14;
+                continue;
+            }
             int64_t r = 0;
             if (ops->console_read) {
                 uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
@@ -974,6 +991,10 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         }
 
         case UK_YIELD_PANIC_MSG: {
+            if (!validate_read_range(a, req->basic.a0, req->basic.a1)) {
+                req->basic.ret = cpu0->ctx.yield_ret = -14;
+                continue;
+            }
             vm_flush_sec_io(vm);
             if (ops->panic_write) {
                 uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);

@@ -10,6 +10,13 @@ targets:
     platform: iOS
     sources:
       - ../../../../hosts/ios/check.m
+      - ../../../../hosts/ios/boot.c
+      - ../../../memory/arena.c
+      - ../../../memory/elf_loader.c
+      - ../../../memory/macho.c
+      - ../../../runtime/veh.c
+      - ../../../runtime/vm.c
+      - ../../../arch/unix_aarch64.S
       - path: base.cpio
         buildPhase: resources
     dependencies:
@@ -29,6 +36,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_DEBUG_DYLIB: NO
         HEADER_SEARCH_PATHS: "$(SRCROOT) $(SRCROOT)/../../../../include $(SRCROOT)/../../.."
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) UK_IOS=1"
         GCC_OPTIMIZATION_LEVEL: 2
         STRIP_INSTALLED_PRODUCT: NO
         COPY_PHASE_STRIP: NO
