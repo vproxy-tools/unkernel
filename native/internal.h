@@ -197,6 +197,7 @@ typedef struct uk_arena {
     uint64_t         report_start;
     uint64_t         batches, remapped, report_ns;
     uk_atomic_i32_t  mapping_lost;
+    uk_atomic_i32_t  vcpus;
 #ifdef UK_TEST_REPORT
     int observe, inject, injected;
 #endif
@@ -286,6 +287,8 @@ struct uk_view {
     struct uk_view *next;
 };
 int uk_report_free(uk_arena_t *a, uint64_t vec, uint64_t count, uint64_t req);
+void uk_macho_discard(uk_arena_t *a);
+void uk_ios_snapshot(uint64_t *values);
 int uk_stack_aligned(uintptr_t base, uint32_t flags);
 int uk_macho_matches(const void *header);
 int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,

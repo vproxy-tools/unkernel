@@ -41,6 +41,26 @@ static void arena_unregister(uk_arena_t *a)
 }
 
 #ifdef UK_IOS
+/* Called from the regression host outside callbacks. Observe the registry
+ * under the same lock as final unregistration, without extending ownership. */
+void uk_ios_snapshot(uint64_t *values)
+{
+    uk_rwlock_rdlock(&g_arena_lock);
+    uk_arena_t *a = g_arena_head;
+    if (a) {
+        uk_mutex_lock(&a->report_lock);
+        values[0] = (uintptr_t)a->base;
+        values[1] = uk_a_load_i32(&a->vcpus);
+        for (struct uk_view *v = a->views; v; v = v->next)
+            values[2]++;
+        values[3] = a->batches;
+        values[4] = a->remapped;
+        values[5] = a->report_ns;
+        uk_mutex_unlock(&a->report_lock);
+    }
+    uk_rwlock_rdunlock(&g_arena_lock);
+}
+
 uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
                             char *err, uint64_t err_cap)
 {
@@ -257,6 +277,9 @@ void uk_arena_unref(uk_arena_t *arena)
     if (!arena)
         return;
     if (uk_a_dec_i32(&arena->refcnt) == 0) {
+#ifdef UK_IOS
+        uk_macho_discard(arena);
+#endif
         arena_unregister(arena);
 #ifdef UK_IOS
         uk_mutex_destroy(&arena->report_lock);

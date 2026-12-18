@@ -114,6 +114,9 @@ func run(ctx context.Context, vm *uk.VM, cmd string, markers ...string) error {
 }
 
 func check(cfg uk.Config, mode string) error {
+	if mode == "stress" || mode == "cycles" || mode == "trial" {
+		return endurance(cfg, mode)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
 	defer cancel()
 	fmt.Printf("VM ram=%d cpus=%d mode=%s\n", cfg.MemoryMiB, cfg.CPUs, mode)
@@ -282,25 +285,29 @@ func controlled(ctx context.Context, vm *uk.VM, link *testLink, allow bool) erro
 }
 
 func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {
+	// Verify the host and the PTY independently against a fixed release file.
+	const domain = "dl-cdn.alpinelinux.org"
+	const url = "https://" + domain + "/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz.sha256"
+	const sum = "b3c7bbbfec085149cec15ec8610a139fe393de0e90a386430f909fd30b3e6583"
 	host := http.Client{Timeout: 15 * time.Second}
-	res, err := host.Get("https://example.com/")
+	res, err := host.Get(url)
 	if err != nil {
 		return fmt.Errorf("host HTTPS: %w", err)
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 65536))
-	if err != nil || res.StatusCode != 200 || !strings.Contains(string(body), "Example Domain") {
-		return fmt.Errorf("host response %v: %v", res.Status, err)
+	actual := fmt.Sprintf("%x", sha256.Sum256(body))
+	fmt.Println("HOST HTTPS", url, res.Status, actual)
+	if err != nil || res.StatusCode != 200 || actual != sum {
+		return fmt.Errorf("host response %v, SHA-256 %s: %v", res.Status, actual, err)
 	}
-	sum := fmt.Sprintf("%x", sha256.Sum256(body))
-	fmt.Println("HOST HTTPS", sum)
-	if err = run(ctx, vm, "timeout 10 nslookup -type=A example.com 10.0.2.3", "example.com"); err != nil {
+	if err = run(ctx, vm, "timeout 10 nslookup -type=A "+domain+" 10.0.2.3", domain); err != nil {
 		return err
 	}
-	if err = run(ctx, vm, "timeout 10 nc -w 5 example.com 443 </dev/null"); err != nil {
+	if err = run(ctx, vm, "timeout 10 nc -w 5 "+domain+" 443 </dev/null"); err != nil {
 		return err
 	}
-	download := "timeout 25 wget -T 12 -O /tmp/check https://example.com/ && sha256sum /tmp/check\n"
+	download := "timeout 25 wget -T 12 -O /tmp/check " + url + " && sha256sum /tmp/check\n"
 	if err = s.command(download, sum); err != nil {
 		return err
 	}
@@ -308,7 +315,7 @@ func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {
 		return err
 	}
 	link.offline.Store(true)
-	if err = s.command("echo off''line; wget -T 30 -O- https://example.com/\n", "offline"); err != nil {
+	if err = s.command("echo off''line; wget -T 30 -O- "+url+"\n", "offline"); err != nil {
 		return err
 	}
 	time.Sleep(time.Second)

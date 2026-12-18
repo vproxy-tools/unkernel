@@ -70,21 +70,22 @@ type DeviceHandler func(vm *VM, req *abi.DeviceReq) int32
 
 // Options configures a runtime VM instance.
 type Options struct {
-	DLLPath         string
-	KernelPath      string
-	InitrdPath      string
-	InitrdBytes     []byte
-	Cmdline         string
-	MemoryBytes     uint64
-	CPUs            uint32
-	ForceHighArena  bool
-	ConsoleOut      io.Writer
-	OnConsoleOutput func([]byte)
-	OnPanicOutput   func([]byte)
-	ConsoleRows     uint16
-	ConsoleCols     uint16
-	DeviceHandlers  map[uint32]DeviceHandler
-	BeforeBoot      func(*VM)
+	DLLPath              string
+	KernelPath           string
+	InitrdPath           string
+	InitrdBytes          []byte
+	Cmdline              string
+	MemoryBytes          uint64
+	CPUs                 uint32
+	ForceHighArena       bool
+	DisablePageReporting bool
+	ConsoleOut           io.Writer
+	OnConsoleOutput      func([]byte)
+	OnPanicOutput        func([]byte)
+	ConsoleRows          uint16
+	ConsoleCols          uint16
+	DeviceHandlers       map[uint32]DeviceHandler
+	BeforeBoot           func(*VM)
 }
 
 // VM owns one libunkernel instance, its CPU 0 OS thread loop, refcounted Arena,
@@ -202,6 +203,9 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 		flags |= abi.CfgFlagForceHighArena
 	}
 
+	if opts.DisablePageReporting {
+		flags |= abi.CfgFlagNoPageReporting
+	}
 	handle, err := lib.Create(abi.CreateParams{
 		NrCPUs:      opts.CPUs,
 		MemoryBytes: opts.MemoryBytes,

@@ -32,9 +32,9 @@ type VM struct {
 	net    *netdev.Host
 	natDev *nat.Device
 
-	mountMu   sync.Mutex
-	p9Router  *fs9p.ExportRouter
-	mounts    map[string]*Mount
+	mountMu  sync.Mutex
+	p9Router *fs9p.ExportRouter
+	mounts   map[string]*Mount
 }
 
 // Mount represents an active host directory mounted inside the guest via 9P2000.L.
@@ -210,19 +210,20 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		mounts: make(map[string]*Mount),
 	}
 	rt, err := runtime.Start(ctx, runtime.Options{
-		DLLPath:         cfg.DLLPath,
-		KernelPath:      kernelPath,
-		InitrdPath:      initrdPath,
-		InitrdBytes:     cfg.InitrdBytes,
-		Cmdline:         cmdline,
-		MemoryBytes:     memMiB * 1024 * 1024,
-		CPUs:            cpus,
-		ForceHighArena:  cfg.ForceHighArena,
-		ConsoleOut:      cfg.ConsoleOut,
-		OnConsoleOutput: cfg.OnConsoleOutput,
-		OnPanicOutput:   cfg.OnPanicOutput,
-		ConsoleRows:     cfg.ConsoleRows,
-		ConsoleCols:     cfg.ConsoleCols,
+		DLLPath:              cfg.DLLPath,
+		KernelPath:           kernelPath,
+		InitrdPath:           initrdPath,
+		InitrdBytes:          cfg.InitrdBytes,
+		Cmdline:              cmdline,
+		MemoryBytes:          memMiB * 1024 * 1024,
+		CPUs:                 cpus,
+		ForceHighArena:       cfg.ForceHighArena,
+		DisablePageReporting: cfg.DisablePageReporting,
+		ConsoleOut:           cfg.ConsoleOut,
+		OnConsoleOutput:      cfg.OnConsoleOutput,
+		OnPanicOutput:        cfg.OnPanicOutput,
+		ConsoleRows:          cfg.ConsoleRows,
+		ConsoleCols:          cfg.ConsoleCols,
 		BeforeBoot: func(r *runtime.VM) {
 			if len(openedDisks) > 0 {
 				v.blk = disk.NewHost(r, openedDisks)

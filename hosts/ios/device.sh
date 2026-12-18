@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../native/build/ios"
 : "${UDID:?Set UDID to the test iPhone}"
-log="$PWD/${1:?test stage}-$(date +%Y%m%d-%H%M%S)"
+log="${IOS_RESULTS:-$PWD}/${1:?test stage}-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$log"
 install_app() {
     local app="$1/Derived/Build/Products/Debug-iphoneos/unkernel.app"
@@ -27,14 +27,17 @@ launch() {
 }
 case "$1" in
     I1)
+        export DEVICECTL_CHILD_REPORT=off
         install_app up
         for n in {0..6}; do
             mode=abi
             if (( n % 4 >= 2 )); then mode=shell; fi
             launch "up-$n" DEVICECTL_CHILD_RAM_MIB=$((256 + 256 * (n % 2))) DEVICECTL_CHILD_CHECK="$mode"
             grep -q "^PASS $mode" "$log/up-$n.log"
+            grep -q '^STATS batches=0 bytes=0' "$log/up-$n.log"
         done ;;
     I2)
+        export DEVICECTL_CHILD_REPORT=off
         for v in up smp; do
             install_app "$v"
             launch "$v-reset" DEVICECTL_CHILD_RESET=1 DEVICECTL_CHILD_LIFECYCLE=1
@@ -67,15 +70,26 @@ case "$1" in
         DEVICECTL_CHILD_CHECK=scatter DEVICECTL_CHILD_REPORT=lost \
             xcrun devicectl device process launch --console --device "$UDID" \
             --timeout 60 io.vproxy.unkernel >"$log/lost.log" 2>&1
+        grep -q '^START model=' "$log/lost.log"
         grep -q 'PASS lost mapping stopped VM' "$log/lost.log"
         grep -q '^RESULT 0' "$log/lost.log"
-        python3 ../../../hosts/ios/compare.py "$log" ;;
+        python3 ../../../hosts/ios/compare.py "$log" | tee "$log/metrics.txt" ;;
+    I5)
+        install_app app
+        RUN_TIMEOUT=2250 launch stress DEVICECTL_CHILD_CHECK=stress
+        RUN_TIMEOUT=300 launch cycles DEVICECTL_CHILD_CHECK=cycles
+        python3 ../../../hosts/ios/endurance.py "$log" | tee "$log/metrics.txt" ;;
     I4)
         install_app app
+        printf '%s\n' 'ui 128 MiB 1 CPU x2 -> 256 MiB 2 CPUs x2 -> 64 MiB 1 CPU' 'background 512 MiB 2 CPUs x4' >"$log/settings.txt"
         for mode in write deny allow mixed ui read public; do
             launch "$mode" DEVICECTL_CHILD_CHECK="$mode"
             file="$log/$mode.log"
             grep -q "^PASS $mode" "$file"
+            expected="0"
+            if [[ $mode == ui ]]; then expected="2 0 2 0 0"; fi
+            [[ $(grep -c 'canary OK' "$file") == $(wc -w <<<"$expected" | tr -d ' ') ]]
+            [[ $(grep -Eo 'halt=-?[0-9]+' "$file" | cut -d= -f2 | paste -sd ' ' -) == "$expected" ]]
             awk '/^LOADED Kernel/{k=NR} /^INITIALIZED Go/{g=NR} END{exit !(k && k < g)}' "$file"
         done
         bash ../../../hosts/ios/background.sh "$log/background.log" ;;

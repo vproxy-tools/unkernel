@@ -130,6 +130,8 @@ type Config struct {
 	CPUs uint32
 	// ForceHighArena requires the guest RAM arena to be mapped above 4 GiB.
 	ForceHighArena bool
+	// DisablePageReporting disables free-page reporting on iOS.
+	DisablePageReporting bool
 	// ConsoleOut receives guest hvc0 console output.
 	ConsoleOut io.Writer
 	// OnConsoleOutput is an optional callback for raw console chunks.

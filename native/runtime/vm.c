@@ -259,6 +259,9 @@ static void vm_stop_secondaries(uk_vm_t *vm)
             }
 #else
             pthread_join(vm->vcpus[i].thread, NULL);
+#ifdef UK_IOS
+            uk_a_dec_i32(&vm->arena->vcpus);
+#endif
 #endif
         }
     }
@@ -604,6 +607,9 @@ static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
         return -12; /* -ENOMEM */
     }
 #endif
+#ifdef UK_IOS
+    uk_a_inc_i32(&a->vcpus);
+#endif
     uk_a_xchg_i32(&vc->thread_active, 1);
     return 0;
 }
@@ -617,6 +623,9 @@ static void vm_finalize_free(uk_vm_t *vm)
     vm->sec_con_buf = NULL;
     vm->sec_panic_buf = NULL;
     uk_arena_t *a = vm->arena;
+#ifdef UK_IOS
+    uk_a_dec_i32(&a->vcpus);
+#endif
     vm->arena = NULL;
     free(vm);
     uk_arena_unref(a);
@@ -668,6 +677,9 @@ UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_ca
     }
 
     vm->arena                 = loaded.arena;
+#ifdef UK_IOS
+    uk_a_inc_i32(&vm->arena->vcpus);
+#endif
     vm->image_flags           = loaded.image_info.flags;
     vm->vcpus[0].ctx.entry_va = loaded.entry_va;
     vm->vcpus[0].ctx.boot_info_va = loaded.boot_info_va;

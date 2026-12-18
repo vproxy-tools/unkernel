@@ -147,6 +147,16 @@ static int reset_image(uint8_t *base, uint64_t size)
     return 0;
 }
 
+/* The last owner has left. Drop the anonymous pages even if the app
+ * remains stopped. reset_image replaces this whole range before reuse. */
+void uk_macho_discard(uk_arena_t *a)
+{
+    uint8_t *tail = a->base + DATA_END;
+    size_t size = a->size - DATA_END;
+    if (mmap(tail, size, PROT_NONE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != tail)
+        mprotect(tail, size, PROT_NONE);
+}
+
 int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
                   char *err, uint64_t err_cap)
 {
