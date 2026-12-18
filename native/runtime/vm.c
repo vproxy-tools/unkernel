@@ -314,9 +314,7 @@ static void vm_flush_sec_io(uk_vm_t *vm)
 
             if (take == 0)
                 break;
-            uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
             ops->console_write(ops->user_data, vm->host_stage_gpa, (uint64_t)take);
-            uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
         }
     }
 
@@ -339,9 +337,7 @@ static void vm_flush_sec_io(uk_vm_t *vm)
 
             if (take == 0)
                 break;
-            uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
             ops->panic_write(ops->user_data, vm->host_stage_gpa, (uint64_t)take);
-            uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
         }
     }
 }
@@ -680,23 +676,11 @@ UK_API void uk_destroy(uk_vm_t *vm)
     uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
 
-    for (;;) {
-        int32_t cur = uk_a_load_i32(&vm->state);
-        if (cur == UK_STATE_IDLE || cur == UK_STATE_HALTED) {
-            if (uk_a_cas_i32(&vm->state, cur, UK_STATE_DESTROYING) == cur) {
-                vm_finalize_free(vm);
-                return;
-            }
-            continue;
-        }
-        if (cur == UK_STATE_RUNNING || cur == UK_STATE_IN_CALLBACK) {
-            /* Deferred until uk_resume() unwinds back to host */
-            uk_a_xchg_i32(&vm->destroy_deferred, 1);
-            return;
-        }
-        /* Already destroying */
-        return;
-    }
+    /* The resume owner stays RUNNING across callbacks. A single atomic
+     * transition decides which side must join the vCPUs and release RAM. */
+    int32_t prev = uk_a_xchg_i32(&vm->state, UK_STATE_DESTROYING);
+    if (prev == UK_STATE_IDLE || prev == UK_STATE_HALTED)
+        vm_finalize_free(vm);
 }
 
 UK_API uint8_t *uk_arena_retain(uk_vm_t *vm, uint64_t *out_size, uint64_t *out_rw_start)
@@ -817,7 +801,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
 
     int32_t prev = uk_a_cas_i32(&vm->state, UK_STATE_IDLE, UK_STATE_RUNNING);
     if (prev != UK_STATE_IDLE) {
-        if (prev == UK_STATE_IN_CALLBACK || prev == UK_STATE_RUNNING) {
+        if (prev == UK_STATE_RUNNING) {
             out.kind = UK_EXIT_BUSY;
             out.exit_code = 0;
             return out;
@@ -902,9 +886,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CLOCK_MONO: {
             uint64_t ns;
             if (ops->clock_monotonic) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ns = ops->clock_monotonic(ops->user_data);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 ns = native_clock_monotonic_ns();
             }
@@ -916,9 +898,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CLOCK_REAL: {
             uint64_t ns;
             if (ops->clock_realtime) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ns = ops->clock_realtime(ops->user_data);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 ns = native_clock_realtime_ns();
             }
@@ -934,9 +914,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             }
             int32_t r;
             if (ops->random_get) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->random_get(ops->user_data, req->basic.a0, req->basic.a1);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 r = native_random_get(a, req->basic.a0, req->basic.a1);
             }
@@ -953,9 +931,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             vm_flush_sec_io(vm);
             int64_t r = (int64_t)req->basic.a1;
             if (ops->console_write) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->console_write(ops->user_data, req->basic.a0, req->basic.a1);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = r;
             cpu0->ctx.yield_ret = r;
@@ -969,9 +945,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             }
             int64_t r = 0;
             if (ops->console_read) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 r = ops->console_read(ops->user_data, req->basic.a0, req->basic.a1);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = r;
             cpu0->ctx.yield_ret = r;
@@ -981,9 +955,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_CON_SIZE: {
             uint32_t sz = (24U << 16) | 80U;
             if (ops->console_size) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 sz = ops->console_size(ops->user_data);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = (int64_t)sz;
             cpu0->ctx.yield_ret = (int64_t)sz;
@@ -997,9 +969,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             }
             vm_flush_sec_io(vm);
             if (ops->panic_write) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 ops->panic_write(ops->user_data, req->basic.a0, req->basic.a1);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             }
             req->basic.ret = 0;
             cpu0->ctx.yield_ret = 0;
@@ -1009,9 +979,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_DEVICE: {
             int32_t rc = -19; /* -ENODEV */
             if (ops->device_call) {
-                uk_a_xchg_i32(&vm->state, UK_STATE_IN_CALLBACK);
                 rc = ops->device_call(ops->user_data, &req->device);
-                uk_a_xchg_i32(&vm->state, UK_STATE_RUNNING);
             } else {
                 req->device.result = -19;
             }
@@ -1097,12 +1065,9 @@ leave:
             }
         }
     }
-    if (uk_a_load_i32(&vm->destroy_deferred) != 0) {
-        uk_a_xchg_i32(&vm->state, UK_STATE_DESTROYING);
+    if (uk_a_cas_i32(&vm->state, UK_STATE_RUNNING,
+                     halted ? UK_STATE_HALTED : UK_STATE_IDLE) == UK_STATE_DESTROYING)
         vm_finalize_free(vm);
-    } else {
-        uk_a_xchg_i32(&vm->state, halted ? UK_STATE_HALTED : UK_STATE_IDLE);
-    }
     return out;
 }
 

@@ -54,15 +54,13 @@ uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
     a->rw_start = rw;
     a->alignment = getpagesize();
     a->refcnt = 1;
-    static int used;
     uk_rwlock_wrlock(&g_arena_lock);
-    if (used) {
+    if (g_arena_head) {
         uk_rwlock_wrunlock(&g_arena_lock);
         free(a);
         uk_set_err(err, err_cap, "kernel mapping busy");
         return NULL;
     }
-    used = 1;
     g_arena_head = a;
     uk_rwlock_wrunlock(&g_arena_lock);
     return a;

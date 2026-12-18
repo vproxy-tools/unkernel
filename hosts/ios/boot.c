@@ -107,6 +107,13 @@ static void boundaries(uk_vm_t *vm, struct console *c)
     REQUIRE(!uk_arena_retain_rw_slice(vm, c->rw, UINT64_MAX, &handle));
     REQUIRE(uk_arena_retain_rw_slice(vm, c->size - 1, 1, &handle) == c->base + c->size - 1);
     REQUIRE(handle);
+    volatile uint8_t *last = c->base + c->size - 1;
+    REQUIRE(*last == 0);
+    *last = 0xa5;
+    REQUIRE(*last == 0xa5);
+    *last = 0;
+    REQUIRE(uk_stack_aligned((uintptr_t)c->base, UK_IMAGE_FLAGS));
+    REQUIRE(uk_stack_aligned((uintptr_t)c->base, 0) == !((uintptr_t)c->base % 65536));
     uk_arena_release_handle(handle);
 }
 
@@ -123,6 +130,57 @@ static void reject_bad_config(uk_config_t cfg)
     }
 }
 
+struct destroy_test {
+    uk_config_t cfg;
+    uk_vm_t *vm;
+    int called;
+};
+
+static int64_t destroy_callback(void *p, uint64_t src, uint64_t n)
+{
+    struct destroy_test *t = p;
+    if (!t->called++) {
+        uk_destroy(t->vm);
+        char err[256];
+        REQUIRE(!uk_create(&t->cfg, err, sizeof(err)) && strstr(err, "busy"));
+    }
+    return n;
+}
+
+static void lifecycle(uk_config_t cfg)
+{
+    char err[256];
+    uk_config_t bad = cfg;
+    bad.initrd_path = "/missing-initrd";
+    REQUIRE(!uk_create(&bad, err, sizeof(err)) && !strstr(err, "busy"));
+    struct contender { uk_vm_t *vm; char err[256]; } slots[2] = {0};
+    struct contender *requests = slots;
+    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        requests[i].vm = uk_create(&cfg, requests[i].err, sizeof(requests[i].err));
+    });
+    int winner = slots[0].vm ? 0 : 1;
+    uk_vm_t *vm = slots[winner].vm;
+    REQUIRE(vm && !slots[1-winner].vm && strstr(slots[1-winner].err, "busy"));
+    void *handle;
+    uint8_t *view = uk_arena_retain_rw_slice(vm, cfg.memory_bytes - 1, 1, &handle);
+    REQUIRE(view && handle);
+    *view = 0xac;
+    uk_destroy(vm);
+    REQUIRE(!uk_create(&cfg, err, sizeof(err)) && strstr(err, "busy") && *view == 0xac);
+    uk_arena_release_handle(handle);
+
+    struct destroy_test t = {.cfg = cfg};
+    uk_host_ops_t ops = {.console_write = destroy_callback, .user_data = &t};
+    t.cfg.ops = &ops;
+    t.vm = uk_create(&t.cfg, err, sizeof(err));
+    REQUIRE(t.vm);
+    while (!t.called) {
+        uk_exit_t e = uk_resume(t.vm);
+        REQUIRE(e.kind != UK_EXIT_ERROR && (t.called || e.kind != UK_EXIT_HALT));
+    }
+    puts("PASS lifecycle");
+}
+
 void check_boot(const char *kernel, const char *initrd, unsigned mib, const char *test)
 {
     static struct console c;
@@ -131,12 +189,19 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     c.wake = dispatch_semaphore_create(0);
     uk_host_ops_t ops = {.console_write = output, .console_read = input, .notify = notify,
                          .user_data = &c};
+    int smp = !strcmp(test, "smp");
     int abi = !strcmp(test, "abi");
-    uk_config_t cfg = {.abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = 1,
+    uk_config_t cfg = {.abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = (UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP) ? 2 : 1,
         .kernel_path = kernel, .initrd_path = initrd, .memory_bytes = (uint64_t)mib << 20,
         .ops = &ops, .cmdline = abi ? "console=hvc0 rdinit=/usr/bin/abitest" :
                                      "console=hvc0 rdinit=/init"};
+    if (smp)
+        cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
     reject_bad_config(cfg);
+    if (getenv("LIFECYCLE") && mib == 512) {
+        unsetenv("LIFECYCLE");
+        lifecycle(cfg);
+    }
     char error[256];
     uk_vm_t *vm = uk_create(&cfg, error, sizeof(error));
     if (!vm)
@@ -152,13 +217,14 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         if (e.kind == UK_EXIT_HALT) {
             printf("halt=%d\n", e.exit_code);
             REQUIRE(!e.exit_code && strstr(c.log, "canary OK") && !strstr(c.log, "FAIL "));
-            REQUIRE(abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
+            REQUIRE(smp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
+                    abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&
                     strstr(c.log, "child=42"));
             break;
         }
         REQUIRE(e.kind == UK_EXIT_IDLE || e.kind == UK_EXIT_YIELD);
-        if (!abi && !sent && strstr(c.log, " # ")) {
+        if (!smp && !abi && !sent && strstr(c.log, " # ")) {
             c.input = "uname -m; echo pipe_ok | tr a-z A-Z; sh -c 'echo child=$((6*7))'; poweroff\n";
             sent = 1;
         }
@@ -168,7 +234,9 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
             dispatch_semaphore_wait(c.wake, dispatch_time(DISPATCH_TIME_NOW,
                 e.timeout_ns < 0 || e.timeout_ns > 10000000 ? 10000000 : e.timeout_ns));
     }
+    c.base[c.size - 1] = 0xa5;
     uk_destroy(vm);
+    REQUIRE(c.base[c.size - 1] == 0xa5);
     uk_arena_release(c.base);
     dispatch_release(c.wake);
     printf("PASS %s\n", test);

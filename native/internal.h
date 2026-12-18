@@ -213,7 +213,6 @@ UK_STATIC_ASSERT(offsetof(uk_vcpu_t, ctx) == 0, "uk_vcpu_t.ctx must be at offset
 typedef enum uk_vm_state {
     UK_STATE_IDLE        = 0,
     UK_STATE_RUNNING     = 1,
-    UK_STATE_IN_CALLBACK = 2,
     UK_STATE_HALTED      = 3,
     UK_STATE_DESTROYING  = 4,
 } uk_vm_state_t;
@@ -226,7 +225,6 @@ struct uk_vm {
     uk_host_ops_t    ops;
     uk_atomic_i32_t  state;
     uk_atomic_i32_t  stop_requested;
-    uk_atomic_i32_t  destroy_deferred;
     uk_atomic_i64_t  sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
     uint64_t         host_irqs_gpa;
     uint64_t         linux_banner_gpa;
@@ -272,6 +270,7 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
 #ifdef UK_IOS
 uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
                             char *err, uint64_t err_cap);
+int uk_stack_aligned(uintptr_t base, uint32_t flags);
 int uk_macho_matches(const void *header);
 int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
                   char *err, uint64_t err_cap);

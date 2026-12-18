@@ -34,6 +34,22 @@ case "$1" in
             launch "up-$n" DEVICECTL_CHILD_RAM_MIB=$((256 + 256 * (n % 2))) DEVICECTL_CHILD_CHECK="$mode"
             grep -q "^PASS $mode" "$log/up-$n.log"
         done ;;
+    I2)
+        for v in up smp; do
+            install_app "$v"
+            launch "$v-reset" DEVICECTL_CHILD_RESET=1 DEVICECTL_CHILD_LIFECYCLE=1
+            grep -q '^PASS lifecycle' "$log/$v-reset.log"
+            for line in '^PASS abi' '^halt=0' 'canary OK'; do
+                [[ $(grep -c "$line" "$log/$v-reset.log") == 5 ]]
+            done
+        done
+        for n in {0..3}; do
+            launch "smp-$n" DEVICECTL_CHILD_PAD="$n" DEVICECTL_CHILD_CHECK=smp
+            grep -q '^PASS smp' "$log/smp-$n.log"
+        done
+        for residue in 0 16384 32768 49152; do
+            grep -qh "residue=$residue" "$log"/smp-?.log
+        done ;;
     *) exit 2 ;;
 esac
 echo "$log"

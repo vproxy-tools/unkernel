@@ -89,6 +89,11 @@ static uint8_t *find_image(const char *path)
     return NULL;
 }
 
+int uk_stack_aligned(uintptr_t base, uint32_t flags)
+{
+    return !(base % ((flags & UK_IMG_FLAG_REL_STACK) ? PAGE_BYTES : 65536));
+}
+
 static int valid_data(const uint8_t *base, struct uk_image_info *info)
 {
     const uint32_t *note = (const void *)(base + UK_IMAGE_RO);
@@ -99,7 +104,7 @@ static int valid_data(const uint8_t *base, struct uk_image_info *info)
     if (info->runtime_abi_version != UK_RUNTIME_ABI_VERSION ||
         info->device_abi_version != UK_DEVICE_ABI_VERSION || info->arch != UK_ARCH_AARCH64 ||
         info->thread_size != 65536 || info->flags != UK_IMAGE_FLAGS ||
-        (!(info->flags & UK_IMG_FLAG_REL_STACK) && (uintptr_t)base % info->thread_size))
+        !uk_stack_aligned((uintptr_t)base, info->flags))
         return 0;
 
     const struct relocation *rel = (const void *)(base + UK_IMAGE_RELA);
@@ -117,12 +122,38 @@ static int valid_data(const uint8_t *base, struct uk_image_info *info)
     return 1;
 }
 
+/* Protected by the exclusive arena registration. dyld retains the image,
+ * including its dirty data, across VM destruction and failed boot attempts. */
+static int reset_image(uint8_t *base, uint64_t size)
+{
+    static uint8_t *initial;
+    static uint64_t previous;
+    if (!initial) {
+        initial = malloc(DATA_END - UK_IMAGE_RO);
+        if (!initial)
+            return -1;
+        memcpy(initial, base + UK_IMAGE_RO, DATA_END - UK_IMAGE_RO);
+    } else {
+        if (mprotect(base + UK_IMAGE_RO, UK_IMAGE_RW - UK_IMAGE_RO, PROT_READ | PROT_WRITE))
+            return -1;
+        memcpy(base + UK_IMAGE_RO, initial, DATA_END - UK_IMAGE_RO);
+        uint8_t *tail = base + DATA_END;
+        uint64_t limit = previous > size ? previous : size;
+        if (mmap(tail, limit - DATA_END, PROT_READ | PROT_WRITE,
+                 MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != tail)
+            return -1;
+    }
+    previous = size;
+    return 0;
+}
+
 int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,
                   char *err, uint64_t err_cap)
 {
     uint64_t size = cfg->memory_bytes;
     if (getpagesize() != PAGE_BYTES || size % PAGE_BYTES || size > UK_IMAGE_CAPACITY ||
-        size < (64ULL << 20) || size < IMAGE_LIMIT || cfg->nr_cpus > 1) {
+        size < (64ULL << 20) || size < IMAGE_LIMIT ||
+        (cfg->nr_cpus > 1 && !(UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP))) {
         uk_set_err(err, err_cap, "unsupported signed kernel RAM or CPU configuration");
         return -1;
     }
@@ -139,6 +170,8 @@ int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *
         uk_set_err(err, err_cap, "invalid signed kernel note, alignment or relocations");
         goto fail;
     }
+    if (reset_image(base, size))
+        goto protect_error;
     if (size < UK_IMAGE_CAPACITY && mprotect(base + size, UK_IMAGE_CAPACITY - size, PROT_NONE))
         goto protect_error;
     const struct relocation *rel = (const void *)(base + UK_IMAGE_RELA);
