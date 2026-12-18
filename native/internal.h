@@ -191,6 +191,16 @@ typedef struct uk_arena {
     uint64_t         size;
     uint64_t         rw_start;
     uint64_t         alignment;
+#ifdef UK_IOS
+    uk_mutex_t       report_lock;
+    struct uk_view  *views;
+    uint64_t         report_start;
+    uint64_t         batches, remapped, report_ns;
+    uk_atomic_i32_t  mapping_lost;
+#ifdef UK_TEST_REPORT
+    int observe, inject, injected;
+#endif
+#endif
     struct uk_arena *next;
 } uk_arena_t;
 
@@ -270,6 +280,12 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
 #ifdef UK_IOS
 uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
                             char *err, uint64_t err_cap);
+struct uk_view {
+    uk_arena_t *arena;
+    uint64_t start, end;
+    struct uk_view *next;
+};
+int uk_report_free(uk_arena_t *a, uint64_t vec, uint64_t count, uint64_t req);
 int uk_stack_aligned(uintptr_t base, uint32_t flags);
 int uk_macho_matches(const void *header);
 int uk_macho_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *out,

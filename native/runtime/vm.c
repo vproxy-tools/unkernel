@@ -187,6 +187,19 @@ static int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
     return 1;
 }
 
+#ifdef UK_IOS
+static void handle_report(uk_vm_t *vm, uk_vcpu_t *cpu, struct uk_yield_req *req)
+{
+    uk_arena_t *a = vm->arena;
+    int ret = uk_report_free(a, req->basic.a0, req->basic.a1, (uint8_t *)req - a->base);
+    if (uk_a_load_i32(&a->mapping_lost)) {
+        uk_request_stop(vm);
+        return;
+    }
+    req->basic.ret = cpu->ctx.yield_ret = ret;
+}
+#endif
+
 static int validate_req_ptr(const uk_arena_t *a, uint64_t req_va)
 {
     uint64_t base = (uint64_t)(uintptr_t)a->base;
@@ -434,6 +447,11 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)vc->ctx.active_req;
 
         switch (req->kind) {
+#ifdef UK_IOS
+        case UK_YIELD_REPORT_FREE:
+            handle_report(vm, vc, req);
+            continue;
+#endif
         case UK_YIELD_CLOCK_MONO: {
             uint64_t ns = native_clock_monotonic_ns();
             req->basic.ret = (int64_t)ns;
@@ -713,16 +731,44 @@ UK_API uint8_t *uk_arena_retain_rw_slice(uk_vm_t *vm, uint64_t offset, uint64_t 
     uk_arena_t *a = vm->arena;
     if (offset < a->rw_start || offset > a->size || len > a->size - offset)
         return NULL;
+#ifdef UK_IOS
+    if (!out_handle)
+        return NULL;
+    struct uk_view *v = malloc(sizeof(*v));
+    if (!v)
+        return NULL;
+    uk_arena_ref(a);
+    uk_mutex_lock(&a->report_lock);
+    *v = (struct uk_view){a, offset, offset + len, a->views};
+    a->views = v;
+    uk_mutex_unlock(&a->report_lock);
+    *out_handle = v;
+#else
     uk_arena_ref(a);
     if (out_handle)
         *out_handle = a;
+#endif
     return a->base + offset;
 }
 
 UK_API void uk_arena_release_handle(void *arena_handle)
 {
-    if (arena_handle)
-        uk_arena_unref((uk_arena_t *)arena_handle);
+#ifdef UK_IOS
+    struct uk_view *v = arena_handle;
+    if (!v)
+        return;
+    uk_arena_t *a = v->arena;
+    uk_mutex_lock(&a->report_lock);
+    struct uk_view **it = &a->views;
+    while (*it != v)
+        it = &(*it)->next;
+    *it = v->next;
+    uk_mutex_unlock(&a->report_lock);
+    free(v);
+    uk_arena_unref(a);
+#else
+    uk_arena_unref((uk_arena_t *)arena_handle);
+#endif
 }
 
 UK_API uint64_t uk_irq_word_offset(uk_vm_t *vm)
@@ -883,6 +929,11 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             continue;
         }
 
+#ifdef UK_IOS
+        case UK_YIELD_REPORT_FREE:
+            handle_report(vm, cpu0, req);
+            continue;
+#endif
         case UK_YIELD_CLOCK_MONO: {
             uint64_t ns;
             if (ops->clock_monotonic) {
@@ -1065,6 +1116,12 @@ leave:
             }
         }
     }
+#ifdef UK_IOS
+    if (uk_a_load_i32(&a->mapping_lost)) {
+        out.kind = UK_EXIT_ERROR;
+        out.exit_code = -14;
+    }
+#endif
     if (uk_a_cas_i32(&vm->state, UK_STATE_RUNNING,
                      halted ? UK_STATE_HALTED : UK_STATE_IDLE) == UK_STATE_DESTROYING)
         vm_finalize_free(vm);

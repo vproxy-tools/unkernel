@@ -61,6 +61,7 @@ uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
         uk_set_err(err, err_cap, "kernel mapping busy");
         return NULL;
     }
+    uk_mutex_init(&a->report_lock);
     g_arena_head = a;
     uk_rwlock_wrunlock(&g_arena_lock);
     return a;
@@ -257,7 +258,9 @@ void uk_arena_unref(uk_arena_t *arena)
         return;
     if (uk_a_dec_i32(&arena->refcnt) == 0) {
         arena_unregister(arena);
-#ifndef UK_IOS
+#ifdef UK_IOS
+        uk_mutex_destroy(&arena->report_lock);
+#else
         if (arena->base) {
 #ifdef _WIN32
             VirtualFree(arena->base, 0, MEM_RELEASE);

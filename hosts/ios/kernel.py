@@ -131,11 +131,12 @@ if __name__ == '__main__':
     parser.add_argument('elf', type=Path)
     parser.add_argument('--capacity', type=int, default=4096, help='MiB')
     parser.add_argument('--verify', type=Path)
-    parser.add_argument('--variant', choices=['up', 'smp'], required=True)
+    parser.add_argument('--variant', choices=['up', 'smp', 'no-report'], required=True)
     args = parser.parse_args()
     elf = args.elf.read_bytes()
     image, meta = parse(elf, args.capacity << 20)
     check(bool(meta['flags'] & 1) == (args.variant == 'smp'), 'UP/SMP mismatch')
+    check(bool(meta['flags'] & 8) == (args.variant != 'no-report'), 'reporter mismatch')
     header = Path('kernel_image.h')
     if args.verify:
         check(audit(args.verify, image, meta) == header.read_text(), 'build record')

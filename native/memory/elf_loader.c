@@ -636,6 +636,15 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     bi->runtime_abi_version = UK_RUNTIME_ABI_VERSION;
     bi->struct_size         = sizeof(*bi);
     bi->nr_cpus             = cfg->nr_cpus ? cfg->nr_cpus : 1U;
+#ifdef UK_IOS
+    if ((img_info.flags & UK_IMG_FLAG_PAGE_REPORTING) &&
+        !(cfg->flags & UK_CFG_FLAG_NO_PAGE_REPORTING)) {
+        bi->flags |= UK_BOOT_FLAG_PAGE_REPORTING;
+        /* By late_initcall Linux has switched off the loader stack and
+         * may return the unpacked initrd and bootstrap pages to the buddy. */
+        arena->report_start = align_up(max_load_end, page);
+    }
+#endif
     bi->arena_base          = (uint64_t)(uintptr_t)arena->base;
     bi->ram_size            = arena->size;
     bi->initrd_gpa          = initrd_gpa;

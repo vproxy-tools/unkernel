@@ -4,6 +4,7 @@
 #include "kernel_image.h"
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <errno.h>
 #include <mach-o/loader.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@ struct console {
     char log[131072];
     size_t used;
     const char *input;
+    size_t line;
     dispatch_semaphore_t wake;
 };
 
@@ -28,6 +30,19 @@ static int64_t output(void *p, uint64_t src, uint64_t n)
     REQUIRE(n < sizeof(c->log) - c->used);
     memcpy(c->log + c->used, c->base + src, n);
     c->used += n;
+    for (size_t i = c->used - n; i < c->used; ++i) {
+        if (c->log[i] != '\n')
+            continue;
+        if (!strncmp(c->log + c->line, "@RAM ", 5)) {
+            struct task_vm_info info;
+            mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+            REQUIRE(!task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count));
+            char phase[16];
+            REQUIRE(sscanf(c->log + c->line, "@RAM %15s", phase) == 1);
+            printf("\nSAMPLE %s %llu\n", phase, info.phys_footprint);
+        }
+        c->line = i + 1;
+    }
     return n;
 }
 
@@ -181,6 +196,33 @@ static void lifecycle(uk_config_t cfg)
     puts("PASS lifecycle");
 }
 
+static void bad_reports(uk_vm_t *vm)
+{
+    uk_arena_t *a = vm->arena;
+    uint64_t page = a->alignment, vec = a->size - page, g = vec - page;
+    struct uk_free_range *ranges = (void *)(a->base + vec);
+    ranges[0] = (struct uk_free_range){g, page};
+    a->base[g] = 0xa5;
+    void *handle;
+    REQUIRE(uk_arena_retain_rw_slice(vm, g - 1, 1, &handle));
+    struct uk_free_range invalid[] = {
+        {g - page, 0}, {g - page + 1, page}, {g - page, page - 1},
+        {a->size, page}, {g - page, UINT64_MAX}, {0, page}, {UK_IMAGE_RW, page},
+        {vec, page}, {g, page}, {g - page, page}, {g - page * 2, page}
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        ranges[1] = invalid[i];
+        REQUIRE(uk_report_free(a, vec, 2, g - page * 2) == -EINVAL);
+        REQUIRE(a->base[g] == 0xa5);
+    }
+    REQUIRE(uk_report_free(a, vec, 0, 0) == -EINVAL);
+    REQUIRE(uk_report_free(a, vec, UK_REPORT_MAX + 1, 0) == -EINVAL);
+    REQUIRE(uk_report_free(a, a->size - 1, 1, 0) == -EINVAL);
+    uk_arena_release_handle(handle);
+    memset(a->base + g, 0, page * 2);
+    puts("PASS invalid batches");
+}
+
 void check_boot(const char *kernel, const char *initrd, unsigned mib, const char *test)
 {
     static struct console c;
@@ -189,14 +231,18 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     c.wake = dispatch_semaphore_create(0);
     uk_host_ops_t ops = {.console_write = output, .console_read = input, .notify = notify,
                          .user_data = &c};
+    const char *mode = getenv("REPORT") ?: "map";
+    int pressure = !strcmp(test, "scatter") || !strcmp(test, "cluster");
     int smp = !strcmp(test, "smp");
     int abi = !strcmp(test, "abi");
-    uk_config_t cfg = {.abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = (UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP) ? 2 : 1,
+    uk_config_t cfg = {.abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = 1 + (UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP),
         .kernel_path = kernel, .initrd_path = initrd, .memory_bytes = (uint64_t)mib << 20,
         .ops = &ops, .cmdline = abi ? "console=hvc0 rdinit=/usr/bin/abitest" :
                                      "console=hvc0 rdinit=/init"};
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
+    if (!strcmp(mode, "off"))
+        cfg.flags |= UK_CFG_FLAG_NO_PAGE_REPORTING;
     reject_bad_config(cfg);
     if (getenv("LIFECYCLE") && mib == 512) {
         unsetenv("LIFECYCLE");
@@ -211,21 +257,38 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     printf("VM ram=%u cpus=%u test=%s base=%p residue=%lu\n", mib, cfg.nr_cpus, test,
            c.base, (uintptr_t)c.base % 65536);
     boundaries(vm, &c);
+    uk_arena_t *a = vm->arena;
+    if (pressure) {
+        if (a->report_start)
+            bad_reports(vm);
+        a->observe = !strcmp(mode, "observe");
+        a->inject = !strcmp(mode, "partial") ? 1 : !strcmp(mode, "lost") ? 2 : 0;
+        printf("REPORT %s\n", mode);
+    }
     int sent = 0;
     for (;;) {
         uk_exit_t e = uk_resume(vm);
+        if (e.kind == UK_EXIT_ERROR && a->inject == 2) {
+            REQUIRE(e.exit_code == -EFAULT && a->mapping_lost && a->injected);
+            puts("PASS lost mapping stopped VM");
+            break;
+        }
         if (e.kind == UK_EXIT_HALT) {
             printf("halt=%d\n", e.exit_code);
             REQUIRE(!e.exit_code && strstr(c.log, "canary OK") && !strstr(c.log, "FAIL "));
-            REQUIRE(smp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
+            REQUIRE(!pressure || strstr(c.log, "MEMORY_OK"));
+            REQUIRE(pressure || (smp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&
-                    strstr(c.log, "child=42"));
+                    strstr(c.log, "child=42")));
             break;
         }
         REQUIRE(e.kind == UK_EXIT_IDLE || e.kind == UK_EXIT_YIELD);
         if (!smp && !abi && !sent && strstr(c.log, " # ")) {
             c.input = "uname -m; echo pipe_ok | tr a-z A-Z; sh -c 'echo child=$((6*7))'; poweroff\n";
+            if (pressure)
+                c.input = !strcmp(test, "cluster") ? "/pressure cluster; poweroff\n" :
+                                                    "/pressure scatter; poweroff\n";
             sent = 1;
         }
         if (*c.input)
@@ -233,6 +296,13 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         else if (e.kind == UK_EXIT_IDLE && e.timeout_ns)
             dispatch_semaphore_wait(c.wake, dispatch_time(DISPATCH_TIME_NOW,
                 e.timeout_ns < 0 || e.timeout_ns > 10000000 ? 10000000 : e.timeout_ns));
+    }
+    printf("STATS batches=%llu bytes=%llu ns=%llu injected=%d\n",
+           a->batches, a->remapped, a->report_ns, a->injected);
+    if (pressure && a->inject != 2) {
+        REQUIRE(a->report_start ? a->batches > 1 : !a->batches);
+        REQUIRE((a->observe || !a->report_start) ? !a->remapped : a->remapped);
+        REQUIRE(!a->inject || a->injected);
     }
     c.base[c.size - 1] = 0xa5;
     uk_destroy(vm);

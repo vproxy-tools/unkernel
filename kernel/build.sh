@@ -365,6 +365,14 @@ build_native() {
 	"${k[@]}" "${frags[@]}"
 	check_config "$out" "${frags[@]}"
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
+	if [[ ${KW_PAGE_REPORTING:-1} == 0 ]]; then
+		"$ksrc/scripts/config" --file "$out/.config" --disable PAGE_REPORTING
+		"${k[@]}" olddefconfig
+		grep -qx '# CONFIG_PAGE_REPORTING is not set' "$out/.config"
+		out_elf="no-report-$out_elf"
+	else
+		grep -qx CONFIG_PAGE_REPORTING=y "$out/.config"
+	fi
 	if [ "$variant" = smp ]; then
 		grep -qx CONFIG_SMP=y "$out/.config"
 	fi

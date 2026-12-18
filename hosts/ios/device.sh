@@ -50,6 +50,26 @@ case "$1" in
         for residue in 0 16384 32768 49152; do
             grep -qh "residue=$residue" "$log"/smp-?.log
         done ;;
+    no-report)
+        install_app no-report
+        launch no-report DEVICECTL_CHILD_CHECK=scatter
+        grep -q '^STATS batches=0 bytes=0' "$log/no-report.log" ;;
+    I3)
+        for v in up smp; do
+            install_app "$v"
+            launch "$v-partial" DEVICECTL_CHILD_CHECK=scatter DEVICECTL_CHILD_REPORT=partial
+            grep -q 'injected=1' "$log/$v-partial.log"
+        done
+        for mode in map observe off; do
+            launch "$mode" DEVICECTL_CHILD_RAM_MIB=512 DEVICECTL_CHILD_CHECK=scatter DEVICECTL_CHILD_REPORT="$mode"
+        done
+        launch cluster DEVICECTL_CHILD_RAM_MIB=512 DEVICECTL_CHILD_CHECK=cluster
+        DEVICECTL_CHILD_CHECK=scatter DEVICECTL_CHILD_REPORT=lost \
+            xcrun devicectl device process launch --console --device "$UDID" \
+            --timeout 60 io.vproxy.unkernel >"$log/lost.log" 2>&1
+        grep -q 'PASS lost mapping stopped VM' "$log/lost.log"
+        grep -q '^RESULT 0' "$log/lost.log"
+        python3 ../../../hosts/ios/compare.py "$log" ;;
     *) exit 2 ;;
 esac
 echo "$log"

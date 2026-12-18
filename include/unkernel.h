@@ -80,6 +80,7 @@ typedef struct uk_config {
 } uk_config_t;
 
 /* Config flags */
+#define UK_CFG_FLAG_NO_PAGE_REPORTING (1U << 1) /* Disable iOS free-page reporting */
 #define UK_CFG_FLAG_FORCE_HIGH_ARENA (1U << 0) /* Require arena_base > 4 GiB (test/audit) */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
@@ -90,7 +91,8 @@ UK_API void     uk_destroy(uk_vm_t *vm);
 UK_API uint8_t *uk_arena_retain(uk_vm_t *vm, uint64_t *out_size, uint64_t *out_rw_start);
 UK_API void     uk_arena_release(uint8_t *arena_base);
 
-/* Range-checked RW slice for public zero-copy views (prevents view.buffer escape to Guard/RX/RO) */
+/* Range-checked RW views. Keep the guest allocation live until release:
+ * a host handle prevents remapping but cannot prevent Linux reallocation. */
 UK_API uint8_t *uk_arena_retain_rw_slice(uk_vm_t *vm, uint64_t offset, uint64_t len, void **out_handle);
 UK_API void     uk_arena_release_handle(void *arena_handle);
 

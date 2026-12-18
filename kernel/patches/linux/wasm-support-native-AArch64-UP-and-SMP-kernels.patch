@@ -25,7 +25,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
  # KW_NATIVE also selects the compiler target before Kconfig runs.
  config KW_NATIVE
 -	def_bool "$(KW_NATIVE)" = "x86_64"
-+	select PAGE_REPORTING
++	imply PAGE_REPORTING
 +	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
  
  # One instance of the kernel module per CPU, each on its own host thread
