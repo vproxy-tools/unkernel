@@ -1,10 +1,12 @@
 # unkernel Native 化架构评估与实施计划（NATIVE_PLAN）
 
-> **调研与审阅基准**：本计划基于本仓库实际源码核查编写，并已吸收 WSL2 实测编译链接实验与对抗性审阅的全部修订意见（覆盖 Linux `v7.3.4` base `7595a62d45ee` + `kernel/patches/linux/` 41 个补丁、`include/kw_emu.h` ABI v4、Zig 0.16 `kwemu`、及 `js/core/` + `js/node/` SDK）。
+> **当前实现**　Windows x86_64、Linux x86_64 / AArch64 和 macOS AArch64 均支持 Native UP/SMP 内核、Node.js 绑定与 Go SDK/CLI。下文保留各阶段的设计和验收目标。实际构建与测试步骤见 [Native 构建说明](native/README.md)。
 >
-> **总目标与阶段收敛**：不修改 V8，不做 WASM 中间过渡方案，不维护自研 JIT。将 Linux Kernel + `kwemu`（Native 解释器）+ 原生运行时封装为**跨语言动态链接库 `libunkernel`**（Windows `libunkernel.dll` / Linux `libunkernel.so` / macOS `libunkernel.dylib`），对外暴露统一 C ABI（`include/unkernel.h`）。项目收敛为两个阶段，**当前仅执行第一阶段**：
-> - **第一阶段（已完成，M0–M5 全验收通过）**：在 **WSL2 (`Ubuntu-WSL2`)** 构建外置 `vmlinux.elf` / `vmlinux-smp.elf`（`arch/wasm` + `CONFIG_KW_NATIVE`）与 `base.cpio`，在 **Windows 原生环境（MSVC `cl`+`ml64`）** 构建 `libunkernel.dll` 与 **Node.js N-API 绑定**，复用现有 `js/core/` 与 `js/node/` Host 实现（Console、Block、Network/WebTransport、vsock、9P、现有 SDK），Core 彻底脱离 WASM、JSPI 与 V8。
-> - **第二阶段（规划就绪，待启动）**：保持 `libunkernel` 核心架构不变（`include/unkernel.h` 仅按需追加向后兼容辅助导出如 `uk_resume_out`），在 `hosts/go/` 下使用 **Go（`go 1.26.0`，`GOTOOLCHAIN=auto`）** 实现独立 Native Host 与 Go SDK/CLI。核心能力聚焦 **直连网络 + WebTransport、9P 宿主机目录挂载、友好交互 TTY / `Exec`、持久化磁盘与多核 SMP**，全纯 Go 设备生态（零 `cgo`/零 GLib/零 `vcpkg`），并通过公共 `transport/framing` 包与本仓库 `server/` 共享传输协议（未来接入 JVM 仅需新增 Java Host）。
+> **第一阶段 M0–M5**　`libunkernel` 通过统一 C ABI 加载宿主架构的 `vmlinux.elf` 或 `vmlinux-smp.elf`，由 kwemu 执行 AArch64 用户程序。Node.js 使用 N-API 绑定并复用 JS 设备栈。
+>
+> **第二阶段 G0–G3**　Go 1.26 实现独立的设备栈、SDK 与 CLI。Windows 用 Win32 调用动态库，Linux 和 macOS 通过 cgo 调用。网络协议与 `server/` 共用 `transport/framing`。
+>
+> **AArch64**　Apple Silicon 上由 OrbStack 的 Linux arm64 容器构建内核和 `base.cpio`。两端共用同一套 ELF，分别编译宿主动态库、Node.js 插件及 Go CLI。ELF 段按链接器最大页大小对齐，加载器按宿主页大小设置权限，来宾页保持 4 KiB。详见 [macOS 与 OrbStack](native/README.md#apple-silicon-and-orbstack)。
 
 ---
 
@@ -14,7 +16,7 @@
 | --- | --- | --- |
 | **1. 内核镜像构建环境** | **WSL2 (`Ubuntu-WSL2`)** 编 `vmlinux.elf` + `base.cpio`，**Windows 原生**编 `libunkernel.dll` / N-API 并测试 | 本机默认 `Ubuntu` 为 WSL1，脚本必须显式指定 `wsl -d Ubuntu-WSL2`；规避 NTFS 大小写冲突与 Kbuild 缺 POSIX API 问题 |
 | **2. Windows 首选工具链** | **MSVC (`cl.exe` + `ml64.exe`) 或 Clang-MSVC** | 与 Windows Node.js `24.19.0` N-API 原生 100% 兼容；配合 VEH 诊断 + `llvm-symbolizer` 定位内核 ELF 符号 |
-| **3. 内核树架构目录** | 在现有 **`arch/wasm`** 下新增 **`CONFIG_KW_NATIVE`**（命令行传 `KW_NATIVE=x86_64`） | 最大复用 arm64 uapi/signal/ptrace/mm 与 41 个补丁；`KW_NATIVE=` 确保 Kconfig 探测前即切好 `--target` |
+| **3. 内核树架构目录** | 在现有 **`arch/wasm`** 下新增 **`CONFIG_KW_NATIVE`**（命令行传 `KW_NATIVE=x86_64` 或 `KW_NATIVE=aarch64`） | 最大复用 arm64 uapi/signal/ptrace/mm 与现有补丁；`KW_NATIVE=` 确保 Kconfig 探测前即切好 `--target` |
 | **4. 跨平台上下文切换** | **零 Boost 依赖双层极简汇编**（覆盖 `win-x64` / `linux-x64` / `linux-aarch64` / `macos-aarch64`） | **已取消 `-ffixed-r15` 依赖**（实测 Clang 21.1.8 不支持）；`__switch_to_asm` 正常保存/恢复全部 ABI 非易失寄存器 |
 | **5. `vmlinux.elf` 交付方式** | **总是外置加载，不嵌入 DLL**；`uk_create()` 传入文件路径 | 便于独立升级内核、切换 UP/SMP/Debug 镜像，通过内部 ABI 头校验镜像兼容性 |
 | **6. Per-CPU / `current` 寻址** | **UP：实例私有全局 `uk_boot_cpu`；SMP：对齐内核栈底 `+0x08` 定位**（保留 `+0x00` 给 Linux `STACK_END_MAGIC`） | 零编译器特殊 flag、零 Zig/汇编冲突，兼容 Linux 原生栈溢出检测，x86_64 与 aarch64 通用 |
@@ -68,7 +70,7 @@
 | 8 | **P1** | `arch/wasm/kernel/irq.c:5732` | UP 下 `wasm_host_irqs` 用非原子 `READ_ONCE`+`WRITE_ONCE(0)`，与跨线程 `uk_raise_irq()` 存在丢中断竞态；且位编号与位掩码语义易混。 | Native 下 UP 与 SMP 均统一用原子 `xchg(&wasm_host_irqs, 0)`；C API 明确命名为 `uk_raise_irq_mask(vm, uint32_t mask)`。 |
 | 9 | **P1** | `js/core/virtio.ts:117` | `virtio.ts` 通过 `buffer instanceof SharedArrayBuffer` 判断是否走原子读写，普通外部 `ArrayBuffer` 在 SMP 下会退化为非原子。 | M5（SMP）中将跨线程共享队列索引/同步控制字收口到 Native 层原子辅助函数，JS 仅保留设备业务逻辑。 |
 | 10 | **P1** | `src/cpu/core.zig:18`<br>`build.zig:282`<br>`src/a64/tier.zig:176` | `core.smp` 限死 `isWasm()`、`.single_threaded = true`；`tier.zig:177` 对 `code_epoch` 用普通 `volatile` 读而非 `@atomicLoad(..., .acquire)`，在 ARM64 弱内存序下不安全。 | M1 新增 freestanding PIC + no-red-zone `libkwemu.a`；M5 全面审计并修复 `core.smp`、`code_epoch`、`irq_pending`、`pair_lock`、`excl.zig`、`lse.zig` 内存序。 |
-| 11 | **P1** | `scripts/Makefile.clang:11357`<br>`arch/wasm/Kconfig:463`<br>`scripts/mod/modpost.c` | `CLANG_TARGET_FLAGS_wasm` 早于 `.config` 求值；`KW_PARK` 为不可配 `def_bool y`；Native ELF 首次真正触发 `modpost` section mismatch 检查。 | 命令行传 `KW_NATIVE=x86_64`；`KW_PARK` 改为 `bool`；M1 顺手清理 `modpost` 报出的 `__init` 标注。 |
+| 11 | **P1** | `scripts/Makefile.clang:11357`<br>`arch/wasm/Kconfig:463`<br>`scripts/mod/modpost.c` | `CLANG_TARGET_FLAGS_wasm` 早于 `.config` 求值；`KW_PARK` 为不可配 `def_bool y`；Native ELF 首次真正触发 `modpost` section mismatch 检查。 | 命令行传 `KW_NATIVE=x86_64` 或 `KW_NATIVE=aarch64`；`KW_PARK` 改为 `bool`；M1 顺手清理 `modpost` 报出的 `__init` 标注。 |
 | 12 | **P1** | Windows CET / 栈溢出 / 重入 / VEH | 开启 CET Shadow Stack 时自切栈存在兼容性风险；16/32 KiB 栈高水位未实测；VEH 仅可用于诊断不能承诺任意崩溃安全恢复；JS 回调重入 `resume()`/`destroy()` 风险。 | M0 独立验证 CET 与切栈；M1 初期用 64 KiB 栈 + Canary 实测水位；`uk_vm` 状态机显式禁止重入（返回 `-EBUSY` / 延迟释放）；VEH 定位为诊断转储。 |
 
 ---
@@ -114,11 +116,11 @@
 
 ### 3.2 跨平台双层上下文切换设计（零 Boost 依赖、无固定寄存器假设）
 
-严格解耦为 **两层边界**，覆盖 `windows-x64`、`linux-x64`、`linux-aarch64`、`macos-aarch64` 全部 4 平台（合计 5 个小文件约 ~205 行纯净汇编）：
+严格解耦为 **两层边界**，覆盖 `windows-x64`、`linux-x64`、`linux-aarch64`、`macos-aarch64` 全部 4 平台：
 
 1. **边界 1：`vmlinux.elf` 内部 `Task A ↔ Task B`（与宿主 OS 无关，仅 2 套 ISA）**
    - `x86_64`（`win-x64` 与 `linux-x64` 共用同一份 `vmlinux-x86_64.elf`）：~35 行 `__switch_to_asm` + `ret_from_fork_asm`，正常保存/恢复全部 SysV callee-saved 寄存器（`rbp, rbx, r12..r15`），写 `prev->thread.sp`，返回 `prev` 作为 `last`。
-   - `aarch64`（`linux-aarch64` 与 `macos-aarch64` 共用同一份 `vmlinux-aarch64.elf`）：~30 行 `__switch_to_asm`（`-mgeneral-regs-only`），正常保存/恢复 `x19..x30`，**绝不触碰 `x18`**（macOS 平台保留寄存器）。
+   - `aarch64`（Linux 与 macOS 共用 ELF）由 `switch-arm64.S` 切换内核任务栈，保存并恢复 `x19..x30` 和 `d8..d15`。内核和 Zig 的 `libkwemu.a` 都保留 macOS 平台寄存器 `x18`。
    - **Per-CPU / `current` 定位（无 `-ffixed-r15`，兼容 Linux `STACK_END_MAGIC`）**：
      - **UP**：直接访问每实例私有全局 `uk_boot_cpu`（零开销）；
      - **SMP**：`arena_base` 按 `≥ THREAD_SIZE`（64 KiB）对齐，Linux buddy 分配的 `task_stack_page` 天然 `THREAD_SIZE` 对齐。因启用 `CONFIG_THREAD_INFO_IN_TASK=y` 时 Linux `fork.c` 仍会在栈底偏移 `+0x00` 写入 `STACK_END_MAGIC`，故栈底布局避开 `+0x00`：
@@ -136,8 +138,8 @@
    - `native/arch/win64_x86_64.asm`（MASM，~70 行，M0 实现）：
      - `uk_arch_enter(uk_vcpu_t *vcpu)`（MS x64 `rcx = vcpu`）：保存 MS x64 全部 callee-saved（`rbx, rbp, rdi, rsi, r12..r15` + **`XMM6..XMM15`、`MXCSR`、`x87 FCW`**，防止 `libkwemu.a` 破坏 Node/V8 浮点状态），存 `rsp → vcpu->central_sp`，切 `rsp ← vcpu->kernel_sp`（首次冷启动传入 `rdi = boot_info_va` 并跳转 `_start`；恢复时 pop SysV callee-saved 并把 `vcpu->yield_ret` 放 `rax` 后 `ret`）。
      - `uk_arch_yield(void *host_vcpu, struct uk_yield_req *req)`（SysV x64 `rdi = vcpu, rsi = req`，通过 `uk_boot_info->yield_entry` 指针调用）：保存 SysV callee-saved，存 `rsp → vcpu->kernel_sp`、`rsi → vcpu->active_req`，切 `rsp ← vcpu->central_sp`，恢复 `FCW`/`MXCSR`/`XMM6..15` 与 MS x64 callee-saved，返回 `uk_resume()`！
-   - `native/arch/linux_x86_64.S`（GAS，~30 行，后续扩展）：保存 SysV callee-saved，切换 `central_sp` ↔ `kernel_sp`。
-   - `native/arch/unix_aarch64.S`（GAS，~40 行，`linux-aarch64` 与 `macos-aarch64` 共用单文件）：保存 `x19..x30` + **`d8..d15`**（因 `libkwemu.a` 用宿主 FP/SIMD），**绝不碰 `x18`**，严守 16 字节 `sp` 对齐，`#ifdef __APPLE__` 区分 `_` 符号前缀。
+   - `native/arch/linux_x86_64.S`（GAS）：保存 SysV callee-saved，切换 `central_sp` ↔ `kernel_sp`。
+   - `native/arch/unix_aarch64.S` 在宿主栈与内核栈之间切换，保存并恢复 `x19..x30`、`d8..d15`、`FPCR` 和 `FPSR`，保留 `x18`，保持栈指针 16 字节对齐。
 
 3. **Central Stack 协程分发与状态机防重入**：
    - `uk_vm_t` 维护显式原子状态：`IDLE → RUNNING → IN_HOST_CALLBACK → IDLE` / `HALTED` / `DESTROYING`。
@@ -393,8 +395,8 @@ unkernel/
 │   ├── tools/gen_device_abi.mjs   # [新] 由声明式清单自动生成 64 个设备导入的 C/TS/Go 包装与 op_id
 │   ├── arch/                      # 边界 2 切栈与 ABI 跳板（4 平台仅 3 文件 ~140 行）
 │   │   ├── win64_x86_64.asm       # [M0] MSVC ml64: Central↔Kernel + MS↔SysV + XMM6..15/MXCSR/FCW
-│   │   ├── linux_x86_64.S         # [后续] Linux x64 GAS
-│   │   └── unix_aarch64.S         # [后续] Linux & macOS ARM64 共用 GAS (保存 d8..d15、避开 x18)
+│   │   ├── linux_x86_64.S         # Linux x64 GAS
+│   │   └── unix_aarch64.S         # Linux & macOS ARM64 共用 GAS (保存 d8..d15、避开 x18)
 │   ├── memory/                    # Refcounted uk_arena_t (VirtualAlloc/Protect) + ELF64 PIE Loader (.note + RELATIVE + GLOB_DAT)
 │   ├── runtime/                   # uk_vm 状态机(防重入)、uk_resume 协程循环、原生时钟/随机快路径、VEH 诊断、M5 SMP 线程
 │   ├── api/                       # unkernel.h 导出实现
@@ -494,7 +496,7 @@ unkernel/
 | **Network（WebTransport）** | **`github.com/quic-go/webtransport-go`** + 零重依赖公共包 **`transport/framing`** | **G2a（优先）** | `server/go.mod` 当前为 `quic-go v0.43.0` + `webtransport-go v0.8.0`（Draft-02 / `0x2b603742`），与 `v0.14.0`（Draft-16 / `0x2c7cf000`）协议不兼容，且 `quic-go v0.43.0` 受 `GO-2025-4233` / `GO-2026-5676` 影响。G2a 先抽离纯标准库 `transport/framing`（不依赖 `quic-go`/gVisor）并完成兼容互通验证，**在发布前（紧随 G2a 验证后，不必等到 G4）** 协同升级 `server/` 与 `hosts/go/` 依赖并通过 `govulncheck` 及浏览器/Node 回归。`InitCaps()` 返回 `0`。 |
 | **Network（直连 NAT）** | **`gvisor.dev/gvisor/pkg/tcpip` + `containers/gvisor-tap-vsock` 生命周期修复层** | **G2b** | 上游 `gvisor-tap-vsock v0.9.1` `Close()` 仅关 `portsForwarder`，实测存在 DNS/DHCP/TCP dispatcher goroutine 泄漏，且默认仅注册 IPv4/ARP/TCP/UDP/ICMPv4、无 `AllowHostLoopback` 字段。G2b 维护生命周期修复层完整关闭并等待 DNS/DHCP/TCP/UDP/Stack，通过预热+20 轮压测+`goleak` 验证零泄漏；**自研 `AllowHostLoopback`（默认关闭）**；首版支持 IPv4 NAT + ARP/DHCP/DNS + TCP/UDP + Host→Guest 端口转发，IPv6 NAT 独立验证后再启用；`InitCaps()` 返回 `KWNET_INIT_CAPS | 1500`。 |
 | **9P 文件系统（`fs9p`）** | **`github.com/hugelgupf/p9 v0.5.1`** + 显式 **`ExportRouter`** + Go 1.26 **`os.Root`** | **G3** | **P1-2 修正**：`hugelgupf/p9` 原生 `Attacher.Attach()` 不接收 `aname`（上游在 attach 后将 `aname` 当路径 walk），须显式在 `kwvsock:564` 连接层实现 `ExportRouter`，按首次 `Tattach.aname` 独占绑定对应 `os.Root`（拒绝同 Export 二次连接 `EBUSY`，对齐 `js/core/9p.ts:592`），支持 `:ro` 与 Windows 保留名过滤。 |
-| **跨平台与周边增强** | Linux/macOS `libunkernel` 汇编 + `lib_unix.go`、镜像下载缓存与 `.kwsparse` 解包 | **G4（扩展）** | 在 Windows Go Host 全功能闭环后补齐 Linux/macOS 打包与镜像管理。 |
+| **跨平台与周边增强** | Linux/macOS `libunkernel` 汇编 + `lib_unix.go`、镜像下载缓存与 `.kwsparse` 解包 | **G4（扩展）** | Linux/macOS 已支持原生构建，镜像管理可单独扩展。 |
 
 **明确非目标（长期不做，控边界）**：
 - 图形与外设虚拟设备：`kwfb`、`kwinput`、`kwsnd`、`kwcam`、`kwusb`、`kwbt`、`kwshm`、WebGL/Vulkan/VA-API（统一返回 `-ENODEV`）。
@@ -549,7 +551,7 @@ unkernel/
     └── internal/
         ├── abi/
         │   ├── lib_windows.go  # 零 cgo: syscall.NewLazyDLL + 进程级静态 NewCallback + VM ID 表
-        │   ├── lib_unix.go     # [G4] Linux/macOS (cgo / purego)
+        │   ├── lib_unix.go     # [G4] Linux/macOS (cgo)
         │   └── device_abi_gen.go # [自动生成] 64 设备号 + ABI 布局编译期校验
         ├── runtime/vm.go       # CPU 0 LockOSThread 循环、幂等 Close 状态机、Arena 生命周期、SMP
         ├── disk/file.go        # os.File ReadAt/WriteAt/Sync 块设备 (erofs + ext4)
@@ -574,4 +576,4 @@ unkernel/
 | **G2a**<br>WebTransport L2 桥与依赖安全升级 | ① 抽离 `server/chunk.go` 为零重依赖公共模块 `transport/framing`（含协议测试向量）；② 在 `hosts/go/` 实现 `NetDevice` 与 `netdev/webtransport/`，先固定 `webtransport-go v0.8.0`/`quic-go v0.43.0` 基线完成与 `server/` 互通；③ 互通通过后（发布前，不推迟至 G4）协同升级 `server/` 与 `hosts/go/` 至无已知高危漏洞版本并跑 `govulncheck` + 浏览器/Node 兼容回归。 | Go CLI 连接 WSL2 `unkernel-net-server` + TAP：① 大包分片重组、ICMP `ping` 与 TCP HTTP/IPv6 帧透传全通；② 服务端断线/重连/VM `Close()` 后经 `goleak` 检查无 goroutine 泄漏；③ 升级后 `govulncheck` 无 `GO-2025-4233`/`GO-2026-5676` 且 `server/` 既有测试与浏览器/Node 零回退。 |
 | **G2b**<br>直连纯 Go NAT + 端口转发 + 访问策略 | 实现 `netdev/nat/`（基于 `gvisor/pkg/tcpip` + 修复 `gvisor-tap-vsock` 生命周期回收，完整关闭并等待 DNS/DHCP/TCP/UDP/Stack），支持 IPv4 NAT、ARP/DHCP/DNS、Host→Guest 端口转发及自研 `AllowHostLoopback` 策略。 | ① Guest 可 `apk`/`curl` 访问外网、宿主机经端口转发访问 Guest HTTP 服务；② 默认拦截 Guest 访问宿主机 loopback，显式开启后放行；③ **硬门禁**：预热 2 轮建立稳定基线后，循环 20 轮创建→联网→`Close()` + 等待退出 + GC，经 `goleak` + 句柄/内存检查零泄漏（异常时自动输出 goroutine profile）。 |
 | **G3**<br>9P 宿主机文件访问（`os.Root` 沙箱） | 实现 `fs9p/`：`hugelgupf/p9 v0.5.1` + `kwvsock:564` `ExportRouter`（按首次 `Tattach.aname` 独占绑定 Export，拒绝同 Export 二次连接 `EBUSY`）+ Go 1.26 `os.Root`（含 `Rename`/`Chmod`/`Symlink`/`Readlink` 等完整能力）+ `:ro` 与 Windows 保留名过滤；经 `kwtty` 执行 `kw9p`。 | ① 多挂载点并发挂载进 Alpine/Debian，读写/创建/重命名/删除与宿主机实时同步；② `:ro` 拒绝写入（`EROFS`），重复 attach 同一 Export 返回 `EBUSY`；③ `../`、符号链接越界、Windows 保留名均被拦截；④ 4 核并发读写与反复挂载/卸载经 `goleak` 验证零泄漏。 |
-| **G4**<br>*(后续扩展)*<br>跨平台与周边完善 | 补齐 `libunkernel` Linux/macOS 汇编（`linux_x86_64.S` / `unix_aarch64.S`）与 `hosts/go/internal/abi/lib_unix.go` / `term_unix.go`；按需补充镜像下载缓存与 `.kwsparse` 解包。 | Linux/macOS 原生跑通 G0–G3 验收套件并产出多平台独立 CLI 二进制。 |
+| **G4**<br>跨平台与周边完善 | Linux/macOS 的汇编、动态库加载与终端支持已实现。镜像管理可独立扩展。 | 在 Linux/macOS 原生运行 G0–G3 验收套件，构建各平台 CLI。 |

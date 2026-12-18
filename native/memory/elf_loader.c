@@ -24,7 +24,6 @@
 #define ELFCLASS64       2
 #define ELFDATA2LSB      1
 #define ET_DYN           3
-#define EM_X86_64        62
 
 #define PT_LOAD          1
 #define PT_DYNAMIC       2
@@ -43,9 +42,20 @@
 #define DT_RELAENT       9
 #define DT_JMPREL        23
 
-#define R_X86_64_NONE     0
-#define R_X86_64_GLOB_DAT 6
-#define R_X86_64_RELATIVE 8
+#define UK_R_NONE          0
+#if defined(__aarch64__)
+#define UK_ELF_MACHINE     183
+#define UK_IMAGE_ARCH      UK_ARCH_AARCH64
+#define UK_ARCH_NAME       "aarch64"
+#define UK_R_GLOB_DAT      1025
+#define UK_R_RELATIVE      1027
+#else
+#define UK_ELF_MACHINE     62
+#define UK_IMAGE_ARCH      UK_ARCH_X86_64
+#define UK_ARCH_NAME       "x86_64"
+#define UK_R_GLOB_DAT      6
+#define UK_R_RELATIVE      8
+#endif
 
 #define SHN_UNDEF        0
 #define STB_WEAK         2
@@ -184,8 +194,11 @@ static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
     }
 
     uint64_t total = (uint64_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc((size_t)total);
-    if (!buf) {
+    /* Release large scratch images immediately even when a different
+     * host thread starts each VM. libc may retain one heap per thread. */
+    uint8_t *buf = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
         close(fd);
         uk_set_err(err, err_cap, "out of memory reading '%s' (%llu bytes)",
                    path, (unsigned long long)total);
@@ -200,13 +213,13 @@ static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
             if (errno == EINTR)
                 continue;
             int e = errno;
-            free(buf);
+            munmap(buf, (size_t)total);
             close(fd);
             uk_set_err(err, err_cap, "read '%s' failed: %s", path, strerror(e));
             return NULL;
         }
         if (n == 0) {
-            free(buf);
+            munmap(buf, (size_t)total);
             close(fd);
             uk_set_err(err, err_cap, "unexpected EOF reading '%s'", path);
             return NULL;
@@ -280,8 +293,8 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         uk_set_err(err, err_cap, "not a 64-bit little-endian ELF image");
         goto cleanup;
     }
-    if (eh.e_type != ET_DYN || eh.e_machine != EM_X86_64) {
-        uk_set_err(err, err_cap, "expected PIE x86_64 ELF (got type=%u machine=%u)",
+    if (eh.e_type != ET_DYN || eh.e_machine != UK_ELF_MACHINE) {
+        uk_set_err(err, err_cap, "expected PIE " UK_ARCH_NAME " ELF (got type=%u machine=%u)",
                    (unsigned)eh.e_type, (unsigned)eh.e_machine);
         goto cleanup;
     }
@@ -320,9 +333,9 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
                    img_info.device_abi_version, UK_DEVICE_ABI_VERSION);
         goto cleanup;
     }
-    if (img_info.arch != UK_ARCH_X86_64) {
-        uk_set_err(err, err_cap, "image arch mismatch: got %u expected x86_64(%u)",
-                   img_info.arch, UK_ARCH_X86_64);
+    if (img_info.arch != UK_IMAGE_ARCH) {
+        uk_set_err(err, err_cap, "image arch mismatch: got %u expected " UK_ARCH_NAME "(%u)",
+                   img_info.arch, UK_IMAGE_ARCH);
         goto cleanup;
     }
     if (img_info.thread_size < 16384U || (img_info.thread_size & (img_info.thread_size - 1U)) != 0) {
@@ -343,6 +356,16 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     uint64_t max_non_rw_end = 0x10000ULL;
     uint64_t max_load_end   = 0x10000ULL;
 
+    /* Segment permissions follow host pages. Guest pages stay 4 KiB. */
+#ifdef _WIN32
+    const uint64_t page = 4096;
+#else
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (!page || page > 65536 || (page & (page - 1))) {
+        uk_set_err(err, err_cap, "unsupported host page size");
+        goto cleanup;
+    }
+#endif
     /* Copy PT_LOAD segments into Arena */
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         const Elf64_Phdr *ph = &phdrs[i];
@@ -361,13 +384,19 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             goto cleanup;
         }
 
+        uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz, page);
+        if ((ph->p_vaddr & (page - 1)) || seg_end > arena->size) {
+            uk_set_err(err, err_cap, "PT_LOAD incompatible with host page size %llu",
+                       (unsigned long long)page);
+            goto cleanup;
+        }
+
         memcpy(arena->base + ph->p_vaddr, file_buf + ph->p_offset, (size_t)ph->p_filesz);
         if (ph->p_memsz > ph->p_filesz) {
             memset(arena->base + ph->p_vaddr + ph->p_filesz, 0,
                    (size_t)(ph->p_memsz - ph->p_filesz));
         }
 
-        uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz, 4096ULL);
         if (seg_end > max_load_end)
             max_load_end = seg_end;
         if ((ph->p_flags & PF_W) == 0 && seg_end > max_non_rw_end)
@@ -419,7 +448,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
                 uint32_t rsym  = ELF64_R_SYM(relas[i].r_info);
                 uint64_t roff  = relas[i].r_offset;
 
-                if (rtype == R_X86_64_NONE)
+                if (rtype == UK_R_NONE)
                     continue;
                 if (roff < 0x10000ULL || roff + 8ULL > arena->size) {
                     uk_set_err(err, err_cap, "relocation offset 0x%llx out of bounds",
@@ -428,11 +457,11 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
                 }
 
                 uint64_t *slot = (uint64_t *)(arena->base + roff);
-                if (rtype == R_X86_64_RELATIVE) {
+                if (rtype == UK_R_RELATIVE) {
                     *slot = (uint64_t)((int64_t)base_va + relas[i].r_addend);
-                } else if (rtype == R_X86_64_GLOB_DAT) {
+                } else if (rtype == UK_R_GLOB_DAT) {
                     if (!symtab_va) {
-                        uk_set_err(err, err_cap, "R_X86_64_GLOB_DAT without DT_SYMTAB");
+                        uk_set_err(err, err_cap, "GLOB_DAT without DT_SYMTAB");
                         goto cleanup;
                     }
                     uint64_t sym_off = symtab_va + (uint64_t)rsym * sizeof(Elf64_Sym);
@@ -465,8 +494,8 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         const Elf64_Phdr *ph = &phdrs[i];
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
             continue;
-        uint64_t seg_start = ph->p_vaddr & ~4095ULL;
-        uint64_t seg_end   = align_up(ph->p_vaddr + ph->p_memsz, 4096ULL);
+        uint64_t seg_start = ph->p_vaddr & ~(page - 1);
+        uint64_t seg_end   = align_up(ph->p_vaddr + ph->p_memsz, page);
 #ifdef _WIN32
         DWORD prot;
         if (ph->p_flags & PF_W) {
@@ -498,6 +527,9 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             }
             prot = PROT_READ | PROT_WRITE;
         } else if (ph->p_flags & PF_X) {
+#if defined(__aarch64__)
+            __builtin___clear_cache((char *)arena->base + seg_start, (char *)arena->base + seg_end);
+#endif
             prot = PROT_READ | PROT_EXEC;
         } else {
             prot = PROT_READ;
@@ -519,7 +551,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     uint64_t cmdline_gpa = 0;
     if (cfg->cmdline && cfg->cmdline[0] != '\0') {
         size_t clen = strlen(cfg->cmdline) + 1;
-        if (clen > arena->size - cursor) {
+        if (cursor > arena->size || clen > arena->size - cursor) {
             uk_set_err(err, err_cap, "arena too small for cmdline");
             goto cleanup;
         }
@@ -543,7 +575,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     }
     if (initrd_src && initrd_size > 0) {
         cursor = align_up(cursor, 4096ULL);
-        if (initrd_size > arena->size - cursor) {
+        if (cursor > arena->size || initrd_size > arena->size - cursor) {
             uk_set_err(err, err_cap, "arena too small for initrd (%llu bytes)",
                        (unsigned long long)initrd_size);
             goto cleanup;
@@ -555,7 +587,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
 
     /* uk_boot_info */
     cursor = align_up(cursor, 64ULL);
-    if (sizeof(struct uk_boot_info) > arena->size - cursor) {
+    if (cursor > arena->size || sizeof(struct uk_boot_info) > arena->size - cursor) {
         uk_set_err(err, err_cap, "arena too small for uk_boot_info");
         goto cleanup;
     }
@@ -563,7 +595,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     cursor = align_up(cursor + sizeof(struct uk_boot_info), (uint64_t)img_info.thread_size);
 
     /* CPU 0 boot stack (aligned to thread_size so (sp & ~(thread_size - 1)) works identically) */
-    if ((uint64_t)img_info.thread_size > arena->size - cursor) {
+    if (cursor > arena->size || (uint64_t)img_info.thread_size > arena->size - cursor) {
         uk_set_err(err, err_cap, "arena too small for CPU 0 boot stack");
         goto cleanup;
     }
@@ -600,7 +632,13 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
 cleanup:
     if (arena)
         uk_arena_unref(arena);
+#ifdef _WIN32
     free(initrd_file_buf);
     free(file_buf);
+#else
+    if (initrd_file_buf)
+        munmap(initrd_file_buf, (size_t)initrd_file_size);
+    munmap(file_buf, (size_t)file_size);
+#endif
     return rc;
 }

@@ -81,6 +81,12 @@ function readPeImports(filePath: string): string[] {
 	return names;
 }
 
+function readMachNeeded(filePath: string): string[] {
+	// otool lists the dylib's own install name before its dependencies.
+	return execFileSync("otool", ["-L", filePath], { encoding: "utf8" })
+		.trim().split("\n").slice(2).map((line) => path.basename(line.trim().split(" (")[0]!));
+}
+
 function readElfNeeded(filePath: string): string[] {
 	const out = execFileSync("readelf", ["-d", filePath], { encoding: "utf8" });
 	const needed: string[] = [];
@@ -103,7 +109,7 @@ function getHandleCount(): number {
 	if (process.platform === "linux") {
 		return readdirSync("/proc/self/fd").length;
 	}
-	return 0;
+	return readdirSync("/dev/fd").length;
 }
 
 async function settleGc(): Promise<void> {
@@ -115,7 +121,8 @@ async function settleGc(): Promise<void> {
 
 test("M4: libunkernel shared library has zero WASM/V8/Node/libuv dependencies", () => {
 	assert.ok(existsSync(libPath), `Missing ${libPath}`);
-	const imports = process.platform === "win32" ? readPeImports(libPath) : readElfNeeded(libPath);
+	const imports = process.platform === "win32" ? readPeImports(libPath)
+		: process.platform === "darwin" ? readMachNeeded(libPath) : readElfNeeded(libPath);
 	assert.ok(imports.length > 0, "expected standard OS/CRT imports");
 	const forbidden = /node|v8|uv|libuv|wasm|binaryen|wasmtime|wasmer|napi/i;
 	const bad = imports.filter((name) => forbidden.test(name));

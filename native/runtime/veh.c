@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 /*
- * Diagnostic-only crash handler (Windows VEH / Linux SIGSEGV+SIGBUS chaining handler).
+ * Diagnostic-only crash handler (Windows VEH / POSIX SIGSEGV+SIGBUS chaining handler).
  * Prints exact ELF offset when an exception/signal originates inside an active
  * VM Arena so llvm-symbolizer can map it back to vmlinux.elf source lines.
  * Never attempts unsafe arbitrary exception recovery.
@@ -11,7 +11,11 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -94,7 +98,7 @@ void uk_veh_ensure_installed(void)
     InitOnceExecuteOnce(&g_veh_once, veh_init_cb, NULL, NULL);
 }
 
-#else /* POSIX / Linux */
+#else /* POSIX */
 
 static pthread_once_t   g_sig_once = PTHREAD_ONCE_INIT;
 static struct sigaction g_prev_sigsegv;
@@ -126,6 +130,12 @@ static void uk_sig_handler(int sig, siginfo_t *info, void *uctx)
         const ucontext_t *uc = (const ucontext_t *)uctx;
         rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
     }
+#elif defined(__linux__) && defined(__aarch64__)
+    if (uctx)
+        rip = ((ucontext_t *)uctx)->uc_mcontext.pc;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    if (uctx)
+        rip = ((ucontext_t *)uctx)->uc_mcontext->__ss.__pc;
 #endif
 
     uint64_t arena_base = 0;

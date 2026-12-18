@@ -146,8 +146,9 @@ test("M3: NetStack direct networking, vm.spawn()/vm.exec() (kwtty over vsock), v
 	assert.match(ptyOut, /PTY_NATIVE_OK/);
 
 	// 5. vm.fetch() inbound to guest loopback HTTP server over kwtty/vsock
-	await vm.exec("sh", ["-c", "mkdir -p /tmp/web && printf GUEST_HTTP_OK > /tmp/web/index.html"]);
-	const srvProc = await vm.spawn("/usr/sbin/httpd", ["-f", "-p", "127.0.0.1:8088", "-h", "/tmp/web"], { pty: false });
+	const srvProc = await vm.spawn("nc", [
+		"-lk", "-s", "127.0.0.1", "-p", "8088", "-e", "sh", "-c", "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_HTTP_OK'",
+	], { pty: false });
 	void new Response(srvProc.stdout).arrayBuffer().catch(() => {});
 	void new Response(srvProc.stderr).arrayBuffer().catch(() => {});
 	let resp: Response | undefined;
@@ -213,9 +214,10 @@ test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", 
 	}
 
 	const isWin = process.platform === "win32";
-	const netServerBin = isWin
+	const serverPath = path.join(rootDir, "vendor", "build", "unkernel-net-server");
+	const netServerBin = process.platform === "darwin" ? "/artifacts/unkernel-net-server" : isWin
 		? `/mnt/${rootDir[0]!.toLowerCase()}${rootDir.slice(2).replace(/\\/g, "/")}/vendor/build/unkernel-net-server`
-		: path.join(rootDir, "vendor", "build", "unkernel-net-server");
+		: serverPath;
 
 	let runRootCmd: (script: string) => ReturnType<typeof spawn>;
 	let runRootCleanup: (cmd: string) => Promise<unknown>;
@@ -234,6 +236,18 @@ test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", 
 		};
 		runRootCleanup = (cmd) =>
 			execFileP("wsl", ["-d", wslDistro, "-u", "root", "--", "bash", "-c", cmd], { timeout: 5000 });
+	} else if (process.platform === "darwin") {
+		const container = process.env.UK_TAP_CONTAINER;
+		if (!container) {
+			t.skip("run node native/build.mjs test for the Linux TAP container");
+			return;
+		}
+		runRootCmd = (script) => {
+			const p = spawn("docker", ["exec", "-i", container, "bash", "-s"], { stdio: ["pipe", "pipe", "pipe"] });
+			p.stdin!.end(script + "\n");
+			return p;
+		};
+		runRootCleanup = (cmd) => execFileP("docker", ["exec", container, "bash", "-c", cmd], { timeout: 5000 });
 	} else {
 		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 		let useSudo = false;
@@ -259,10 +273,22 @@ test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", 
 				: execFileP("bash", ["-c", cmd], { timeout: 5000 });
 	}
 
+	// Only build after the addon, WSL and TAP checks. Shared Windows/WSL
+	// checkouts may already have a Linux server but no Go on this host.
+	try {
+		await execFileP("go", ["build", "-buildvcs=false", "-o", serverPath, "."], {
+			cwd: path.join(rootDir, "server"),
+			env: { ...process.env, GOOS: "linux", GOARCH: process.arch === "arm64" ? "arm64" : "amd64", CGO_ENABLED: "0" },
+		});
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT" || !existsSync(serverPath)) throw err;
+	}
+
 	// Start vendor/build/unkernel-net-server + tiny HTTP server on TAP kwtap9 (10.19.0.1)
 	const wslScript = [
 		"rm -f /tmp/uk-m3-wt.json /tmp/uk-m3-wt.log",
 		`'${netServerBin.replace(/'/g, "'\\''")}' ` +
+			(process.platform === "darwin" ? "-public-host \"$(hostname -I | cut -d' ' -f1)\" " : "") +
 			"-listen :14433 -tap kwtap9 -ip 10.19.0.1/24 -ip6 '' -state-file /tmp/uk-m3-wt.json -cert-dir /tmp/uk-m3-wt-cert >/tmp/uk-m3-wt.log 2>&1 &",
 		"WT_PID=$!",
 		"trap 'kill $WT_PID $HTTP_PID 2>/dev/null || true' EXIT",

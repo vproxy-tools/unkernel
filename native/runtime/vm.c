@@ -4,9 +4,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
+#ifdef __APPLE__
+#include <os/os_sync_wait_on_address.h>
+#else
 #include <linux/futex.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -113,6 +117,9 @@ static int32_t native_random_get(uk_arena_t *arena, uint64_t dst_gpa, uint64_t l
         return 0;
     if (dst_gpa < arena->rw_start || dst_gpa > arena->size || len > arena->size - dst_gpa)
         return -14; /* -EFAULT */
+#ifdef __APPLE__
+    arc4random_buf(arena->base + dst_gpa, (size_t)len);
+#else
     uint64_t done = 0;
     while (done < len) {
         size_t chunk = (len - done > 0x10000000ULL) ? 0x10000000U : (size_t)(len - done);
@@ -126,9 +133,22 @@ static int32_t native_random_get(uk_arena_t *arena, uint64_t dst_gpa, uint64_t l
             return -5;
         done += (uint64_t)n;
     }
+#endif
     return 0;
 }
 
+#ifdef __APPLE__
+static void uk_futex_wake_all(void *addr)
+{
+    os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
+
+static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
+{
+    os_sync_wait_on_address_with_timeout(addr, expected, sizeof(expected),
+        OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns);
+}
+#else
 static void uk_futex_wake_all(void *addr)
 {
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
@@ -141,6 +161,7 @@ static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
     ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
 }
+#endif
 #endif
 
 void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...)

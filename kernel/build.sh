@@ -29,7 +29,7 @@
 # (the kernels' banners, kernel/tools/bundle.mjs --smp), and otherwise
 # leaves it out with a warning (run `smp` after `kernel`).
 #
-# `native` builds the x86_64 UP PIE (`native/build/vmlinux.elf`) and `base.cpio`
+# `native` builds the host-architecture UP PIE (`native/build/vmlinux.elf`) and `base.cpio`
 # for the Native C/Node/Go hosts; `native-smp` builds the SMP PIE (`vmlinux-smp.elf`).
 # On WSL use Linux storage for KSRC, Kbuild, Zig and guest staging.
 #
@@ -334,6 +334,12 @@ check_config() {
 
 build_native() {
 	local variant="${1:-up}" out="$build/native" dest="$root/native/build"
+	local arch="${KW_NATIVE:-$(uname -m)}"
+	case "$arch" in
+		arm64) arch=aarch64 ;;
+		x86_64|aarch64) ;;
+		*) echo "unsupported KW_NATIVE=$arch" >&2; return 1 ;;
+	esac
 	local zig_flags=() frags=(kw_defconfig) out_elf="vmlinux.elf"
 	if [ "$variant" = smp ]; then
 		out="$build/native-smp"
@@ -353,8 +359,8 @@ build_native() {
 	need_zig
 	prepare_kernel_tree
 	mkdir -p "$out" "$dest"
-	(cd "$root" && "$zig" build kwemu-native "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
-	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE=x86_64
+	(cd "$root" && "$zig" build kwemu-native -Dkw-native="$arch" "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
+	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE="$arch"
 		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
 	"${k[@]}" "${frags[@]}"
 	check_config "$out" "${frags[@]}"

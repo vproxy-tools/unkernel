@@ -1154,7 +1154,7 @@ diff --git a/drivers/usb/host/kwusb.c b/drivers/usb/host/kwusb.c
  	if (usb_pipeisoc(urb->pipe)) {
  		k->x.npackets = urb->number_of_packets;
 -		k->x.iso = (uintptr_t)urb->iso_frame_desc;
-+		k->x.iso = urb->iso_frame_desc ? __pa(urb->iso_frame_desc) : 0;
++		k->x.iso = __pa(urb->iso_frame_desc);
  		urb->error_count = 0;
  		if (urb->transfer_flags & URB_ISO_ASAP)
  			urb->start_frame = hcd->driver->get_frame_number(hcd);

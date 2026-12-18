@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 /*
- * M0 Native Verification Suite (Windows & Linux):
+ * M0 Native Verification Suite (Windows, Linux and macOS):
  *   1. CET User Shadow Stack mitigation policy reporting (Windows)
  *   2. 100,000 Central <-> Kernel round-trips + dual-task switch + aligned-stack sentinels
  *   3. 16 KiB stack probe inside sync host callback on Central Stack (__chkstk on Win64)
- *   4. Hardware-level XMM6..XMM15/FCW & MXCSR preservation across ELF scrambling
+ *   4. Hardware-level nonvolatile register and FP state preservation across ELF scrambling
  *   5. Structured uk_device_req_t (7-arg kwcam + 8-arg max) with compile-time layout checks
  *   6. Re-entrancy protection (uk_resume() inside sync callback -> UK_EXIT_BUSY)
  *   7. Arena refcounting & uk_arena_retain_rw_slice() Guard/RX/RO rejection
@@ -28,8 +28,11 @@
 #include "unkernel.h"
 #include "uk_runtime_abi.h"
 
-extern void uk_test_call_check_xmm(void (*fn)(void *), void *ctx,
-                                   uint32_t *out_xmm_ok, uint32_t *out_mxcsr_ok);
+#ifndef __aarch64__
+#define uk_test_call_check_regs uk_test_call_check_xmm
+#endif
+extern void uk_test_call_check_regs(void (*fn)(void *), void *ctx,
+                                   uint32_t *out_regs_ok, uint32_t *out_fp_ok);
 
 typedef struct test_host_ctx {
     uk_vm_t *vm;
@@ -219,15 +222,15 @@ static int run_instance(worker_args_t *wa)
     int saw_idle = 0;
     int saw_halt = 0;
     int32_t halt_code = -1;
-    uint32_t all_xmm_ok = 1;
-    uint32_t all_mxcsr_ok = 1;
+    uint32_t all_regs_ok = 1;
+    uint32_t all_fp_ok = 1;
 
     for (int step = 0; step < 32; step++) {
         resume_call_args_t rc_args = { vm, {0, 0, 0} };
-        uint32_t xmm_ok = 0, mxcsr_ok = 0;
-        uk_test_call_check_xmm(resume_trampoline, &rc_args, &xmm_ok, &mxcsr_ok);
-        if (!xmm_ok)   all_xmm_ok = 0;
-        if (!mxcsr_ok) all_mxcsr_ok = 0;
+        uint32_t regs_ok = 0, fp_ok = 0;
+        uk_test_call_check_regs(resume_trampoline, &rc_args, &regs_ok, &fp_ok);
+        if (!regs_ok)   all_regs_ok = 0;
+        if (!fp_ok) all_fp_ok = 0;
 
         if (rc_args.exit.kind == UK_EXIT_YIELD) {
             saw_slice++;
@@ -264,19 +267,19 @@ static int run_instance(worker_args_t *wa)
     uk_arena_release(hctx.arena_base);
 
     if (!saw_halt || halt_code != 0 || !saw_slice || !saw_idle ||
-        !all_xmm_ok || !all_mxcsr_ok || !hctx.saw_7arg ||
+        !all_regs_ok || !all_fp_ok || !hctx.saw_7arg ||
         !hctx.saw_8arg_chkstk || !hctx.reentrancy_busy_ok ||
         banner_copy[0] == '\0' || irq_off == 0) {
         fprintf(stderr,
-                "[inst %d] FAIL summary: halt=%d(code=%d) slice=%d idle=%d xmm=%u mxcsr=%u "
+                "[inst %d] FAIL summary: halt=%d(code=%d) slice=%d idle=%d regs=%u fp=%u "
                 "7arg=%d 8arg_chkstk=%d busy=%d banner=%s irq_off=0x%llx\n",
                 wa->inst_id, saw_halt, halt_code, saw_slice, saw_idle,
-                all_xmm_ok, all_mxcsr_ok, hctx.saw_7arg, hctx.saw_8arg_chkstk,
+                all_regs_ok, all_fp_ok, hctx.saw_7arg, hctx.saw_8arg_chkstk,
                 hctx.reentrancy_busy_ok, banner_copy[0] ? "ok" : "null", (unsigned long long)irq_off);
         return 1;
     }
 
-    printf("[inst %d] PASS (banner='%s', irq_off=0x%llx, xmm=OK, mxcsr=OK, chkstk16k=OK, busy=OK)\n",
+    printf("[inst %d] PASS (banner='%s', irq_off=0x%llx, regs=OK, fp=OK, chkstk16k=OK, busy=OK)\n",
            wa->inst_id, banner_copy, (unsigned long long)irq_off);
     wa->passed = 1;
     return 0;

@@ -9,7 +9,8 @@
   <a href="#-run-it-from-the-terminal">CLI</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-benchmarks">Benchmarks</a> ·
-  <a href="#-use-it-from-javascript">JavaScript SDK</a>
+  <a href="#-use-it-from-javascript">JavaScript SDK</a> ·
+  <a href="native/README.md">Native builds</a>
 </p>
 
 unkernel is Linux 7.x built as a single wasm module with a real MMU. The

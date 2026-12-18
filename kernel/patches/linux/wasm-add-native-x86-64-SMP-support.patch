@@ -172,7 +172,7 @@ new file mode 100644
 +
 +#if defined(CONFIG_SMP) && defined(CONFIG_KW_NATIVE)
 +#include <linux/cpumask.h>
-+#define topology_core_cpumask(cpu)		(cpu_online_mask)
++#define topology_core_cpumask(cpu)		cpu_coregroup_mask(cpu)
 +#define topology_physical_package_id(cpu)	(0)
 +#define topology_core_id(cpu)			(cpu)
 +static inline const struct cpumask *cpu_coregroup_mask(int cpu)

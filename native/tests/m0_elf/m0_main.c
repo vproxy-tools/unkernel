@@ -3,12 +3,12 @@
 /*
  * Minimal freestanding LP64 PIE ELF for M0 verification:
  *   - .note.unkernel image info
- *   - R_X86_64_RELATIVE + weak-undef R_X86_64_GLOB_DAT relocations
+ *   - RELATIVE + weak-undef GLOB_DAT relocations
  *   - Aligned 64 KiB task stacks with +0x00 STACK_END_MAGIC / +0x08 self / +0x10 canary
  *   - Boundary-1 Task A <-> Task B switching (zero -ffixed-r15)
  *   - 100,000 Central <-> Kernel round-trips via uk_boot_info.yield_entry
  *   - Structured uk_device_req_t (7-arg & 8-arg)
- *   - Deliberate XMM6..15 + MXCSR scrambling to test Windows ABI boundary preservation
+ *   - Deliberate FP control scrambling to test host ABI boundary preservation
  *   - Optional VEH fault trigger when cmdline contains "trigger_veh"
  */
 #include <stdint.h>
@@ -37,21 +37,25 @@ static const struct uk_note_section g_unkernel_note = {
     .info   = {
         .runtime_abi_version = UK_RUNTIME_ABI_VERSION,
         .device_abi_version  = UK_DEVICE_ABI_VERSION,
+#ifdef __aarch64__
+        .arch                = UK_ARCH_AARCH64,
+#else
         .arch                = UK_ARCH_X86_64,
+#endif
         .flags               = 0,
         .thread_size         = (uint32_t)M0_THREAD_SIZE,
         ._reserved           = 0,
     },
 };
 
-/* Exercise R_X86_64_GLOB_DAT / weak-undef resolution (must resolve to 0) */
+/* Exercise GLOB_DAT / weak-undef resolution (must resolve to 0) */
 extern void m0_weak_undef_sym(void) __attribute__((weak));
 
-/* Exercise real R_X86_64_RELATIVE relocations in .rela.dyn (volatile prevents -O2 folding) */
-static const char g_banner[] = "unkernel-m0-test-elf 1.0 (x86_64-pie)";
+/* Exercise real RELATIVE relocations in .rela.dyn (volatile prevents -O2 folding) */
+static const char g_banner[] = "unkernel-m0-test-elf 1.0 (pie)";
 const char * volatile g_relocated_banner_ptr = g_banner;
-static void scramble_xmm6_to_15_and_mxcsr(void);
-void (* volatile g_relocated_fn_ptr)(void) = scramble_xmm6_to_15_and_mxcsr;
+static void scramble_fp_state(void);
+void (* volatile g_relocated_fn_ptr)(void) = scramble_fp_state;
 
 /* Static kernel globals (in RW .bss) */
 static uint32_t g_host_irqs = 0;
@@ -78,7 +82,11 @@ extern void m0_task_trampoline(void);
 static inline uint64_t read_current_sp(void)
 {
     uint64_t sp;
+#ifdef __aarch64__
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
     __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+#endif
     return sp;
 }
 
@@ -136,10 +144,14 @@ static int str_contains(const char *hay, const char *needle)
     return 0;
 }
 
-/* Deliberately scramble XMM6..XMM15 and MXCSR to prove Windows host ABI restoration */
+/* Change the ELF's rounding mode before returning to the host. */
 __attribute__((noinline))
-static void scramble_xmm6_to_15_and_mxcsr(void)
+static void scramble_fp_state(void)
 {
+#ifdef __aarch64__
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1"
+                     : : "r"(3ULL << 22), "r"(1ULL << 27) : "memory");
+#else
     uint64_t poison[2] = { 0xBAD0F00DDEADCAFEULL, 0x1337C0DE55AA9966ULL };
     uint32_t mxcsr_mod = 0x7F80U; /* round toward zero + masked exceptions */
     __asm__ volatile(
@@ -159,6 +171,7 @@ static void scramble_xmm6_to_15_and_mxcsr(void)
         : "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
           "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory"
     );
+#endif
 }
 
 /* Exercise deep ELF kernel stack usage (12 KiB frame) without overflowing 64 KiB task stack */
@@ -193,6 +206,14 @@ static void init_task_stack(uint8_t *stack_mem, uint64_t self_token,
 
     /* Prepare initial switch frame at top of stack */
     uint64_t *sp = (uint64_t *)(stack_mem + M0_THREAD_SIZE);
+#ifdef __aarch64__
+    sp -= 20;
+    for (unsigned i = 0; i < 20; i++)
+        sp[i] = 0;
+    sp[8] = (uintptr_t)entry; /* x19 */
+    sp[9] = arg;              /* x20 */
+    sp[19] = (uintptr_t)m0_task_trampoline;
+#else
     *(--sp) = arg;                                 /* popped into rdi by trampoline */
     *(--sp) = (uint64_t)(uintptr_t)entry;          /* popped into rax by trampoline */
     *(--sp) = (uint64_t)(uintptr_t)m0_task_trampoline; /* return address for m0_task_switch */
@@ -202,6 +223,7 @@ static void init_task_stack(uint8_t *stack_mem, uint64_t self_token,
     *(--sp) = 0; /* r13 */
     *(--sp) = 0; /* r14 */
     *(--sp) = 0; /* r15 */
+#endif
     *out_sp = (uint64_t)(uintptr_t)sp;
 }
 
@@ -243,7 +265,7 @@ void _start(const struct uk_boot_info *boot)
     g_boot = *boot;
     g_yield_fn = (uk_yield_fn_t)(uintptr_t)g_boot.yield_entry;
 
-    /* 1. Verify R_X86_64_GLOB_DAT weak-undef resolved to 0 and R_X86_64_RELATIVE works */
+    /* 1. Verify GLOB_DAT weak-undef resolved to 0 and RELATIVE works */
     int32_t exit_code = 0;
     if ((uintptr_t)m0_weak_undef_sym != 0) {
         exit_code = 10;
@@ -357,7 +379,7 @@ void _start(const struct uk_boot_info *boot)
         }
     }
 
-    /* 7. Scramble XMM6..XMM15 & MXCSR via relocated fn ptr, then yield SLICE and IDLE */
+    /* 7. Scramble FP state via relocated fn ptr, then yield SLICE and IDLE */
     g_relocated_fn_ptr();
     {
         struct uk_yield_req req = {0};
@@ -365,7 +387,7 @@ void _start(const struct uk_boot_info *boot)
         do_yield(&req);
     }
 
-    scramble_xmm6_to_15_and_mxcsr();
+    scramble_fp_state();
     {
         struct uk_yield_req req = {0};
         req.kind = UK_YIELD_IDLE;
@@ -378,7 +400,7 @@ void _start(const struct uk_boot_info *boot)
         struct uk_yield_req req = {0};
         for (uint32_t i = 0; i < 100000U; i++) {
             if ((i & 0x3FFFU) == 0)
-                scramble_xmm6_to_15_and_mxcsr();
+                scramble_fp_state();
             req.kind = UK_YIELD_CLOCK_MONO;
             (void)do_yield(&req);
         }
@@ -394,7 +416,7 @@ void _start(const struct uk_boot_info *boot)
         }
     }
 
-    con_puts("[m0_elf] all checks passed (100k yields + dual-task + 8-arg device + XMM scramble)\n");
+    con_puts("[m0_elf] all checks passed (100k yields + dual-task + 8-arg device + FP scramble)\n");
 
 halt_now:
     for (;;) {

@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Thu, 17 Dec 2026 19:04:54 +0000
+Subject: [PATCH] wasm: support native AArch64 UP and SMP kernels
+
+---
+ arch/wasm/Kconfig                |  2 +-
+ arch/wasm/Makefile               |  6 ++-
+ arch/wasm/include/asm/current.h  |  4 ++
+ arch/wasm/include/asm/irqflags.h |  4 ++
+ arch/wasm/kernel/Makefile        |  2 +-
+ arch/wasm/kernel/irq.c           |  4 +-
+ arch/wasm/kernel/native.c        | 10 +++++
+ arch/wasm/kernel/native.lds.h    |  4 +-
+ arch/wasm/kernel/switch-arm64.S  | 77 ++++++++++++++++++++++++++++++++
+ scripts/Makefile.clang           |  2 +-
+ 10 files changed, 108 insertions(+), 7 deletions(-)
+ create mode 100644 arch/wasm/kernel/switch-arm64.S
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -56,7 +56,7 @@ config MMU
+ 
+ # KW_NATIVE also selects the compiler target before Kconfig runs.
+ config KW_NATIVE
+-	def_bool "$(KW_NATIVE)" = "x86_64"
++	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
+ 
+ # One instance of the kernel module per CPU, each on its own host thread
+ # (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -6,7 +6,11 @@ KBUILD_DEFCONFIG := kw_defconfig
+ UTS_MACHINE := aarch64
+ 
+ KCFLAGS += -nostdlib -fno-builtin
+-ifeq ($(KW_NATIVE),x86_64)
++ifneq ($(filter x86_64 aarch64,$(KW_NATIVE)),)
++ifeq ($(KW_NATIVE),aarch64)
++# The same ELF runs under Darwin, where x18 belongs to the platform.
++KCFLAGS += -ffixed-x18 -mno-outline-atomics
++endif
+ KCFLAGS += -fPIE -mno-red-zone
+ KAFLAGS += -fPIE -mno-red-zone
+ LDFLAGS_vmlinux += -pie --no-dynamic-linker -Bsymbolic --no-undefined -z notext
+diff --git a/arch/wasm/include/asm/current.h b/arch/wasm/include/asm/current.h
+--- a/arch/wasm/include/asm/current.h
++++ b/arch/wasm/include/asm/current.h
+@@ -17,7 +17,11 @@ static __always_inline struct task_struct *get_current(void)
+ {
+ 	unsigned long sp;
+ 
++#ifdef __aarch64__
++	__asm__ volatile("mov %0, sp" : "=r"(sp));
++#else
+ 	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
++#endif
+ 	return *(struct task_struct **)((sp & ~(THREAD_SIZE - 1UL)) + 8);
+ }
+ #else
+diff --git a/arch/wasm/include/asm/irqflags.h b/arch/wasm/include/asm/irqflags.h
+--- a/arch/wasm/include/asm/irqflags.h
++++ b/arch/wasm/include/asm/irqflags.h
+@@ -44,7 +44,11 @@ static __always_inline unsigned int uk_raw_cpu(void)
+ {
+ 	unsigned long sp;
+ 
++#ifdef __aarch64__
++	__asm__ volatile("mov %0, sp" : "=r"(sp));
++#else
+ 	__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
++#endif
+ 	return *(unsigned int *)((sp & ~((1UL << 16) - 1UL)) + 24);
+ }
+ 
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -4,7 +4,7 @@ extra-y += vmlinux.lds
+ 
+ obj-y += cpu.o
+ ifeq ($(CONFIG_KW_NATIVE),y)
+-obj-y += native.o native_devices.o switch.o
++obj-y += native.o native_devices.o $(if $(filter aarch64,$(KW_NATIVE)),switch-arm64.o,switch.o)
+ CFLAGS_native.o += -I$(KW_INCLUDE)
+ CFLAGS_native_devices.o += -I$(KW_INCLUDE)
+ else
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -316,7 +316,9 @@ void kw_cpu_relax(void)
+ 	unsigned int pending = kw_irq_pending();
+ 
+ 	if (likely(!pending)) {
+-#ifdef CONFIG_KW_NATIVE
++#if defined(CONFIG_KW_NATIVE) && defined(__aarch64__)
++		__asm__ volatile("yield" ::: "memory");
++#elif defined(CONFIG_KW_NATIVE)
+ 		__asm__ volatile("pause" ::: "memory");
+ #endif
+ 		return;
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -27,7 +27,11 @@ static const struct {
+ 	{
+ 		UK_RUNTIME_ABI_VERSION,
+ 		UK_DEVICE_ABI_VERSION,
++#ifdef __aarch64__
++		UK_ARCH_AARCH64,
++#else
+ 		UK_ARCH_X86_64,
++#endif
+ 		IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0,
+ 		THREAD_SIZE,
+ 	}
+@@ -67,8 +71,14 @@ void uk_prepare_stack(struct task_struct *p)
+ 	stack_header(p);
+ 	memset(base + 4, 0xa5, (char *)sp - (char *)(base + 4));
+ 	*--sp = (unsigned long)ret_from_fork_asm;
++#ifdef __aarch64__
++	/* switch-arm64.S restores d8-d15 and x19-x30, with LR last. */
++	sp -= 19;
++	memset(sp, 0, 19 * sizeof(*sp));
++#else
+ 	sp -= 6;
+ 	memset(sp, 0, 6 * sizeof(*sp));
++#endif
+ 	p->thread.sp = (unsigned long)sp;
+ }
+ 
+diff --git a/arch/wasm/kernel/native.lds.h b/arch/wasm/kernel/native.lds.h
+--- a/arch/wasm/kernel/native.lds.h
++++ b/arch/wasm/kernel/native.lds.h
+@@ -33,7 +33,7 @@ SECTIONS
+ 	__init_begin = .;
+ 	INIT_TEXT_SECTION(PAGE_SIZE)
+ 
+-	. = ALIGN(PAGE_SIZE);
++	. = ALIGN(CONSTANT(MAXPAGESIZE));
+ 	.note.unkernel : { KEEP(*(.note.unkernel)) } :ro :note
+ 	.rela.dyn : { *(.rela.dyn) } :ro
+ 	.dynsym : { *(.dynsym) }
+@@ -44,7 +44,7 @@ SECTIONS
+ #define RO_AFTER_INIT_DATA
+ 	RO_DATA(PAGE_SIZE)
+ 	/* ro_after_init stays writable during boot. */
+-	. = ALIGN(PAGE_SIZE);
++	. = ALIGN(CONSTANT(MAXPAGESIZE));
+ 	.dynamic : { *(.dynamic) } :rw :dynamic
+ 	.got : { *(.got .got.*) } :rw
+ 	.data..ro_after_init : {
+diff --git a/arch/wasm/kernel/switch-arm64.S b/arch/wasm/kernel/switch-arm64.S
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/switch-arm64.S
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#include <asm/asm-offsets.h>
++
++	.section .init.text,"ax"
++	.globl _start
++_start:
++	/* Keep x0 (boot info) intact. The loader stack can be recycled. */
++	adrp	x1, init_stack
++	add	x1, x1, :lo12:init_stack
++	adrp	x2, init_task
++	add	x2, x2, :lo12:init_task
++	str	x2, [x1, #8]
++	str	wzr, [x1, #24]
++	mov	x2, #THREAD_STACK_START
++	add	x2, x1, x2
++	mov	sp, x2
++	add	x1, x1, #32
++	mov	x3, #0xa5a5
++	movk	x3, #0xa5a5, lsl #16
++	orr	x3, x3, x3, lsl #32
++1:	stp	x3, x3, [x1], #16
++	cmp	x1, x2
++	b.lo	1b
++	bl	uk_start
++	brk	#0
++
++	.text
++	.globl wasm_arch_switch
++wasm_arch_switch:
++	/* AAPCS64 non-volatile state. x0 = prev is also the return value. */
++	stp	d8, d9, [sp, #-160]!
++	stp	d10, d11, [sp, #16]
++	stp	d12, d13, [sp, #32]
++	stp	d14, d15, [sp, #48]
++	stp	x19, x20, [sp, #64]
++	stp	x21, x22, [sp, #80]
++	stp	x23, x24, [sp, #96]
++	stp	x25, x26, [sp, #112]
++	stp	x27, x28, [sp, #128]
++	stp	x29, x30, [sp, #144]
++	mov	x2, sp
++	str	x2, [x0, #TASK_SP]
++	ldr	x3, [x1, #TASK_SP]
++#ifdef CONFIG_SMP
++	/* Tasks migrate. Carry this CPU's id to the incoming stack. */
++	and	x2, x2, #-_THREAD_SIZE
++	ldr	w4, [x2, #24]
++	and	x2, x3, #-_THREAD_SIZE
++	str	w4, [x2, #24]
++#else
++	adrp	x2, uk_boot_cpu
++	str	x1, [x2, :lo12:uk_boot_cpu]
++#endif
++	mov	sp, x3
++	ldp	x29, x30, [sp, #144]
++	ldp	x27, x28, [sp, #128]
++	ldp	x25, x26, [sp, #112]
++	ldp	x23, x24, [sp, #96]
++	ldp	x21, x22, [sp, #80]
++	ldp	x19, x20, [sp, #64]
++	ldp	d14, d15, [sp, #48]
++	ldp	d12, d13, [sp, #32]
++	ldp	d10, d11, [sp, #16]
++	ldp	d8, d9, [sp], #160
++	ret
++
++	.globl ret_from_fork_asm
++ret_from_fork_asm:
++	bl	__ret_from_fork
++	brk	#0
++
++#ifdef CONFIG_SMP
++	.globl kw_secondary_entry
++kw_secondary_entry:
++	b	kw_secondary_start
++#endif
+diff --git a/scripts/Makefile.clang b/scripts/Makefile.clang
+--- a/scripts/Makefile.clang
++++ b/scripts/Makefile.clang
+@@ -11,7 +11,7 @@ CLANG_TARGET_FLAGS_powerpc	:= powerpc64le-linux-gnu
+ CLANG_TARGET_FLAGS_riscv	:= riscv64-linux-gnu
+ CLANG_TARGET_FLAGS_s390		:= s390x-linux-gnu
+ CLANG_TARGET_FLAGS_sparc	:= sparc64-linux-gnu
+-CLANG_TARGET_FLAGS_wasm		:= $(if $(filter x86_64,$(KW_NATIVE)),x86_64-unknown-none,wasm-linux-musl)
++CLANG_TARGET_FLAGS_wasm		:= $(if $(filter x86_64 aarch64,$(KW_NATIVE)),$(KW_NATIVE)-unknown-none,wasm-linux-musl)
+ CLANG_TARGET_FLAGS_x86		:= x86_64-linux-gnu
+ # This is only for i386 UM builds, which need the 32-bit target not -m32
+ CLANG_TARGET_FLAGS_i386		:= i386-linux-gnu

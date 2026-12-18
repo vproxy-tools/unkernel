@@ -70,15 +70,23 @@ pub fn build(b: *std.Build) void {
     });
     const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
     const kw_h_native = kwHeader(b, native, optimize);
-    // SysV kernel tasks share their 64 KiB stacks with the decoded interpreter.
-    const kernel = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none });
+    // The same freestanding AArch64 PIE runs on Linux and Darwin (x18 reserved).
+    const kernel_arch = b.option(enum { x86_64, aarch64 }, "kw-native", "Native kernel architecture");
+    const arm = if (kernel_arch) |arch| arch == .aarch64 else b.graph.host.result.cpu.arch == .aarch64;
+    const kernel = b.resolveTargetQuery(.{
+        .cpu_arch = if (arm) .aarch64 else .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+        .cpu_model = .baseline,
+        .cpu_features_add = if (arm) std.Target.aarch64.featureSet(&.{.reserve_x18}) else .empty,
+    });
     const kernel_opts = kwOptions(b, stats, false, jit_threshold, jit_grow, jit_chain_grow_shift, false, 0, 1, atomics);
     const kernel_mod = kwemuModule(b, kernel, lib_optimize, kwHeader(b, kernel, lib_optimize), kernel_opts, !atomics);
     kernel_mod.pic = true;
     kernel_mod.red_zone = false;
     const kernel_lib = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kernel_mod });
     kernel_lib.bundle_compiler_rt = true;
-    b.step("kwemu-native", "Build freestanding x86_64 libkwemu for KW_NATIVE").dependOn(&b.addInstallArtifact(kernel_lib, .{}).step);
+    b.step("kwemu-native", "Build freestanding libkwemu for KW_NATIVE").dependOn(&b.addInstallArtifact(kernel_lib, .{}).step);
     const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, !atomics);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a

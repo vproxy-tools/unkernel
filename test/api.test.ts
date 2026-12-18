@@ -1809,7 +1809,12 @@ console.log(stdout.trim());
 			writeFileSync(path.join(scratch, "sub", "h.txt"), "host file\n");
 			const win32 = process.platform === "win32";
 			if (!win32) {
-				writeFileSync(Buffer.concat([Buffer.from(path.join(scratch, "bad-")), Buffer.from([0xff])]), "not utf-8\n");
+				try {
+					writeFileSync(Buffer.concat([Buffer.from(path.join(scratch, "bad-")), Buffer.from([0xff])]), "not utf-8\n");
+				} catch (err) {
+					// APFS refuses invalid UTF-8 at creation time.
+					if ((err as NodeJS.ErrnoException).code !== "EILSEQ") throw err;
+				}
 				symlinkSync("/tmp/kw-link-target", path.join(scratch, "abs-link"));
 			}
 			const m = await k.vm.mount("/work", nodeFs(scratch));

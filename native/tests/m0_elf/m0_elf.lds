@@ -16,12 +16,12 @@ SECTIONS
     /* Leave [0x00000 .. 0x10000) empty for the NOACCESS Guard region */
     . = 0x10000;
 
-    .text : ALIGN(4096) {
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.text._start)
         *(.text .text.*)
     } :text
 
-    . = ALIGN(4096);
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .note.unkernel : ALIGN(4) {
         KEEP(*(.note.unkernel))
@@ -51,7 +51,7 @@ SECTIONS
         *(.gnu.hash)
     } :rodata
 
-    . = ALIGN(4096);
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .dynamic : ALIGN(8) {
         *(.dynamic)

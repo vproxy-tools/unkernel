@@ -43,7 +43,7 @@ func buildLinuxNetServer(t *testing.T) string {
 	outBin := filepath.Join(repoRoot, "vendor", "build", "unkernel-net-server")
 	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", outBin, ".")
 	cmd.Dir = serverDir
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+goruntime.GOARCH, "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("cross-build unkernel-net-server failed: %v\n%s", err, string(out))
 	}
@@ -173,6 +173,19 @@ func startWSLNetServer(t *testing.T, serverBin string, tap string, listenPort in
 		}
 		startRootBashScript = func() *exec.Cmd {
 			return wslRootCmd(distro, "bash", "-s")
+		}
+	} else if goruntime.GOOS == "darwin" {
+		container := os.Getenv("UK_TAP_CONTAINER")
+		if container == "" {
+			t.Skip("run node native/build.mjs test-go for the Linux TAP container")
+		}
+		// Use OrbStack's routable container address across server restarts.
+		binPath = `/artifacts/unkernel-net-server -public-host "$(hostname -I | cut -d' ' -f1)"`
+		runRootBash = func(script string) *exec.Cmd {
+			return exec.Command("docker", "exec", container, "bash", "-c", script)
+		}
+		startRootBashScript = func() *exec.Cmd {
+			return exec.Command("docker", "exec", "-i", container, "bash", "-s")
 		}
 	} else {
 		useSudo := os.Geteuid() != 0
@@ -423,12 +436,14 @@ func TestG2a_WebTransportDisconnectReconnectZeroLeak(t *testing.T) {
 		URL:              srv1.info.URL,
 		CertHash:         srv1.info.CertHash,
 		IdleTimeout:      3 * time.Second,
+		Log:              t.Logf,
 		ReconnectInitial: 100 * time.Millisecond,
 		ReconnectMax:     300 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("webtransport.New: %v", err)
 	}
+	defer wtDev.Close()
 	wtDev.Attach(func([]byte) {})
 
 	waitUntil := func(cond func() bool, timeout time.Duration, desc string) {

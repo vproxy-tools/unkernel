@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// Build and check the Native host artifacts (libunkernel.{dll,so}, unkernel_node.node, unkernel[.exe])
+// Build and check the Native host artifacts (libunkernel.{dll,so,dylib}, unkernel_node.node, unkernel[.exe])
 // and the Native Linux kernels (vmlinux.elf, vmlinux-smp.elf, base.cpio via kernel/build.sh native[-smp]).
 //
-//   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|test|test-go]   (default: all)
+//   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test|test-go]   (default: all)
 //
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
@@ -27,6 +27,8 @@ const goHostDir = path.join(rootDir, "hosts", "go");
 const transportDir = path.join(rootDir, "transport");
 const config = process.env.CONFIG || "Release";
 const isWin = process.platform === "win32";
+const isMac = process.platform === "darwin";
+const linuxArm = path.join(nativeDir, "linux-arm64.sh");
 
 function detectWsl2Distro() {
 	if (process.env.WSL_DISTRO) return process.env.WSL_DISTRO;
@@ -182,8 +184,15 @@ function checkPrereqs() {
 			note("node-api", `MISSING: node_api.h not found in ${incDir} (run 'npx node-gyp install' or set NODE_INCLUDE_DIR=)`);
 			ok = false;
 		}
-		const zig = capture("zig", ["version"]);
-		note("zig", zig || "not found (needed for `kernel`)");
+		if (isMac) {
+			const docker = capture("docker", ["info", "--format", "{{.Architecture}}"]);
+			note("docker", docker || "not running (needed for Linux builds)");
+			if (process.arch !== "arm64") note("host", "Apple Silicon requires arm64 Node.js");
+			if (!docker || process.arch !== "arm64") ok = false;
+		} else {
+			const zig = capture("zig", ["version"]);
+			note("zig", zig || "not found (needed for `kernel`)");
+		}
 		const clang = capture("clang", ["--version"]);
 		note("clang", clang ? clang.split(/\r?\n/)[0] : "not found (needed for `kernel`)");
 	}
@@ -193,7 +202,7 @@ function checkPrereqs() {
 		const toolchain = capture("go", ["env", "GOTOOLCHAIN"]) || "auto";
 		note("go", `${goVer} (GOTOOLCHAIN=${toolchain})`);
 	} else {
-		note("go", "not found (needed only for `go` / `test-go`; see hosts/go/README.md)");
+		note("go", "not found (needed for Go and WebTransport tests; see hosts/go/README.md)");
 	}
 
 	if (!ok) process.exit(1);
@@ -251,7 +260,17 @@ function buildNode() {
 	run(cmake, ["--build", buildDir, "--config", config]);
 }
 
-function buildKernel(target = "native") {
+function linuxBuild(step) {
+	if (isMac) {
+		run(linuxArm, [step]);
+		return;
+	}
+	const script = {
+		kernel: "kernel/build.sh native",
+		"kernel-smp": "kernel/build.sh native-smp",
+		m0: "native/tests/build-m0.sh",
+		fixtures: "native/tests/fixtures.sh",
+	}[step];
 	if (isWin) {
 		const wslDistro = detectWsl2Distro();
 		if (!wslDistro) {
@@ -263,11 +282,11 @@ function buildKernel(target = "native") {
 		if (process.env.KSRC) envParts.push(`KSRC=${shPath(process.env.KSRC)}`);
 		if (process.env.KW_BUILD) envParts.push(`KW_BUILD=${shPath(process.env.KW_BUILD)}`);
 		const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
-		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}kernel/build.sh ${target}`;
+		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}${script}`;
 		console.log(`Running in WSL2 (${wslDistro}): ${cmd}`);
 		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd]);
 	} else {
-		run("bash", [path.join(rootDir, "kernel", "build.sh"), target]);
+		run("bash", ["-c", script]);
 	}
 }
 
@@ -288,17 +307,40 @@ function buildGo() {
 	console.log(`Built Go host CLI: ${outBin}`);
 }
 
+function runCTests() {
+	linuxBuild("m0");
+	const out = path.join(nativeDir, "build");
+	const host = path.join(out, isWin ? "win64" : "unix", config);
+	const exe = isWin ? ".exe" : "";
+	run(path.join(host, "uk_m0_test" + exe), [path.join(out, "m0_test.elf")]);
+	for (const mode of ["abi", "shell"]) {
+		run(path.join(host, "uk_m1_test" + exe), [path.join(out, "vmlinux.elf"), path.join(out, "base.cpio"), mode]);
+	}
+}
+
+// macOS clients reach the TAP server via OrbStack's container address.
+function startTapServer() {
+	if (!isMac || process.env.UK_TAP_CONTAINER) return;
+	const id = execFileSync(linuxArm, ["tap"], { encoding: "utf8", cwd: rootDir }).trim();
+	process.env.UK_TAP_CONTAINER = id;
+	process.once("exit", () => spawnSync("docker", ["rm", "-f", id], { stdio: "ignore" }));
+}
+
 function runGoTests() {
 	if (!capture("go", ["version"])) {
 		console.error("go not found. Install Go (GOTOOLCHAIN=auto with go 1.26.0 in hosts/go/go.mod).");
 		process.exit(1);
 	}
 	run("go", ["test", "./..."], { cwd: transportDir, env: { ...process.env, CGO_ENABLED: "0" } });
-	run("go", ["test", "./..."], { cwd: goHostDir, env: { ...process.env, CGO_ENABLED: isWin ? "0" : "1" } });
+	startTapServer();
+	run("go", ["test", "-count=1", "./..."], { cwd: goHostDir, env: { ...process.env, CGO_ENABLED: isWin ? "0" : "1" } });
 }
 
 function runTests() {
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m2.test.ts"]);
+	if (existsSync(path.join(rootDir, "node_modules/@fails-components/webtransport-transport-http3-quiche/build/Release/webtransport.node"))) {
+		startTapServer();
+	}
 	run(process.execPath, ["--test", "--test-force-exit", "test/native-m3.test.ts"]);
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m4.test.ts"]);
 	run(process.execPath, ["--expose-gc", "--test", "test/native-m5.test.ts"]);
@@ -325,16 +367,22 @@ switch (cmd) {
 		buildGo();
 		break;
 	case "kernel":
-		buildKernel("native");
-		break;
 	case "kernel-smp":
-		buildKernel("native-smp");
+	case "fixtures":
+	case "m0":
+		linuxBuild(cmd);
+		break;
+	case "deps":
+		run("bash", ["native/tests/arm64-deps.sh"]);
+		break;
+	case "test-c":
+		runCTests();
 		break;
 	case "all":
 		buildDll();
 		buildNode();
-		buildKernel("native");
-		buildKernel("native-smp");
+		linuxBuild("kernel");
+		linuxBuild("kernel-smp");
 		break;
 	case "test":
 		runTests();
@@ -343,6 +391,6 @@ switch (cmd) {
 		runGoTests();
 		break;
 	default:
-		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|test|test-go]");
+		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test|test-go]");
 		process.exit(2);
 }

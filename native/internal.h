@@ -160,7 +160,7 @@ static inline void *uk_a_xchg_ptr(void * volatile *p, void *v)
 }
 #endif
 
-/* Must match offsets hard-coded in native/arch/{win64_x86_64.asm,linux_x86_64.S} */
+/* Must match offsets hard-coded in native/arch/ */
 typedef struct uk_vcpu_ctx {
     uint64_t central_sp;    /* +0x00 */
     uint64_t kernel_sp;     /* +0x08 */
@@ -180,7 +180,7 @@ UK_STATIC_ASSERT(offsetof(uk_vcpu_ctx_t, active_req) == 0x20, "active_req offset
 UK_STATIC_ASSERT(offsetof(uk_vcpu_ctx_t, yield_ret) == 0x28, "yield_ret offset");
 UK_STATIC_ASSERT(offsetof(uk_vcpu_ctx_t, started) == 0x30, "started offset");
 
-/* Implemented in native/arch/{win64_x86_64.asm,linux_x86_64.S} */
+/* Implemented in native/arch/ */
 void    uk_arch_enter(uk_vcpu_ctx_t *vcpu);
 int64_t uk_arch_yield(uint64_t host_vcpu, struct uk_yield_req *req);
 

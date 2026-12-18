@@ -1,12 +1,11 @@
 # native/
 
-Native UP/SMP backend for unkernel on Windows x86_64 and Linux x86_64: runs the
-same Linux 7.3 kernel (`arch/wasm` built with `CONFIG_KW_NATIVE=y` as a
-standalone x86_64 PIE) and `kwemu` aarch64 user-space CPU directly as native
-host code inside `libunkernel.dll` / `libunkernel.so`, driven from Node.js 24
-through a pure C Node-API addon (`hosts/node/`) or from Go (`hosts/go/`) while
-reusing the existing `js/core/` device stack (block, NetStack, WebTransport,
-vsock, 9P, shm, display, sound, camera, serial, Bluetooth, USB).
+The Native backend runs on Windows x86_64, Linux x86_64 and AArch64, and
+Apple Silicon macOS. It loads Linux 7.3 (`arch/wasm` with `CONFIG_KW_NATIVE=y`)
+as a freestanding PIE for the host CPU. The kernel and kwemu run as native
+code, and guest programs remain unmodified AArch64 Linux binaries. Node.js 24
+uses the C Node-API addon and the existing JS device stack. The Go SDK and CLI
+load the same library with their own device stack.
 
 Design, memory model and milestone verification status are in
 [NATIVE_PLAN.md](../NATIVE_PLAN.md).
@@ -14,7 +13,7 @@ Design, memory model and milestone verification status are in
 | Path | What |
 | --- | --- |
 | `native/build.mjs` | cross-platform build and test entry point (below) |
-| `native/CMakeLists.txt` | builds `libunkernel.dll` / `libunkernel.so` (`memory/`, `runtime/`, `arch/win64_x86_64.asm`, `arch/linux_x86_64.S`, zero WASM/V8/Node/libuv deps) and C smoke tests (`uk_m0_test`, `uk_m1_test`) |
+| `native/CMakeLists.txt` | builds `libunkernel.{dll,so,dylib}` (`memory/`, `runtime/`, `arch/`, zero WASM/V8/Node/libuv deps) and C smoke tests (`uk_m0_test`, `uk_m1_test`) |
 | `native/tools/gen_device_abi.mjs` | generates the 64 device import wrappers (`include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go`) |
 | `include/` | C ABI headers (`unkernel.h`, `uk_device_req.h`, `uk_device_ids.h`, `uk_runtime_abi.h`) |
 | `hosts/node/` | pure C Node-API v8 + `libuv` addon (`unkernel_node.node`) |
@@ -22,23 +21,87 @@ Design, memory model and milestone verification status are in
 | `js/node/native.ts` | Node.js `NativeRuntime` adapter wired into `createKernel({ native: true })` and `js/cli.ts --native` |
 | `kernel/build.sh` (`native`, `native-smp`) | builds `native/build/vmlinux.elf`, `native/build/vmlinux-smp.elf`, and `native/build/base.cpio` on Linux / WSL2 |
 
-## Prerequisites
+## Apple Silicon and OrbStack
 
-Host binaries (`libunkernel.dll` / `libunkernel.so`, `unkernel_node.node`, and
-`unkernel.exe` / `unkernel`) can be built natively on **Windows** or **Linux**;
-the Linux kernel (`vmlinux.elf` / `vmlinux-smp.elf`) and initramfs (`base.cpio`)
-are built on **Linux / WSL2**.
+Run the following commands from the repository root. Use macOS 14.4 or newer
+with recent Xcode Command Line Tools (including `os/os_sync_wait_on_address.h`),
+CMake 3.24+, an arm64 Node.js 24+ distribution with headers and support for
+local addons, pnpm and Go 1.26 with cgo. Start OrbStack and use its Docker
+context. The [Dockerfile](Dockerfile) installs Clang/LLD, Zig 0.16, Node 24,
+Go 1.26 and the guest build and test tools in a Linux arm64 image.
+
+### macOS host
+
+```sh
+docker context show                     # orbstack
+node native/build.mjs check
+native/linux-arm64.sh image             # automatic if the image is absent
+node native/build.mjs all               # local dylib + addon, UP/SMP via Docker
+node native/build.mjs go                # local Go CLI
+node native/build.mjs fixtures           # Alpine, Debian and data disk template
+node native/build.mjs deps               # pnpm + arm64 WebTransport prebuild
+native/build/unkernel --distro alpine --cpus 4 --exec 'uname -m && nproc'
+node native/build.mjs test-c
+node native/build.mjs test
+node native/build.mjs test-go
+```
+
+### Linux arm64 host in Docker
+
+Only Docker and the source checkout are needed on the Mac for this path.
+The [wrapper](linux-arm64.sh) runs the same build and test entry points
+inside OrbStack. Use `exec` for an arbitrary command in the build environment.
+
+```sh
+native/linux-arm64.sh all
+native/linux-arm64.sh go
+native/linux-arm64.sh fixtures
+native/linux-arm64.sh deps
+native/linux-arm64.sh exec native/build/unkernel --distro alpine --cpus 4 --exec 'uname -m && nproc'
+native/linux-arm64.sh test-c
+native/linux-arm64.sh test
+native/linux-arm64.sh test-go
+```
+
+The wrapper mounts the checkout at `/src`. Linux host artifacts go under
+`native/build/linux-arm64/` and `hosts/node/build/linux-arm64/` on the Mac.
+macOS uses `native/build/unix/Release/libunkernel.dylib` and
+`hosts/node/build/unix/Release/unkernel_node.node`. Only the AArch64
+`vmlinux.elf`, `vmlinux-smp.elf`, `base.cpio` and M0 test image are copied
+back to `native/build/`. The same kernels work with Linux's 4 KiB and
+macOS's 16 KiB host pages. Guest pages are 4 KiB on both. Rebuild the
+kernels when changing CPU architecture.
+
+The first build fetches Linux and applies the patch series. Docker volumes
+keep the kernel checkout (`/work/src/linux-wasm-kernel`), build tree
+(`/work/build`), tool caches and Linux `node_modules` separate from macOS.
+Set `UK_ARM64_CACHE` to select another volume prefix (defaults to a name
+derived from the checkout path), `UK_ARM64_IMAGE` to change the image name
+or `JOBS` to limit Kbuild parallelism. Run `image` again after Dockerfile
+changes. Use a fresh cache prefix to apply an updated patch series from scratch.
+
+`fixtures` downloads checksum-pinned release images when absent and preserves
+local distro builds. `deps` installs and verifies the optional QUIC addon on
+arm64. The network tests need internet access. Go builds the TAP server
+for Linux. The Node WebTransport test can also use a prebuilt
+`vendor/build/unkernel-net-server` for the target architecture if Go is absent.
+Only the Linux network tests and the temporary TAP container used by macOS
+request `NET_ADMIN` and `/dev/net/tun`. macOS connects directly to the
+container IP through OrbStack. Use the build script to run the full tests
+so the helper starts and stops automatically.
+
+## Other host prerequisites
 
 - **Windows (for `dll`, `node`, and `go`)**:
   - Visual Studio 2022 (MSVC `cl` + `ml64` + CMake >= 3.24)
   - Node.js >= 24 (`node-gyp` header/import-lib cache in `%LOCALAPPDATA%\node-gyp\Cache\<version>\`; if absent, run `npx node-gyp install` or set `NODE_INCLUDE_DIR` / `NODE_LIB`)
-  - Go (`GOTOOLCHAIN=auto`, builds with `CGO_ENABLED=0`, no `gcc`/MinGW required; needed only for `go` / `test-go`)
+  - Go (`GOTOOLCHAIN=auto`, builds with `CGO_ENABLED=0`, no `gcc`/MinGW required; needed for Go and to build the WebTransport test server)
 - **Linux or WSL2 (for `dll`, `node`, `go`, and `kernel`)**:
   - For host binaries (`dll`, `node`, `go`): GCC/Clang, CMake >= 3.24, Node.js >= 24 (headers from `<node-prefix>/include/node` or `~/.cache/node-gyp/<version>/include/node`), and Go (`GOTOOLCHAIN=auto`).
   - For `kernel` / `kernel-smp`: Zig 0.16, Clang >= 21, LLD, `llvm-nm`/`llvm-ar`/`llvm-objcopy`, `make`, `gcc`, `flex`, `bison`, `bc`, `perl`, `e2fsprogs` (`mke2fs`). On Windows, install a **WSL2** distro (auto-detected; override with `WSL_DISTRO`).
   - Keep the Linux kernel source tree and Kbuild output on WSL2's native `ext4` filesystem (not `/mnt/c` or `/mnt/d`): `kernel/build.sh native` automatically uses `~/.cache/unkernel` when invoked from `/mnt/*`, or honors `KSRC=` and `KW_BUILD=`.
 
-Check prerequisites on Windows or Linux:
+Check prerequisites from the repository root.
 
 ```sh
 node native/build.mjs check
@@ -50,16 +113,18 @@ Run all steps (incremental) or each step on its own:
 
 | Step | Command | Where it runs | Output |
 | --- | --- | --- | --- |
-| `check` | `node native/build.mjs check` | Windows / Linux | verifies Node, CMake, N-API cache, and WSL2/Linux kernel toolchain |
-| `dll` | `pnpm build:native:dll` (`node native/build.mjs dll`) | Windows / Linux | `native/build/{win64,unix}/Release/libunkernel.{dll,so}`, `uk_m0_test`, `uk_m1_test` |
-| `node` | `pnpm build:native:node` (`node native/build.mjs node`) | Windows / Linux | `hosts/node/build/[unix/]Release/unkernel_node.node` (+ copied `libunkernel.{dll,so}`) |
-| `go` | `pnpm build:native:go` (`node native/build.mjs go`) | Windows (`CGO_ENABLED=0`) / Linux (`CGO_ENABLED=1`) | `native/build/unkernel.exe` / `native/build/unkernel` (see [hosts/go/README.md](../hosts/go/README.md)) |
-| `kernel` | `pnpm build:native:kernel` (`node native/build.mjs kernel`) | Linux, or WSL2 from Windows | `native/build/vmlinux.elf`, `native/build/base.cpio` |
-| `kernel-smp` | `node native/build.mjs kernel-smp` | Linux, or WSL2 from Windows | `native/build/vmlinux-smp.elf` |
-| `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go` |
-| `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux | `dll` + `node` + `kernel` + `kernel-smp` |
-| `test` | `pnpm test:native` (`node native/build.mjs test`) | Windows / Linux | runs M2–M5 and `test/api.test.ts` on the Native backend |
-| `test-go` | `pnpm test:native:go` (`node native/build.mjs test-go`) | Windows / Linux | runs `transport` and `hosts/go` test suites |
+| `check` | `node native/build.mjs check` | Windows / Linux / macOS | verifies Node, CMake, N-API cache, and host tools |
+| `dll` | `pnpm build:native:dll` (`node native/build.mjs dll`) | Windows / Linux / macOS | `native/build/{win64,unix}/Release/libunkernel.{dll,so,dylib}`, `uk_m0_test`, `uk_m1_test` |
+| `node` | `pnpm build:native:node` (`node native/build.mjs node`) | Windows / Linux / macOS | `hosts/node/build/[unix/]Release/unkernel_node.node` (+ copied `libunkernel.{dll,so,dylib}`) |
+| `go` | `pnpm build:native:go` (`node native/build.mjs go`) | Windows (`CGO_ENABLED=0`) / Linux and macOS (`CGO_ENABLED=1`) | `native/build/unkernel.exe` / `native/build/unkernel` (see [hosts/go/README.md](../hosts/go/README.md)) |
+| `kernel` | `pnpm build:native:kernel` (`node native/build.mjs kernel`) | Linux, WSL2 or Docker | `native/build/vmlinux.elf`, `native/build/base.cpio` |
+| `kernel-smp` | `node native/build.mjs kernel-smp` | Linux, WSL2 or Docker | `native/build/vmlinux-smp.elf` |
+| `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux / macOS | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go` |
+| `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux / macOS + Docker | `dll` + `node` + `kernel` + `kernel-smp` |
+| `fixtures` | `node native/build.mjs fixtures` | Linux, WSL2 or Docker | prepares distro images and an empty ext4 template |
+| `test-c` | `node native/build.mjs test-c` | Windows / Linux / macOS | M0 stack switches and relocation checks, M1 ABI and shell |
+| `test` | `pnpm test:native` (`node native/build.mjs test`) | Windows / Linux / macOS | runs M2–M5 and `test/api.test.ts` on the Native backend |
+| `test-go` | `pnpm test:native:go` (`node native/build.mjs test-go`) | Windows / Linux / macOS | runs `transport` and `hosts/go` test suites |
 
 ### Building `vmlinux.elf` / `vmlinux-smp.elf` directly on Linux or WSL2
 

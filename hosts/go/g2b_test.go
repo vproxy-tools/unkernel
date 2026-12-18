@@ -102,7 +102,7 @@ func TestG2b_NATLoopbackPolicyAndPortForward(t *testing.T) {
 
 		// 3. Host -> Guest TCP port forward works!
 		_, err = vm.Exec(ctx, "sh", []string{"-c",
-			"mkdir -p /tmp/pfweb && printf 'GUEST_PORTFWD_OK' > /tmp/pfweb/index.html && /usr/sbin/httpd -p 0.0.0.0:8088 -h /tmp/pfweb",
+			`setsid nc -lk -p 8088 -e sh -c "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_PORTFWD_OK'" </dev/null >/dev/null 2>&1 &`,
 		})
 		if err != nil {
 			t.Fatalf("start guest httpd: %v", err)

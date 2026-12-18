@@ -1,15 +1,15 @@
 # hosts/go/
 
 Go Native Host SDK and standalone CLI (`unkernel.exe` / `unkernel`) for Windows
-x86_64 and Linux x86_64. On Windows it loads `libunkernel.dll` via zero-`cgo`
-Win32 `syscall.LazyDLL`; on Linux it loads `libunkernel.so` dynamically via
+x86_64, Linux x86_64 and AArch64, and macOS AArch64. On Windows it loads `libunkernel.dll` via zero-`cgo`
+Win32 `syscall.LazyDLL`; on Linux and macOS it loads `libunkernel.so` or `libunkernel.dylib` via
 `dlopen`/`dlsym` (`cgo` trampoline for SMP-safe cross-thread callbacks). It
 boots the external native Linux 7.3 kernel (`vmlinux.elf` / `vmlinux-smp.elf` +
 `base.cpio`) with a pure-Go device stack and no Node.js, V8, or libuv
 dependency:
 
 - **Runtime & FFI** (`internal/abi/`, `internal/runtime/`): static process-level
-  callbacks (`syscall.NewCallback` on Windows, `cgo` trampoline on Linux), UP &
+  callbacks (`syscall.NewCallback` on Windows, `cgo` trampoline on Unix), UP &
   multi-core SMP lifecycle, re-entrancy guards, panic isolation across FFI, and
   idempotent `Close()`.
 - **Storage** (`internal/disk/`): `kwblk` raw disk images (read-write and `:ro`)
@@ -52,12 +52,12 @@ Architecture and milestone details are in [NATIVE_PLAN.md](../../NATIVE_PLAN.md)
 - **Go**: `hosts/go/go.mod` declares `go 1.26.0` (needed for `os.Root`,
   `webtransport-go`, `gvisor`, and `p9`). Any recent Go installation with
   `GOTOOLCHAIN=auto` (the default) automatically fetches and invokes Go 1.26+.
-  Windows builds use `CGO_ENABLED=0` (no `gcc`/MinGW required); Linux builds use
+  Windows builds use `CGO_ENABLED=0` (no `gcc`/MinGW required); Linux and macOS builds use
   `CGO_ENABLED=1` with system `gcc`/`clang` for `dlopen` and SMP pthread
   callbacks.
 - **Native runtime & kernel artifacts** (see [native/README.md](../../native/README.md)
-  for MSVC and WSL2/Linux prerequisites):
-  - `native/build/win64/Release/libunkernel.dll` (Windows) or `native/build/unix/Release/libunkernel.so` (Linux)
+  for host prerequisites and the OrbStack build):
+  - `native/build/win64/Release/libunkernel.dll` (Windows) or `native/build/unix/Release/libunkernel.{so,dylib}` (Linux, macOS)
   - `native/build/vmlinux.elf` (UP) and `native/build/vmlinux-smp.elf` (SMP,
     auto-selected when `--cpus > 1`)
   - `native/build/base.cpio`
@@ -80,15 +80,15 @@ node native/build.mjs check
 From the repository root:
 
 ```sh
-pnpm build:native:dll             # native/build/{win64,unix}/Release/libunkernel.{dll,so}
+pnpm build:native:dll             # native/build/{win64,unix}/Release/libunkernel.{dll,so,dylib}
 pnpm build:native:kernel          # native/build/vmlinux.elf + base.cpio (via WSL2/Linux)
 node native/build.mjs kernel-smp  # native/build/vmlinux-smp.elf (needed for --cpus > 1)
-pnpm build:native:go              # native/build/unkernel.exe (Windows) or native/build/unkernel (Linux)
+pnpm build:native:go              # native/build/unkernel.exe (Windows) or native/build/unkernel (Linux, macOS)
 ```
 
 `pnpm build:native:go` is shorthand for `node native/build.mjs go`: it builds
 `libunkernel` first if absent, then builds the CLI with `CGO_ENABLED=0` on
-Windows and `CGO_ENABLED=1` on Linux.
+Windows and `CGO_ENABLED=1` on Linux and macOS.
 
 ### Direct build (without Node.js)
 
@@ -112,6 +112,13 @@ go build -o ..\..\native\build\unkernel.exe .\cmd\unkernel
 Pop-Location
 ```
 
+**Apple Silicon macOS and Linux in OrbStack**
+
+See the [arm64 instructions](../../native/README.md#apple-silicon-and-orbstack)
+for the shared kernel build, separate host binaries and TAP network tests.
+Run `node native/build.mjs test-go` on macOS or `native/linux-arm64.sh test-go`
+in OrbStack to include the live WebTransport bridge.
+
 **Linux (GCC/Clang, CMake >= 3.24):**
 
 ```sh
@@ -132,10 +139,10 @@ kernel/build.sh native-smp
 When paths are not passed explicitly, `hosts/go` discovers runtime files in
 order:
 
-1. **`libunkernel.dll` / `libunkernel.so`**: `Config.DLLPath` / `--dll`, then
-   `UNKERNEL_SO` (Unix) / `UNKERNEL_DLL` env var, then `<exe-dir>/libunkernel.{dll,so}`,
+1. **`libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib`**: `Config.DLLPath` / `--dll`, then
+   `UNKERNEL_SO` (Unix) / `UNKERNEL_DLL` env var, then `<exe-dir>/libunkernel.{dll,so,dylib}`,
    then walking parent directories for `native/build/win64/Release/libunkernel.dll`
-   (Windows) or `native/build/unix/Release/libunkernel.so` (Linux).
+   (Windows) or `native/build/unix/Release/libunkernel.{so,dylib}` (Linux, macOS).
 2. **`vmlinux.elf` / `vmlinux-smp.elf` & `base.cpio`**: `--kernel` /
    `--initrd`, then walking parent directories for `native/build/<name>`, then
    `<exe-dir>/<name>`.
@@ -144,13 +151,13 @@ order:
    `vendor/build/disk/kwdata.kwsparse.gz`, then `<exe-dir>/<basename>`.
 
 To run `unkernel.exe` / `unkernel` outside the repository, place the CLI binary,
-`libunkernel.dll` / `libunkernel.so`, `vmlinux.elf` (and/or `vmlinux-smp.elf`),
+`libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib`, `vmlinux.elf` (and/or `vmlinux-smp.elf`),
 `base.cpio`, and optionally `alpine.erofs` in the same directory (or pass
 `--dll`, `--kernel`, `--initrd`, `--distro`).
 
 ## Run the CLI
 
-Examples below use Windows PowerShell; on Linux replace `.\native\build\unkernel.exe`
+Examples below use Windows PowerShell; on Linux or macOS replace `.\native\build\unkernel.exe`
 with `./native/build/unkernel` (and use Unix paths for `--mount`).
 
 ```powershell
@@ -180,7 +187,7 @@ with `./native/build/unkernel` (and use Unix paths for `--mount`).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--dll` | auto | Path to `libunkernel.dll` / `libunkernel.so` |
+| `--dll` | auto | Path to `libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib` |
 | `--kernel` | auto | Path to `vmlinux.elf` or `vmlinux-smp.elf` |
 | `--initrd` | auto | Path to `base.cpio` |
 | `--distro` | `alpine` | Distro root image: `alpine`, `debian`, `none`, or a file path |
@@ -240,7 +247,7 @@ _, _ = vm.Shutdown(shutCtx)
 ## Testing
 
 Run both `transport` and `hosts/go` test suites (`CGO_ENABLED=0` on Windows,
-`CGO_ENABLED=1` for `hosts/go` on Linux):
+`CGO_ENABLED=1` for `hosts/go` on Linux and macOS):
 
 ```sh
 pnpm test:native:go            # shorthand for: node native/build.mjs test-go

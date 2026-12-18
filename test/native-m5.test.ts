@@ -57,7 +57,8 @@ function getHandleAndThreadCount(): { handles: number; threads: number } {
 			threads: readdirSync("/proc/self/task").length,
 		};
 	}
-	return { handles: 0, threads: 0 };
+	const threads = execFileSync("ps", ["-M", "-p", String(process.pid)], { encoding: "utf8" });
+	return { handles: readdirSync("/dev/fd").length, threads: threads.trim().split("\n").length - 1 };
 }
 
 async function settleGc(): Promise<void> {
@@ -413,7 +414,7 @@ test("M5: Native SMP atomic memory helpers + Virtqueue over External ArrayBuffer
 	assert.equal(st.liveBuffers, 0, `liveBuffers=${st.liveBuffers}`);
 });
 
-test("M5: abrupt stop under 4-CPU user spin load joins all secondary Win32 threads with zero leaks (6 rounds)", async () => {
+test("M5: abrupt stop under 4-CPU user spin load joins all secondary threads with zero leaks (6 rounds)", async () => {
 	const addon = loadNativeAddon();
 	const ROUNDS = 6;
 	let basePrivate = 0;

@@ -7,6 +7,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -55,6 +57,44 @@ function collectConsole(vm: Awaited<ReturnType<typeof createKernel>>) {
 		close() { unsub(); },
 	};
 }
+
+test("M2: reject incompatible ELF machines, segment alignment and architecture notes before entry", (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "uk-machine-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "wrong.elf");
+	const image = readFileSync(kernelPath);
+	const addon = loadNativeAddon();
+	const create = () => addon.create({ kernelPath: file, memoryBytes: 128 << 20 });
+	const arm = process.arch === "arm64";
+	assert.equal(image.readUInt16LE(18), arm ? 183 : 62);
+	image.writeUInt16LE(arm ? 62 : 183, 18);
+	writeFileSync(file, image);
+	assert.throws(create, /expected PIE .* ELF/);
+	image.writeUInt16LE(arm ? 183 : 62, 18);
+	const phoff = Number(image.readBigUInt64LE(32));
+	const headers = Array.from({ length: image.readUInt16LE(56) }, (_, n) => phoff + n * image.readUInt16LE(54));
+	const load = headers.find((ph) => image.readUInt32LE(ph) === 1);
+	assert.ok(load !== undefined, "missing PT_LOAD");
+	const addr = image.readBigUInt64LE(load + 16);
+	// 4 KiB guest alignment alone is insufficient on Apple Silicon.
+	image.writeBigUInt64LE(addr + (process.platform === "darwin" ? 4096n : 1n), load + 16);
+	writeFileSync(file, image);
+	assert.throws(create, /PT_LOAD incompatible with host page size/);
+	image.writeBigUInt64LE(addr, load + 16);
+
+	// ELF64 PT_NOTE. The descriptor follows the header and padded name.
+	for (const ph of headers) {
+		if (image.readUInt32LE(ph) !== 4) continue;
+		const note = Number(image.readBigUInt64LE(ph + 8));
+		if (image.readUInt32LE(note + 8) !== 0x4b570001) continue;
+		assert.equal(image.readUInt32LE(note + 32), arm ? 2 : 1);
+		image.writeUInt32LE(arm ? 1 : 2, note + 32);
+		writeFileSync(file, image);
+		assert.throws(create, /image arch mismatch/);
+		return;
+	}
+	assert.fail("missing .note.unkernel");
+});
 
 test("M2: interactive console, Ctrl-C, SIGWINCH, and clean poweroff", async (t) => {
 	const vm = await createKernel({

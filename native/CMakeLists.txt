@@ -28,13 +28,18 @@ endif()
 
 if(WIN32)
     set(UK_ARCH_SRC arch/win64_x86_64.asm)
-    set(UK_M0_XMM_SRC tests/xmm_check_win64.asm)
-else()
+    set(UK_M0_REG_SRC tests/xmm_check_win64.asm)
+elseif((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(UK_ARCH_SRC arch/unix_aarch64.S)
+    set(UK_M0_REG_SRC tests/registers_aarch64.S)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     set(UK_ARCH_SRC arch/linux_x86_64.S)
-    set(UK_M0_XMM_SRC tests/xmm_check_linux_x64.S)
+    set(UK_M0_REG_SRC tests/xmm_check_linux_x64.S)
+else()
+    message(FATAL_ERROR "Unsupported native host: ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
-# Shared library: libunkernel.dll / libunkernel.so (zero V8 / Node / libuv dependencies)
+# Shared library: libunkernel.dll / libunkernel.so / libunkernel.dylib (zero V8 / Node / libuv dependencies)
 add_library(libunkernel SHARED
     memory/arena.c
     memory/elf_loader.c
@@ -65,18 +70,19 @@ set_target_properties(libunkernel PROPERTIES
 # M0 native verification harness
 add_executable(uk_m0_test
     tests/uk_m0_test.c
-    ${UK_M0_XMM_SRC}
+    ${UK_M0_REG_SRC}
 )
 target_link_libraries(uk_m0_test PRIVATE libunkernel)
 target_include_directories(uk_m0_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 if(NOT WIN32)
     target_link_libraries(uk_m0_test PRIVATE Threads::Threads)
-    set_target_properties(uk_m0_test PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
 # M1 native kernel + kwemu + console smoke test
 add_executable(uk_m1_test tests/uk_m1_test.c)
 target_link_libraries(uk_m1_test PRIVATE libunkernel)
-if(NOT WIN32)
-    set_target_properties(uk_m1_test PROPERTIES BUILD_RPATH "$ORIGIN")
+if(APPLE)
+    set_target_properties(uk_m0_test uk_m1_test PROPERTIES BUILD_RPATH "@loader_path")
+elseif(NOT WIN32)
+    set_target_properties(uk_m0_test uk_m1_test PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()

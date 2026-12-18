@@ -28,6 +28,9 @@ static inline int32_t node_a_inc(node_atomic_i32_t *p)       { return (int32_t)I
 static inline int32_t node_a_dec(node_atomic_i32_t *p)       { return (int32_t)InterlockedDecrement(p); }
 static inline int32_t node_a_load(node_atomic_i32_t *p)      { return (int32_t)InterlockedCompareExchange(p, 0, 0); }
 #else
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 typedef int32_t          node_atomic_i32_t;
@@ -1315,6 +1318,13 @@ static napi_value fn_debug_stats(napi_env env, napi_callback_info info)
     if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
         priv_bytes = (uint64_t)pmc.PrivateUsage;
         ws_bytes = (uint64_t)pmc.WorkingSetSize;
+    }
+#elif defined(__APPLE__)
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS) {
+        priv_bytes = vm.phys_footprint;
+        ws_bytes = vm.resident_size;
     }
 #elif defined(__linux__)
     FILE *fp = fopen("/proc/self/status", "r");
