@@ -736,16 +736,15 @@ UK_API void uk_arena_release(uint8_t *arena_base)
 
 UK_API uint8_t *uk_arena_retain_rw_slice(uk_vm_t *vm, uint64_t offset, uint64_t len, void **out_handle)
 {
-    if (out_handle)
-        *out_handle = NULL;
+    if (!out_handle)
+        return NULL;
+    *out_handle = NULL;
     if (!vm || !vm->arena || len == 0)
         return NULL;
     uk_arena_t *a = vm->arena;
     if (offset < a->rw_start || offset > a->size || len > a->size - offset)
         return NULL;
 #ifdef UK_IOS
-    if (!out_handle)
-        return NULL;
     struct uk_view *v = malloc(sizeof(*v));
     if (!v)
         return NULL;
@@ -757,8 +756,7 @@ UK_API uint8_t *uk_arena_retain_rw_slice(uk_vm_t *vm, uint64_t offset, uint64_t 
     *out_handle = v;
 #else
     uk_arena_ref(a);
-    if (out_handle)
-        *out_handle = a;
+    *out_handle = a;
 #endif
     return a->base + offset;
 }

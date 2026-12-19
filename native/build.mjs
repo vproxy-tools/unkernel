@@ -335,7 +335,7 @@ function runCTests() {
 	}
 }
 
-// macOS clients reach the TAP server via OrbStack's container address.
+// The TAP container publishes its QUIC test ports on macOS loopback.
 function startTapServer() {
 	if (!isMac || process.env.UK_TAP_CONTAINER) return;
 	const id = execFileSync(linuxArm, ["tap"], { encoding: "utf8", cwd: rootDir }).trim();

@@ -20,11 +20,14 @@ opts=(--rm --platform linux/arm64 -v "$PWD:/src" -v "$cache:/work"
       -v "$out:/src/native/build" -v "$addon:/src/hosts/node/build"
       -v "$cache-modules:/src/node_modules" -e JOBS -e CONFIG -e LINUX_REPO)
 case "$target" in
-    test|test-go) opts+=(--cap-add NET_ADMIN --device /dev/net/tun) ;;
+    test|test-go) opts+=(--cap-add NET_ADMIN --device /dev/net/tun -e UK_TEST_ALPINE_HOST) ;;
 esac
 case "$target" in
     tap)
+        # OrbStack's container subnet is not always routable from macOS.
+        # Keep each UDP endpoint stable across the reconnect test.
         exec docker run -d --rm --platform linux/arm64 --cap-add NET_ADMIN --device /dev/net/tun \
+            -p 127.0.0.1:14433-14435:14433-14435/udp \
             -v "$PWD/vendor/build:/artifacts:ro" "$image" sleep 1800 ;;
     exec) shift; cmd=("$@") ;;
     *) cmd=(node native/build.mjs "$target") ;;

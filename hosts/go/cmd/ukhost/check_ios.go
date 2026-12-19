@@ -20,6 +20,7 @@ import (
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/netdev/nat"
 	"unkernel-host/internal/runtime"
+	"unkernel-host/internal/testnet"
 )
 
 // Drop guest traffic without changing the phone's network settings.
@@ -286,8 +287,11 @@ func controlled(ctx context.Context, vm *uk.VM, link *testLink, allow bool) erro
 
 func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {
 	// Verify the host and the PTY independently against a fixed release file.
-	const domain = "dl-cdn.alpinelinux.org"
-	const url = "https://" + domain + "/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz.sha256"
+	domain, update, err := testnet.Alpine()
+	if err != nil {
+		return err
+	}
+	url := "https://" + domain + "/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz.sha256"
 	const sum = "b3c7bbbfec085149cec15ec8610a139fe393de0e90a386430f909fd30b3e6583"
 	host := http.Client{Timeout: 15 * time.Second}
 	res, err := host.Get(url)
@@ -311,7 +315,9 @@ func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {
 	if err = s.command(download, sum); err != nil {
 		return err
 	}
-	if err = run(ctx, vm, "timeout 50 apk update", "packages available"); err != nil {
+	apkCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	defer cancel()
+	if err = run(apkCtx, vm, update, "packages available"); err != nil {
 		return err
 	}
 	link.offline.Store(true)

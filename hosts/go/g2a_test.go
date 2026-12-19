@@ -179,8 +179,7 @@ func startWSLNetServer(t *testing.T, serverBin string, tap string, listenPort in
 		if container == "" {
 			t.Skip("run node native/build.mjs test-go for the Linux TAP container")
 		}
-		// Use OrbStack's routable container address across server restarts.
-		binPath = `/artifacts/unkernel-net-server -public-host "$(hostname -I | cut -d' ' -f1)"`
+		binPath = "/artifacts/unkernel-net-server -public-host 127.0.0.1"
 		runRootBash = func(script string) *exec.Cmd {
 			return exec.Command("docker", "exec", container, "bash", "-c", script)
 		}
@@ -432,13 +431,19 @@ func TestG2a_WebTransportDisconnectReconnectZeroLeak(t *testing.T) {
 	srv1 := startWSLNetServer(t, serverBin, "kwtap11", 14435, "10.21.0.1/24", "", 0)
 	defer srv1.Stop()
 
+	initial, maxBackoff := 100*time.Millisecond, 300*time.Millisecond
+	if goruntime.GOOS == "darwin" {
+		// A datagram forwarded while docker exec is still restarting the
+		// listener can leave OrbStack's UDP forwarding stuck on a closed port.
+		initial, maxBackoff = 2*time.Second, 2*time.Second
+	}
 	wtDev, err := webtransport.New(WebTransportConfig{
 		URL:              srv1.info.URL,
 		CertHash:         srv1.info.CertHash,
 		IdleTimeout:      3 * time.Second,
 		Log:              t.Logf,
-		ReconnectInitial: 100 * time.Millisecond,
-		ReconnectMax:     300 * time.Millisecond,
+		ReconnectInitial: initial,
+		ReconnectMax:     maxBackoff,
 	})
 	if err != nil {
 		t.Fatalf("webtransport.New: %v", err)

@@ -80,6 +80,7 @@ case "$1" in
         RUN_TIMEOUT=300 launch cycles DEVICECTL_CHILD_CHECK=cycles
         python3 ../../../hosts/ios/endurance.py "$log" | tee "$log/metrics.txt" ;;
     I4)
+        export DEVICECTL_CHILD_UK_TEST_ALPINE_HOST="${UK_TEST_ALPINE_HOST:-}"
         install_app app
         printf '%s\n' 'ui 128 MiB 1 CPU x2 -> 256 MiB 2 CPUs x2 -> 64 MiB 1 CPU' 'background 512 MiB 2 CPUs x4' >"$log/settings.txt"
         for mode in write deny allow mixed ui read public; do

@@ -86,8 +86,8 @@ arm64. The network tests need internet access. Go builds the TAP server
 for Linux. The Node WebTransport test can also use a prebuilt
 `vendor/build/unkernel-net-server` for the target architecture if Go is absent.
 Only the Linux network tests and the temporary TAP container used by macOS
-request `NET_ADMIN` and `/dev/net/tun`. macOS connects directly to the
-container IP through OrbStack. Use the build script to run the full tests
+request `NET_ADMIN` and `/dev/net/tun`. OrbStack publishes the TAP server's
+UDP ports 14433–14435 on macOS loopback. Use the build script to run the full tests
 so the helper starts and stops automatically.
 
 ## Other host prerequisites

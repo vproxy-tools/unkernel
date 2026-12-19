@@ -146,8 +146,9 @@ test("M3: NetStack direct networking, vm.spawn()/vm.exec() (kwtty over vsock), v
 	assert.match(ptyOut, /PTY_NATIVE_OK/);
 
 	// 5. vm.fetch() inbound to guest loopback HTTP server over kwtty/vsock
-	const srvProc = await vm.spawn("nc", [
-		"-lk", "-s", "127.0.0.1", "-p", "8088", "-e", "sh", "-c", "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_HTTP_OK'",
+	// Alpine can install OpenBSD nc, which does not support BusyBox's -e.
+	const srvProc = await vm.spawn("busybox", [
+		"nc", "-lk", "-s", "127.0.0.1", "-p", "8088", "-e", "sh", "-c", "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_HTTP_OK'",
 	], { pty: false });
 	void new Response(srvProc.stdout).arrayBuffer().catch(() => {});
 	void new Response(srvProc.stderr).arrayBuffer().catch(() => {});
@@ -288,7 +289,7 @@ test("M3: WebTransport (HTTP/3 QUIC datagrams) L2 bridge networking on Native", 
 	const wslScript = [
 		"rm -f /tmp/uk-m3-wt.json /tmp/uk-m3-wt.log",
 		`'${netServerBin.replace(/'/g, "'\\''")}' ` +
-			(process.platform === "darwin" ? "-public-host \"$(hostname -I | cut -d' ' -f1)\" " : "") +
+			(process.platform === "darwin" ? "-public-host 127.0.0.1 " : "") +
 			"-listen :14433 -tap kwtap9 -ip 10.19.0.1/24 -ip6 '' -state-file /tmp/uk-m3-wt.json -cert-dir /tmp/uk-m3-wt-cert >/tmp/uk-m3-wt.log 2>&1 &",
 		"WT_PID=$!",
 		"trap 'kill $WT_PID $HTTP_PID 2>/dev/null || true' EXIT",

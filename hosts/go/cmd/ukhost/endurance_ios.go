@@ -67,7 +67,7 @@ func sample(vm *uk.VM, phase string, round int, previous uintptr) ([9]C.uint64_t
 
 const mixedWork = "set -e; /run/kw-lower/pressure scatter 1 & p=$!; cd /data; " +
 	"dd if=/dev/urandom of=work bs=64K count=32; sha256sum work >sum; " +
-	"cp work other; sync; cmp work other; sha256sum -c sum; wait $p; ping -c 1 -W 2 10.0.2.2"
+	"cp work other; sync; cmp work other; sha256sum -c sum; wait $p; busybox ping -c 1 -W 2 10.0.2.2"
 
 func exercise(ctx context.Context, cfg uk.Config, mode string, round int) error {
 	fmt.Printf("VM ram=%d cpus=%d mode=%s round=%d reporting=%t\n", cfg.MemoryMiB, cfg.CPUs, mode, round, !cfg.DisablePageReporting)

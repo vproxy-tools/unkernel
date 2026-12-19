@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/goleak"
 	"unkernel-host/internal/netdev/nat"
+	"unkernel-host/internal/testnet"
 )
 
 func waitGuestDHCP(t *testing.T, ctx context.Context, vm *VM) {
@@ -102,7 +103,7 @@ func TestG2b_NATLoopbackPolicyAndPortForward(t *testing.T) {
 
 		// 3. Host -> Guest TCP port forward works!
 		_, err = vm.Exec(ctx, "sh", []string{"-c",
-			`setsid nc -lk -p 8088 -e sh -c "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_PORTFWD_OK'" </dev/null >/dev/null 2>&1 &`,
+			`setsid busybox nc -lk -p 8088 -e sh -c "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nGUEST_PORTFWD_OK'" </dev/null >/dev/null 2>&1 &`,
 		})
 		if err != nil {
 			t.Fatalf("start guest httpd: %v", err)
@@ -198,7 +199,12 @@ func TestG2b_NATExternalInternetAccess(t *testing.T) {
 
 	waitGuestDHCP(t, ctx, vm)
 
-	res, err := vm.Exec(ctx, "apk", []string{"update"}, ExecOptions{User: "root"})
+	host, update, err := testnet.Alpine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Alpine HTTPS host: %s", host)
+	res, err := vm.Exec(ctx, "sh", []string{"-c", update}, ExecOptions{User: "root"})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("apk update failed: err=%v exit=%d\nstdout:\n%s\nstderr:\n%s",
 			err, res.ExitCode, string(res.Stdout), string(res.Stderr))

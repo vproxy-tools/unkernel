@@ -233,6 +233,19 @@ static uint8_t *read_entire_file_utf8(const char *path, uint64_t *out_size,
 }
 
 #ifndef UK_IOS
+/* Relocations may update read-only data before mprotect, but never code,
+ * the low guard, or memory outside the loaded image. */
+static int in_data_segment(const Elf64_Phdr *phdrs, uint16_t count, uint64_t addr, uint64_t len)
+{
+    for (uint16_t i = 0; i < count; ++i) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type == PT_LOAD && !(ph->p_flags & PF_X) && addr >= ph->p_vaddr &&
+            len <= ph->p_memsz && addr - ph->p_vaddr <= ph->p_memsz - len)
+            return 1;
+    }
+    return 0;
+}
+
 static int parse_unkernel_note(const uint8_t *file_buf, uint64_t file_size,
                                const Elf64_Phdr *ph, struct uk_image_info *out_info)
 {
@@ -365,7 +378,9 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         goto cleanup;
     }
 #endif
-    /* Copy PT_LOAD segments into Arena */
+    /* PT_LOAD entries are ordered by virtual address. No host page can
+     * belong to two segments with different final permissions. */
+    int valid_entry = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         const Elf64_Phdr *ph = &phdrs[i];
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
@@ -390,6 +405,18 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             goto cleanup;
         }
 
+        if (ph->p_vaddr < max_load_end || (ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+            uk_set_err(err, err_cap, "overlapping, unordered or writable executable PT_LOAD");
+            goto cleanup;
+        }
+        if ((ph->p_flags & PF_X) && eh.e_entry >= ph->p_vaddr &&
+            eh.e_entry - ph->p_vaddr < ph->p_filesz) {
+#if defined(__aarch64__)
+            valid_entry = (eh.e_entry & 3) == 0;
+#else
+            valid_entry = 1;
+#endif
+        }
         memcpy(arena->base + ph->p_vaddr, file_buf + ph->p_offset, (size_t)ph->p_filesz);
         if (ph->p_memsz > ph->p_filesz) {
             memset(arena->base + ph->p_vaddr + ph->p_filesz, 0,
@@ -402,9 +429,15 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             max_non_rw_end = seg_end;
     }
 
+    if (!valid_entry) {
+        uk_set_err(err, err_cap, "invalid ELF entry point");
+        goto cleanup;
+    }
+
     /* Apply ELF relocations from PT_DYNAMIC */
     if (dyn_ph) {
-        if (dyn_ph->p_vaddr > arena->size || dyn_ph->p_memsz > arena->size - dyn_ph->p_vaddr) {
+        if ((dyn_ph->p_vaddr & 7) || dyn_ph->p_memsz % sizeof(Elf64_Dyn) ||
+            !in_data_segment(phdrs, eh.e_phnum, dyn_ph->p_vaddr, dyn_ph->p_memsz)) {
             uk_set_err(err, err_cap, "PT_DYNAMIC out of bounds");
             goto cleanup;
         }
@@ -433,8 +466,8 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         }
 
         if (rela_sz > 0) {
-            if (rela_ent != sizeof(Elf64_Rela) ||
-                rela_va > arena->size || rela_sz > arena->size - rela_va) {
+            if (rela_ent != sizeof(Elf64_Rela) || rela_sz % rela_ent || (rela_va & 7) ||
+                !in_data_segment(phdrs, eh.e_phnum, rela_va, rela_sz)) {
                 uk_set_err(err, err_cap, "invalid DT_RELA table");
                 goto cleanup;
             }
@@ -449,41 +482,47 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
 
                 if (rtype == UK_R_NONE)
                     continue;
-                if (roff < 0x10000ULL || roff + 8ULL > arena->size) {
+                if (!in_data_segment(phdrs, eh.e_phnum, roff, sizeof(uint64_t))) {
                     uk_set_err(err, err_cap, "relocation offset 0x%llx out of bounds",
                                (unsigned long long)roff);
                     goto cleanup;
                 }
 
-                uint64_t *slot = (uint64_t *)(arena->base + roff);
+                uint64_t value;
                 if (rtype == UK_R_RELATIVE) {
-                    *slot = (uint64_t)((int64_t)base_va + relas[i].r_addend);
+                    value = base_va + (uint64_t)relas[i].r_addend;
                 } else if (rtype == UK_R_GLOB_DAT) {
                     if (!symtab_va) {
                         uk_set_err(err, err_cap, "GLOB_DAT without DT_SYMTAB");
                         goto cleanup;
                     }
                     uint64_t sym_off = symtab_va + (uint64_t)rsym * sizeof(Elf64_Sym);
-                    if (sym_off + sizeof(Elf64_Sym) > arena->size) {
+                    if (sym_off < symtab_va || (sym_off & 7) ||
+                        !in_data_segment(phdrs, eh.e_phnum, sym_off, sizeof(Elf64_Sym))) {
                         uk_set_err(err, err_cap, "symbol index %u out of bounds", rsym);
                         goto cleanup;
                     }
                     const Elf64_Sym *sym = (const Elf64_Sym *)(arena->base + sym_off);
                     if (sym->st_shndx == SHN_UNDEF) {
                         if (ELF64_ST_BIND(sym->st_info) == STB_WEAK) {
-                            *slot = 0;
+                            value = 0;
                         } else {
                             uk_set_err(err, err_cap, "undefined non-weak symbol #%u in ELF", rsym);
                             goto cleanup;
                         }
                     } else {
-                        *slot = base_va + sym->st_value;
+                        value = base_va + sym->st_value;
                     }
+#if defined(__aarch64__)
+                    /* R_AARCH64_GLOB_DAT is S + A. x86-64 uses S. */
+                    value += (uint64_t)relas[i].r_addend;
+#endif
                 } else {
                     uk_set_err(err, err_cap, "unsupported ELF relocation type %u at 0x%llx",
                                rtype, (unsigned long long)roff);
                     goto cleanup;
                 }
+                memcpy(arena->base + roff, &value, sizeof(value));
             }
         }
     }

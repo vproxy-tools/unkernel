@@ -201,10 +201,11 @@ static int run_instance(worker_args_t *wa)
 
     /* Verify uk_arena_retain_rw_slice() rejects Guard/RX/RO and accepts RW */
     void *slice_handle = NULL;
-    if (uk_arena_retain_rw_slice(vm, 0x0, 64, &slice_handle) != NULL ||
+    if (uk_arena_retain_rw_slice(vm, hctx.rw_start, 64, NULL) != NULL ||
+        uk_arena_retain_rw_slice(vm, 0x0, 64, &slice_handle) != NULL ||
         uk_arena_retain_rw_slice(vm, 0x10000, 64, &slice_handle) != NULL ||
         uk_arena_retain_rw_slice(vm, hctx.rw_start - 1, 64, &slice_handle) != NULL) {
-        fprintf(stderr, "[inst %d] FAIL rw_slice accepted protected region!\n", wa->inst_id);
+        fprintf(stderr, "[inst %d] FAIL rw_slice accepted invalid request!\n", wa->inst_id);
         uk_arena_release(hctx.arena_base);
         uk_destroy(vm);
         return 1;

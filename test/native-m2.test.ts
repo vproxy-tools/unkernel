@@ -82,6 +82,35 @@ test("M2: reject incompatible ELF machines, segment alignment and architecture n
 	assert.throws(create, /PT_LOAD incompatible with host page size/);
 	image.writeBigUInt64LE(addr, load + 16);
 
+	const entry = image.readBigUInt64LE(24);
+	for (const bad of arm ? [0n, entry + 1n] : [0n]) {
+		image.writeBigUInt64LE(bad, 24);
+		writeFileSync(file, image);
+		assert.throws(create, /invalid ELF entry point/);
+	}
+	image.writeBigUInt64LE(entry, 24);
+
+	// Translate DT_RELA from a guest address to a file offset.
+	const dynamic = headers.find((ph) => image.readUInt32LE(ph) === 2);
+	assert.ok(dynamic !== undefined, "missing PT_DYNAMIC");
+	const start = Number(image.readBigUInt64LE(dynamic + 8));
+	const end = start + Number(image.readBigUInt64LE(dynamic + 32));
+	let rela = 0n;
+	for (let off = start; off < end; off += 16) {
+		if (image.readBigUInt64LE(off) === 7n) rela = image.readBigUInt64LE(off + 8);
+	}
+	const data = headers.find((ph) => {
+		const va = image.readBigUInt64LE(ph + 16);
+		return image.readUInt32LE(ph) === 1 && va <= rela && rela < va + image.readBigUInt64LE(ph + 32);
+	});
+	assert.ok(data !== undefined, "missing relocation table");
+	const offset = Number(image.readBigUInt64LE(data + 8) + rela - image.readBigUInt64LE(data + 16));
+	const dst = image.readBigUInt64LE(offset);
+	image.writeBigUInt64LE(addr, offset);
+	writeFileSync(file, image);
+	assert.throws(create, /relocation offset .* out of bounds/);
+	image.writeBigUInt64LE(dst, offset);
+
 	// ELF64 PT_NOTE. The descriptor follows the header and padded name.
 	for (const ph of headers) {
 		if (image.readUInt32LE(ph) !== 4) continue;
