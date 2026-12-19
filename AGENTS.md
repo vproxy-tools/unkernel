@@ -80,8 +80,6 @@ These cut across areas; each area file lists its own invariants.
 
 ## Conventions
 
-- When asked to commit, commit on `main` rather than a new branch, unless
-  told otherwise.
 - Commit messages are imperative sentences, optionally prefixed with an
   area (`web: `); kernel patches use kernel style (kernel.md). No
   `Signed-off-by` lines.
