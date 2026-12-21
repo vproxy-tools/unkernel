@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 unkernel contributors
-# TEAM=... hosts/ios/build.sh [up|smp|no-report|app] [--reuse-elf]
+# TEAM=... hosts/ios/build.sh [up|smp|no-report|irq-fail|dns|app] [--reuse-elf]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 src="$PWD/hosts/ios"
 case "${1:-smp}" in
+    irq-fail) variant=irq-fail; elf=irq-fail.elf ;;
     no-report) variant=no-report; elf=no-report-vmlinux.elf ;;
     up) variant=up; elf=vmlinux.elf ;;
+    dns) variant=dns; elf=vmlinux.elf ;;
     smp|app) variant=${1:-smp}; elf=vmlinux-smp.elf ;;
     *) exit 2 ;;
 esac
 if [[ ${2:-} != --reuse-elf ]]; then
-    if [[ $variant == no-report ]]; then
+    if [[ $variant == irq-fail ]]; then
+        native/linux-arm64.sh exec env KW_TEST_IRQ_FAIL=1 kernel/build.sh native
+        cp native/build/linux-arm64/{"$elf",base.cpio} native/build/
+    elif [[ $variant == no-report ]]; then
         native/linux-arm64.sh exec env KW_PAGE_REPORTING=0 kernel/build.sh native
         cp native/build/linux-arm64/{"$elf",base.cpio} native/build/
     else
@@ -35,6 +40,9 @@ if [[ $variant == app ]]; then
         native/linux-arm64.sh exec env KW_BUILD=/src/vendor/build kernel/build.sh datadisk
     fi
 fi
+if [[ $variant == dns ]]; then
+    native/linux-arm64.sh exec bash native/tests/build-dns.sh
+fi
 native/linux-arm64.sh exec bash -ec '
     cd /src/native/build
     gcc -static -O2 -march=armv8-a -s /src/hosts/ios/pressure.c -o pressure
@@ -42,8 +50,25 @@ native/linux-arm64.sh exec bash -ec '
 mkdir -p native/build/ios/"$variant"
 cd native/build/ios/"$variant"
 cat ../../base.cpio ../../linux-arm64/pressure.cpio >base.cpio
-pack=(python3 "$src/kernel.py" "../../$elf" --variant "${variant/app/smp}" --capacity "${CAPACITY_MIB:-4096}")
+image_variant=${variant/app/smp}
+if [[ $variant == dns ]]; then
+    cat ../../linux-arm64/dns-apps.cpio >>base.cpio
+    image_variant=up
+fi
+pack=(python3 "$src/kernel.py" "../../$elf" --variant "${image_variant/irq-fail/up}" --capacity "${CAPACITY_MIB:-4096}")
 "${pack[@]}"
+# Link the built-ins into the same binary as the VM in both iOS targets.
+sources=("$src/../syscall/"{table,socket/socket,socket/udp,socket/tcp,socket/posix,socket/event,socket/kqueue}.c
+         "$src/../syscall/file/"{file,worker,posix}.c)
+objects=()
+for file in "${sources[@]}"; do
+    obj="syscall-${#objects[@]}.o"
+    xcrun -sdk iphoneos clang -target arm64-apple-ios17.4 -std=c11 -Wall -Wextra -Werror \
+        -O2 -fvisibility=hidden -I"$src/../../include" -c "$file" -o "$obj"
+    objects+=("$obj")
+done
+xcrun -sdk iphoneos libtool -static -o libsyscalls.a "${objects[@]}"
+
 project=project
 if [[ $variant == app ]]; then
     project=app
@@ -58,6 +83,7 @@ xcodebuild -project unkernel.xcodeproj -scheme unkernel -configuration Debug \
 }
 app=Derived/Build/Products/Debug-iphoneos/unkernel.app
 codesign --verify --deep --strict "$app"
+[[ ! -e "$app/Frameworks/UKSyscall.framework" ]]
 codesign --verify --strict "$app/Frameworks/Kernel.framework"
 otool -L "$app/unkernel" >dependencies.txt
 if grep -E '(Kernel|UKHost)\.framework' dependencies.txt; then exit 1; fi

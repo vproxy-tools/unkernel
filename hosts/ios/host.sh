@@ -25,9 +25,9 @@ PY
 n="$root/native"
 xcrun -sdk iphoneos clang -target arm64-apple-ios17.4 -O2 -Wall -Werror -dynamiclib \
     -install_name @rpath/UKHost.framework/UKHost -DUK_IOS -I. -I"$root/include" -I"$n" \
-    "$n"/memory/{elf_loader,arena,macho,report}.c "$n"/runtime/{veh,vm}.c \
+    "$n"/memory/{elf_loader,arena,macho,report}.c "$n"/runtime/{veh,vm,syscall}.c \
     "$n/arch/unix_aarch64.S" "$src/host.c" -Wl,-exported_symbol,_uk_ios_api \
-    host.a -lresolv -framework Network -framework Security -framework CoreFoundation \
+    host.a libsyscalls.a -lresolv -framework Network -framework Security -framework CoreFoundation \
     -framework Foundation -o "$fw/UKHost"
 
 rev=020dfc4d514a93984201dc42895dc89646169dfd

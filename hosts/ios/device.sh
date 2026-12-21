@@ -10,6 +10,8 @@ mkdir -p "$log"
 install_app() {
     local app="$1/Derived/Build/Products/Debug-iphoneos/unkernel.app"
     codesign --verify --strict --deep "$app"
+    plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist" >"$log/$1.bundle-id"
+    grep -Fxq io.vproxy.unkernel "$log/$1.bundle-id"
     cp "$1/hashes.txt" "$log/$1.hashes"
     xcrun devicectl device install app --device "$UDID" --timeout 90 "$app" >"$log/$1.install"
 }
@@ -23,7 +25,7 @@ launch() {
         tail -30 "$file"
         exit 1
     fi
-    grep -E '^START |^VM |^PASS |^RESULT |canary OK|^halt=' "$file"
+    grep -E '^START |^VM |^PASS |^RESULT |^BENCH |canary OK|^halt=' "$file"
 }
 case "$1" in
     I1)
@@ -40,12 +42,36 @@ case "$1" in
         export DEVICECTL_CHILD_REPORT=off
         for v in up smp; do
             install_app "$v"
+            if [[ $v == up ]]; then
+                launch isolation DEVICECTL_CHILD_CHECK=isolation
+                grep -q '^PASS isolation mapping busy, retained arena and rebuild' "$log/isolation.log"
+            fi
+            launch "$v-irq" DEVICECTL_CHILD_CHECK=irq
+            grep -q '^PASS IRQ cpus=.* busy' "$log/$v-irq.log"
+            launch "$v-stop" DEVICECTL_CHILD_CHECK=stop
+            grep -q '^PASS stop cpus=' "$log/$v-stop.log"
+            launch "$v-syscall" DEVICECTL_CHILD_CHECK=syscall
+            grep -q '^BUILTIN host syscalls' "$log/$v-syscall.log"
+            grep -q '^PASS syscall' "$log/$v-syscall.log"
+            for mode in interfaces ipv6 objects disabled udp udp-denied udp-control events arm-fail blocking epoll \
+                    connect tcp close listen-denied accept-denied server datagram io options netns exec smp; do
+                launch "$v-kwsock-$mode" DEVICECTL_CHILD_CHECK="kwsock-$mode"
+                grep -q "^PASS kwsock-$mode" "$log/$v-kwsock-$mode.log"
+                grep -q "^kwsock $mode PASS" "$log/$v-kwsock-$mode.log"
+            done
             launch "$v-reset" DEVICECTL_CHILD_RESET=1 DEVICECTL_CHILD_LIFECYCLE=1
             grep -q '^PASS lifecycle' "$log/$v-reset.log"
             for line in '^PASS abi' '(^| )halt=0' 'canary OK'; do
                 [[ $(grep -Ec "$line" "$log/$v-reset.log") == 5 ]]
             done
         done
+        for mode in order smp4 order4; do
+            launch "smp-kwsock-$mode" DEVICECTL_CHILD_CHECK="kwsock-$mode"
+            grep -q "^PASS kwsock-$mode" "$log/smp-kwsock-$mode.log"
+            grep -q "^kwsock ${mode%4} PASS" "$log/smp-kwsock-$mode.log"
+        done
+        launch smp-shell DEVICECTL_CHILD_CHECK=shell
+        grep -q '^PASS shell' "$log/smp-shell.log"
         for n in {0..3}; do
             launch "smp-$n" DEVICECTL_CHILD_PAD="$n" DEVICECTL_CHILD_CHECK=smp
             grep -q '^PASS smp' "$log/smp-$n.log"
@@ -53,6 +79,71 @@ case "$1" in
         for residue in 0 16384 32768 49152; do
             grep -qh "residue=$residue" "$log"/smp-?.log
         done ;;
+    socket-resume)
+        install_app up
+        file="$log/socket.log"
+        phone=(xcrun devicectl device process launch --device "$UDID")
+        DEVICECTL_CHILD_CHECK=isolation DEVICECTL_CHILD_SOCKET_RESUME=1 \
+            "${phone[@]}" --console --timeout 120 io.vproxy.unkernel >"$file" 2>&1 &
+        pid=$!
+        until grep -q '^SWITCH socket' "$file"; do
+            if ! kill -0 "$pid" 2>/dev/null; then tail -30 "$file"; exit 1; fi
+            sleep .25
+        done
+        "${phone[@]}" --timeout 10 com.apple.Preferences
+        sleep 2
+        "${phone[@]}" --timeout 10 io.vproxy.unkernel
+        wait "$pid"
+        for line in 'BACKGROUND socket' 'FOREGROUND socket' 'RESUMED socket' \
+                    'PASS isolation' 'RESULT 0' 'halt=0'; do
+            grep "^$line" "$file"
+        done
+        grep 'canary OK' "$file" ;;
+    dns)
+        install_app dns
+        launch loader DEVICECTL_CHILD_CHECK=kwfile-loader
+        grep -q '^PASS file cpus=1 mode=loader' "$log/loader.log"
+        launch dns DEVICECTL_CHILD_CHECK=kwsock-dns
+        grep -q '^PASS kwsock-dns' "$log/dns.log"
+        grep -q '^HOST DNS port=' "$log/dns.log"
+        grep -q 'status=0 output=kw-ok-42' "$log/dns.log" ;;
+    file)
+        install_app irq-fail
+        for mode in early irq-fail alloc fallback; do
+            launch "$mode" DEVICECTL_CHILD_CHECK="kwfile-$mode"
+            grep -q "^PASS file cpus=1 mode=$mode" "$log/$mode.log"
+        done
+        for v in up smp; do
+            install_app "$v"
+            cpus=1
+            if [[ $v == smp ]]; then cpus=2; fi
+            for mode in bench-udp bench-tcp bench-read bench-write \
+                file disabled both wait delivery cancel full paths no-chdir no-open read stat-only no-read no-stat \
+                readdir no-readdir copy large append write-errors no-write no-create no-truncate attrs no-chmod no-chown \
+                move no-mkdir no-unlink no-rename inherit mix-append mix-close mix-recv fault cpu0-fault \
+                cpu0-wait cpu0-delivery cpu0-mix-append cpu0-mix-close cpu0-mix-recv; do
+                if [[ $v == up && $mode == cpu0-* ]]; then continue; fi
+                launch "$v-$mode" DEVICECTL_CHILD_CHECK="kwfile-$mode"
+                grep -q "^PASS file cpus=$cpus mode=$mode" "$log/$v-$mode.log"
+            done
+            # Stop with a file worker still held. The VM cannot print
+            # a normal shutdown report on this path.
+            for mode in stop mix-stop cpu0-mix-stop; do
+                if [[ $v == up && $mode == cpu0-* ]]; then continue; fi
+                DEVICECTL_CHILD_CHECK="kwfile-$mode" xcrun devicectl device process launch \
+                    --console --device "$UDID" --timeout 120 io.vproxy.unkernel >"$log/$v-$mode.log" 2>&1
+                grep "^PASS file cpus=$cpus mode=$mode" "$log/$v-$mode.log"
+                grep '^RESULT 0' "$log/$v-$mode.log"
+            done
+        done ;;
+    irq-fail)
+        install_app irq-fail
+        launch irq-fail DEVICECTL_CHILD_CHECK=kwsock-irq-fail
+        grep -q '^PASS kwsock-irq-fail' "$log/irq-fail.log"
+        grep -q 'TEST IRQ installation rejected' "$log/irq-fail.log"
+        launch early-close DEVICECTL_CHILD_CHECK=kwsock-early-close
+        grep -q '^PASS kwsock-early-close' "$log/early-close.log"
+        grep -q 'TEST CLOSE_DONE before wait' "$log/early-close.log" ;;
     no-report)
         install_app no-report
         launch no-report DEVICECTL_CHILD_CHECK=scatter

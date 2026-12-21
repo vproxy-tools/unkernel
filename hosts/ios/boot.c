@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
 #include "kernel_image.h"
+#include "uk_host_syscall.h"
+#include "tests/kwsock.h"
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <errno.h>
@@ -223,8 +225,39 @@ static void bad_reports(uk_vm_t *vm)
     puts("PASS invalid batches");
 }
 
+static uk_vm_t *registered_vm(uk_config_t *cfg, char *error, uint64_t cap, const char *probe)
+{
+    uk_syscall_table_t table;
+    REQUIRE(!uk_host_syscalls_init_all(&table));
+    table.file = NULL;
+    REQUIRE(table.socket && table.socket->create == uk_host_socket_create);
+    if (probe)
+        kwsock_register(&table, table.socket, uk_host_socket_inspect, uk_host_socket_monitor,
+                        uk_host_socket_fail_start, uk_host_socket_connect_count,
+                        uk_host_socket_starts, cfg->ops, probe);
+    puts("BUILTIN host syscalls");
+    uk_vm_t *vm = uk_create_with_syscalls(cfg, &table, error, cap);
+    if (vm) {
+        const struct uk_boot_info *boot = (const void *)vm->vcpus[0].ctx.boot_info_va;
+        REQUIRE((boot->flags & (UK_BOOT_FLAG_HOST_SOCKET | UK_BOOT_FLAG_HOST_FILE)) ==
+                (table.socket && table.socket->create ? UK_BOOT_FLAG_HOST_SOCKET : 0));
+    }
+    return vm;
+}
+
 void check_boot(const char *kernel, const char *initrd, unsigned mib, const char *test)
 {
+    if (!strncmp(test, "kwfile-", 7)) {
+        extern void check_file(const char *, const char *, unsigned, const char *);
+        check_file(kernel, initrd,
+                   1 + (UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP), test + 7);
+        return;
+    }
+    if (!strcmp(test, "isolation")) {
+        extern void check_isolation(const char *, const char *, unsigned);
+        check_isolation(kernel, initrd, mib);
+        return;
+    }
     static struct console c;
     memset(&c, 0, sizeof(c));
     c.input = "";
@@ -235,12 +268,38 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     int pressure = !strcmp(test, "scatter") || !strcmp(test, "cluster");
     int smp = !strcmp(test, "smp");
     int abi = !strcmp(test, "abi");
+
+
+    const char *probe = !strncmp(test, "kwsock-", 7) ? test + 7 : NULL;
+    char cmdline[160];
     uk_config_t cfg = {.abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = 1 + (UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP),
         .kernel_path = kernel, .initrd_path = initrd, .memory_bytes = (uint64_t)mib << 20,
         .ops = &ops, .cmdline = abi ? "console=hvc0 rdinit=/usr/bin/abitest" :
                                      "console=hvc0 rdinit=/init"};
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
+    if (probe) {
+        if (!strcmp(probe, "smp4") || !strcmp(probe, "order4")) {
+            REQUIRE(UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP);
+            cfg.nr_cpus = 4;
+            probe = !strcmp(probe, "smp4") ? "smp" : "order";
+        }
+        REQUIRE(!strcmp(probe, "objects") || !strcmp(probe, "disabled") ||
+                !strcmp(probe, "dns") || !strcmp(probe, "interfaces") ||
+                !strcmp(probe, "smp") || !strcmp(probe, "order") || !strcmp(probe, "ipv6") ||
+                !strcmp(probe, "udp") || !strcmp(probe, "udp-denied") || !strcmp(probe, "udp-control") ||
+                !strcmp(probe, "events") || !strcmp(probe, "arm-fail") || !strcmp(probe, "irq-fail") ||
+                !strcmp(probe, "blocking") || !strcmp(probe, "epoll") ||
+                !strcmp(probe, "connect") || !strcmp(probe, "tcp") ||
+                !strcmp(probe, "listen-denied") || !strcmp(probe, "accept-denied") ||
+                !strcmp(probe, "server") || !strcmp(probe, "datagram") ||
+                !strcmp(probe, "io") || !strcmp(probe, "options") ||
+                !strcmp(probe, "netns") || !strcmp(probe, "exec") ||
+                !strcmp(probe, "close") || !strcmp(probe, "early-close"));
+        snprintf(cmdline, sizeof(cmdline), "console=hvc0 rdinit=/usr/bin/kwsock-test KW_TEST_IOS_HOST=1 %s-- %s",
+                 !strcmp(probe, "early-close") ? "kwsock.test_close=1 " : "", probe);
+        cfg.cmdline = cmdline;
+    }
     if (!strcmp(mode, "off"))
         cfg.flags |= UK_CFG_FLAG_NO_PAGE_REPORTING;
     reject_bad_config(cfg);
@@ -249,7 +308,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         lifecycle(cfg);
     }
     char error[256];
-    uk_vm_t *vm = uk_create(&cfg, error, sizeof(error));
+    uk_vm_t *vm = probe || !strcmp(test, "syscall") ?
+        registered_vm(&cfg, error, sizeof(error), probe) : uk_create(&cfg, error, sizeof(error));
     if (!vm)
         fprintf(stderr, "uk_create failed %s\n", error);
     REQUIRE(vm);
@@ -276,15 +336,20 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         if (e.kind == UK_EXIT_HALT) {
             printf("halt=%d\n", e.exit_code);
             REQUIRE(!e.exit_code && strstr(c.log, "canary OK") && !strstr(c.log, "FAIL "));
+            REQUIRE(cfg.nr_cpus == 1 || strstr(c.log, cfg.nr_cpus == 4 ? "Brought up 1 node, 4 CPUs" :
+                                                                         "Brought up 1 node, 2 CPUs"));
             REQUIRE(!pressure || strstr(c.log, "MEMORY_OK"));
-            REQUIRE(pressure || (smp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
+            REQUIRE(pressure || probe || (smp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&
                     strstr(c.log, "child=42")));
             break;
         }
         REQUIRE(e.kind == UK_EXIT_IDLE || e.kind == UK_EXIT_YIELD);
-        if (!smp && !abi && !sent && strstr(c.log, " # ")) {
+        const char *reply = probe ? kwsock_ack(c.log, e.kind == UK_EXIT_IDLE) : NULL;
+        if (reply)
+            c.input = reply;
+        if (!probe && !smp && !abi && !sent && strstr(c.log, " # ")) {
             c.input = "uname -m; echo pipe_ok | tr a-z A-Z; sh -c 'echo child=$((6*7))'; poweroff\n";
             if (pressure)
                 c.input = !strcmp(test, "cluster") ? "/pressure cluster; poweroff\n" :
@@ -294,8 +359,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         if (*c.input)
             uk_raise_irq_mask(vm, 1U << 1);
         else if (e.kind == UK_EXIT_IDLE && e.timeout_ns)
-            dispatch_semaphore_wait(c.wake, dispatch_time(DISPATCH_TIME_NOW,
-                e.timeout_ns < 0 || e.timeout_ns > 10000000 ? 10000000 : e.timeout_ns));
+            dispatch_semaphore_wait(c.wake, e.timeout_ns < 0 ? DISPATCH_TIME_FOREVER :
+                                    dispatch_time(DISPATCH_TIME_NOW, e.timeout_ns));
     }
     printf("STATS batches=%llu bytes=%llu ns=%llu injected=%d\n",
            a->batches, a->remapped, a->report_ns, a->injected);
@@ -306,6 +371,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     }
     c.base[c.size - 1] = 0xa5;
     uk_destroy(vm);
+    if (probe)
+        kwsock_verify(c.log, cfg.nr_cpus);
     REQUIRE(c.base[c.size - 1] == 0xa5);
     uk_arena_release(c.base);
     dispatch_release(c.wake);

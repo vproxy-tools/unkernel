@@ -11,16 +11,23 @@ targets:
     sources:
       - ../../../../hosts/ios/check.m
       - ../../../../hosts/ios/boot.c
+      - ../../../../hosts/ios/isolation.c
       - ../../../memory/arena.c
       - ../../../memory/elf_loader.c
       - ../../../memory/macho.c
       - ../../../memory/report.c
       - ../../../runtime/veh.c
       - ../../../runtime/vm.c
+      - ../../../runtime/syscall.c
+      - ../../../tests/uk_irq_test.c
+      - ../../../tests/uk_stop_test.c
+      - ../../../tests/uk_file_test.c
       - ../../../arch/unix_aarch64.S
       - path: base.cpio
         buildPhase: resources
     dependencies:
+      - framework: libsyscalls.a
+        embed: false
       - framework: Kernel.framework
         embed: true
         codeSign: true
@@ -36,6 +43,7 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_DEBUG_DYLIB: NO
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)"
         HEADER_SEARCH_PATHS: "$(SRCROOT) $(SRCROOT)/../../../../include $(SRCROOT)/../../.."
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) UK_IOS=1 UK_TEST_REPORT=1"
         GCC_OPTIMIZATION_LEVEL: 2

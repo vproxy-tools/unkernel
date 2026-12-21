@@ -36,7 +36,7 @@ def parse(b, cap):
     check(n[2] == n[3] == ro and n[5] == n[6] == 48 <= r[5], 'note range')
     note = struct.unpack_from('<III12s6I', b, ro)
     check(note[:7] == (9, 24, 0x4b570001, b'UNKERNEL'.ljust(12, b'\0'), 2, 1, 2)
-          and note[8:] == (TEXT, 0) and not note[7] & ~15, 'unkernel note/ABI')
+          and note[8:] == (TEXT, 0) and not note[7] & ~0xff, 'unkernel note/ABI')
     check(d[2] == d[3] == rw and d[5] == d[6] <= w[5], 'dynamic range')
     dyn = list(struct.iter_unpack('<QQ', b[rw:rw+d[5]]))
     tags = dict(dyn)
