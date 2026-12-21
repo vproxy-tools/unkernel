@@ -266,6 +266,7 @@ func DefaultHostOps(vmID uintptr) HostOps {
 
 // CreateParams holds Go-friendly parameters for uk_create.
 type CreateParams struct {
+	Syscalls    Syscalls
 	NrCPUs      uint32
 	MemoryBytes uint64
 	KernelPath  string
@@ -307,8 +308,32 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 	}
 
 	var errBuf [512]C.char
+	var exports *C.uk_file_export_t
+	var network C.int
+	if p.Syscalls.Enabled() {
+		if p.Syscalls.Network {
+			network = 1
+		}
+		if n := len(p.Syscalls.Exports); n > 0 {
+			exports = (*C.uk_file_export_t)(C.calloc(C.size_t(n), C.sizeof_uk_file_export_t))
+			if exports == nil {
+				return 0, errors.New("cannot allocate file exports")
+			}
+			defer C.free(unsafe.Pointer(exports))
+			list := unsafe.Slice(exports, n)
+			for i, exp := range p.Syscalls.Exports {
+				list[i].id = C.uint64_t(exp.ID)
+				list[i].host_path = C.CString(exp.Path)
+				defer C.free(unsafe.Pointer(list[i].host_path))
+				if exp.ReadOnly {
+					list[i].read_only = 1
+				}
+			}
+		}
+	}
 	vm := C.uk_unix_create(
 		&l.raw,
+		network, exports, C.uint32_t(len(p.Syscalls.Exports)),
 		C.uint32_t(p.NrCPUs),
 		C.uint64_t(p.MemoryBytes),
 		cKernel,

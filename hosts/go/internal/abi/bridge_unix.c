@@ -14,6 +14,7 @@
 #endif
 
 #include "bridge_unix.h"
+#include "uk_host_syscall.h"
 
 /* Go //export callbacks defined in lib_unix.go */
 extern void     ukGoNotify(uintptr_t ud);
@@ -66,7 +67,6 @@ uint32_t uk_unix_current_tid(void)
 #endif
 }
 
-#ifndef UK_IOS
 static void set_err(char *buf, size_t cap, const char *msg)
 {
     if (!buf || cap == 0)
@@ -74,6 +74,7 @@ static void set_err(char *buf, size_t cap, const char *msg)
     snprintf(buf, cap, "%s", msg ? msg : "unknown error");
 }
 
+#ifndef UK_IOS
 #define RESOLVE_SYM(dst, name) do { \
     dlerror(); \
     void *sym = dlsym(h, #name); \
@@ -106,6 +107,8 @@ int uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err
 #endif
 
     RESOLVE_SYM(out->p_create,                uk_create);
+    RESOLVE_SYM(out->p_create_with_syscalls,  uk_create_with_syscalls);
+    RESOLVE_SYM(out->p_init_all,              uk_host_syscalls_init_all);
     RESOLVE_SYM(out->p_request_stop,          uk_request_stop);
     RESOLVE_SYM(out->p_destroy,               uk_destroy);
     RESOLVE_SYM(out->p_arena_retain,          uk_arena_retain);
@@ -126,6 +129,8 @@ int uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err
 }
 
 uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
+                         int network,
+                         const uk_file_export_t *exports, uint32_t count,
                          uint32_t nr_cpus,
                          uint64_t memory_bytes,
                          const char *kernel_path,
@@ -161,6 +166,27 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
     cfg.ops          = &ops;
     cfg.flags        = flags;
 
+    if (network || count) {
+        uk_syscall_table_t table;
+        uk_file_syscalls_t file;
+        if (lib->p_init_all(&table) || !table.socket || !table.file ||
+            table.socket->struct_size != sizeof(*table.socket) ||
+            table.file->struct_size != sizeof(file)) {
+            set_err(err_buf, err_cap, "invalid built-in syscall table");
+            return 0;
+        }
+        if (!network)
+            table.socket = NULL;
+        if (count) {
+            file = *table.file;
+            file.exports = exports;
+            file.export_count = count;
+            table.file = &file;
+        } else {
+            table.file = NULL;
+        }
+        return (uintptr_t)lib->p_create_with_syscalls(&cfg, &table, err_buf, err_cap);
+    }
     uk_vm_t *vm = lib->p_create(&cfg, err_buf, err_cap);
     return (uintptr_t)vm;
 }

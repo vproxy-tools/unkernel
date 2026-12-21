@@ -114,6 +114,10 @@ type Config struct {
 	Disks []DiskConfig
 	// Mounts configures host directories mounted into the guest via 9P2000.L (os.Root sandbox).
 	Mounts []MountConfig
+	// SyscallMounts exports directories via kwfilefs. Requires guest setup over vsock.
+	SyscallMounts []MountConfig
+	// SyscallNetNS publishes host TCP/UDP in /run/netns/NAME. Empty disables it.
+	SyscallNetNS string
 	// WebTransport attaches an HTTP/3 WebTransport L2 bridge as eth0.
 	WebTransport *WebTransportConfig
 	// NAT attaches the built-in pure-Go gVisor IPv4 NAT stack as eth0.

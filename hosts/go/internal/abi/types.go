@@ -3,6 +3,19 @@
 
 package abi
 
+type Export struct {
+	ID       uint64
+	Path     string
+	ReadOnly bool
+}
+
+type Syscalls struct {
+	Network bool
+	Exports []Export
+}
+
+func (s Syscalls) Enabled() bool { return s.Network || len(s.Exports) != 0 }
+
 // ExitKind mirrors uk_exit_kind_t in include/unkernel.h.
 type ExitKind uint32
 

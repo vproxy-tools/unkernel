@@ -35,6 +35,7 @@ type VM struct {
 	mountMu  sync.Mutex
 	p9Router *fs9p.ExportRouter
 	mounts   map[string]*Mount
+	direct   []MountConfig
 }
 
 // Mount represents an active host directory mounted inside the guest via 9P2000.L.
@@ -109,6 +110,10 @@ func (m *Mount) Unmount(ctx context.Context) error {
 
 // Start boots a new native unkernel VM with configured disks and vsock transport.
 func Start(ctx context.Context, cfg Config) (*VM, error) {
+	calls, direct, err := prepareSyscalls(cfg)
+	if err != nil {
+		return nil, err
+	}
 	cpus := cfg.CPUs
 	if cpus == 0 {
 		cpus = 1
@@ -206,10 +211,12 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	}
 
 	v := &VM{
+		direct: direct,
 		natDev: natDev,
 		mounts: make(map[string]*Mount),
 	}
 	rt, err := runtime.Start(ctx, runtime.Options{
+		Syscalls:             calls,
 		DLLPath:              cfg.DLLPath,
 		KernelPath:           kernelPath,
 		InitrdPath:           initrdPath,
@@ -246,7 +253,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	v.rt = rt
 
 	// Mount any initial 9P host directories configured in Config.Mounts.
-	if len(cfg.Mounts) > 0 {
+	if len(cfg.Mounts) > 0 || calls.Enabled() {
 		mountCtx := ctx
 		var cancel context.CancelFunc
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -261,8 +268,13 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 				return nil, err
 			}
 		}
+		err = v.setupSyscalls(mountCtx, cfg.SyscallNetNS)
 		if cancel != nil {
 			cancel()
+		}
+		if err != nil {
+			_ = v.Close()
+			return nil, err
 		}
 	}
 	return v, nil
@@ -341,6 +353,11 @@ func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
 		return nil, err
 	}
 
+	for _, m := range v.direct {
+		if guestPath == m.GuestPath || strings.HasPrefix(guestPath, m.GuestPath+"/") {
+			return nil, fmt.Errorf("unkernel: %s conflicts with kwfilefs mount %s", guestPath, m.GuestPath)
+		}
+	}
 	rfs, err := fs9p.NewRootFS(cfg.HostPath, cfg.ReadOnly)
 	if err != nil {
 		return nil, err

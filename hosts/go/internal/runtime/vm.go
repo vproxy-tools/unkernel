@@ -70,6 +70,7 @@ type DeviceHandler func(vm *VM, req *abi.DeviceReq) int32
 
 // Options configures a runtime VM instance.
 type Options struct {
+	Syscalls             abi.Syscalls
 	DLLPath              string
 	KernelPath           string
 	InitrdPath           string
@@ -207,6 +208,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 		flags |= abi.CfgFlagNoPageReporting
 	}
 	handle, err := lib.Create(abi.CreateParams{
+		Syscalls:    opts.Syscalls,
 		NrCPUs:      opts.CPUs,
 		MemoryBytes: opts.MemoryBytes,
 		KernelPath:  opts.KernelPath,

@@ -183,6 +183,35 @@ with `./native/build/unkernel` (and use Unix paths for `--mount`).
 .\native\build\unkernel.exe --distro none --no-net --console
 ```
 
+### Direct host networking and files
+
+The native runtime library includes both syscall implementations. The CLI
+registers only the groups selected below. Both use vsock for guest setup.
+
+```sh
+unkernel --syscall-netns=hostnet --syscall-mount ./src:/work --syscall-mount ./doc:/refs:ro
+# Inside the guest
+nsenter --net=/run/netns/hostnet sh
+ls /work /refs
+```
+
+The default shell stays in the initial network namespace. In a VM with
+direct networking enabled, ordinary users can join **any network namespace
+whose nsfs fd they can obtain**. This grants no permission to create network
+devices or mounts. New TCP and UDP sockets in the selected namespace use
+the host stack. Existing sockets keep their original backend. DNS settings
+and the guest interface list remain local to the guest.
+
+Use `Config.SyscallNetNS` and `Config.SyscallMounts` in the SDK. Each export
+pins a host directory. The guest can use ordinary file and directory calls
+under that mount and run dynamically linked AArch64 Linux programs. The
+guest can create and follow symlinks. Absolute targets resolve from the
+guest root. Windows requires an existing target to select the NTFS link
+type and returns `ENOENT` for a missing target. Relative links can also
+be used from Windows and WSL. Private file mappings support ELF loading.
+Shared mappings and nested mounts below an export remain unsupported. See the
+[host syscall design](../../HOST_SYSCALL.md) for details.
+
 ### CLI flags
 
 | Flag | Default | Description |
@@ -194,6 +223,8 @@ with `./native/build/unkernel` (and use Unix paths for `--mount`).
 | `--data` | `""` | Persistent read-write ext4 data disk image (created if missing) |
 | `--data-template` | auto | Optional `kwsparse.gz` template for initializing a new `--data` disk |
 | `--disk` | — | Attach extra block image `FILE` or `FILE:ro` (repeatable) |
+| `--syscall-netns=NAME` | — | Publish host TCP/UDP under `/run/netns/NAME` |
+| `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:ro]` via kwfilefs (repeatable) |
 | `--mount` | — | Mount host directory via 9P: `HOST_DIR:/guest/path[:ro]` (repeatable) |
 | `--cpus` | `1` | Guest vCPU count (`> 1` auto-selects `vmlinux-smp.elf`) |
 | `--memory` | `512` | Guest RAM in MiB (max `4096`) |

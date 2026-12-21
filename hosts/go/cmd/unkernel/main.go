@@ -25,10 +25,10 @@ import (
 // to dst, suppressing hvc0's unterminated login shell prompt (e.g. "~ ⇒ ") so it
 // never duplicates the interactive kwtty PTY prompt.
 type lineBufferedLogWriter struct {
-	dst    io.Writer
-	muted  atomic.Bool
-	mu     sync.Mutex
-	buf    []byte
+	dst   io.Writer
+	muted atomic.Bool
+	mu    sync.Mutex
+	buf   []byte
 }
 
 func (w *lineBufferedLogWriter) Write(p []byte) (int, error) {
@@ -100,7 +100,7 @@ func parsePortForwardSpec(spec string) (unkernel.PortForward, error) {
 	return unkernel.PortForward{HostAddr: hostPart, GuestPort: uint16(gport)}, nil
 }
 
-func parseMountSpec(spec string) (unkernel.MountConfig, error) {
+func parseMountSpec(option, spec string) (unkernel.MountConfig, error) {
 	ro := false
 	rest := spec
 	if strings.HasSuffix(rest, ":ro") {
@@ -109,7 +109,7 @@ func parseMountSpec(spec string) (unkernel.MountConfig, error) {
 	}
 	idx := strings.LastIndex(rest, ":/")
 	if idx <= 0 {
-		return unkernel.MountConfig{}, fmt.Errorf("invalid --mount %q (expected HOST_DIR:/guest/path[:ro])", spec)
+		return unkernel.MountConfig{}, fmt.Errorf("invalid --%s %q (expected HOST_DIR:/guest/path[:ro])", option, spec)
 	}
 	return unkernel.MountConfig{
 		HostPath:  rest[:idx],
@@ -125,31 +125,40 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("unkernel", flag.ContinueOnError)
 	var (
-		dllPath      = fs.String("dll", "", "path to libunkernel.dll / libunkernel.so / libunkernel.dylib")
-		kernelPath   = fs.String("kernel", "", "path to vmlinux.elf / vmlinux-smp.elf")
-		initrdPath   = fs.String("initrd", "", "path to base.cpio")
-		distro       = fs.String("distro", "alpine", "distro root image: alpine, debian, none, or FILE")
-		dataDisk     = fs.String("data", "", "persistent ext4 data disk image path")
-		dataTemplate = fs.String("data-template", "", "optional kwsparse.gz template for new data disk")
-		cpus         = fs.Uint("cpus", 1, "number of guest vCPUs")
-		memoryMiB    = fs.Uint64("memory", 512, "guest RAM in MiB (max 4096)")
-		cmdline      = fs.String("cmdline", "", "override kernel command line")
-		user         = fs.String("user", "", "guest user for PTY / exec sessions")
-		execCmd      = fs.String("exec", "", "run a command via kwtty sh -c and exit")
-		consoleMode  = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
-		showBootLog  = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
-		timeout      = fs.Duration("timeout", 0, "optional overall timeout (e.g. 60s)")
-		wtURL        = fs.String("wt", "", "WebTransport L2 bridge URL (e.g. https://172.x.x.x:4433/net)")
-		wtHash       = fs.String("wt-hash", "", "SHA-256 cert hash for self-signed WebTransport server (base64 or hex)")
-		wtInsecure   = fs.Bool("wt-insecure", false, "skip TLS verification for WebTransport server (dev only)")
-		noNet        = fs.Bool("no-net", false, "disable networking (otherwise defaults to pure-Go NAT unless --wt is set)")
-		allowLoop    = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
-		disks        multiFlag
-		ports        multiFlag
-		mounts       multiFlag
+		dllPath               = fs.String("dll", "", "path to libunkernel.dll / libunkernel.so / libunkernel.dylib")
+		kernelPath            = fs.String("kernel", "", "path to vmlinux.elf / vmlinux-smp.elf")
+		initrdPath            = fs.String("initrd", "", "path to base.cpio")
+		distro                = fs.String("distro", "alpine", "distro root image: alpine, debian, none, or FILE")
+		dataDisk              = fs.String("data", "", "persistent ext4 data disk image path")
+		dataTemplate          = fs.String("data-template", "", "optional kwsparse.gz template for new data disk")
+		cpus                  = fs.Uint("cpus", 1, "number of guest vCPUs")
+		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 4096)")
+		cmdline               = fs.String("cmdline", "", "override kernel command line")
+		user                  = fs.String("user", "", "guest user for PTY / exec sessions")
+		execCmd               = fs.String("exec", "", "run a command via kwtty sh -c and exit")
+		consoleMode           = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
+		showBootLog           = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
+		timeout               = fs.Duration("timeout", 0, "optional overall timeout (e.g. 60s)")
+		wtURL                 = fs.String("wt", "", "WebTransport L2 bridge URL (e.g. https://172.x.x.x:4433/net)")
+		wtHash                = fs.String("wt-hash", "", "SHA-256 cert hash for self-signed WebTransport server (base64 or hex)")
+		wtInsecure            = fs.Bool("wt-insecure", false, "skip TLS verification for WebTransport server (dev only)")
+		noNet                 = fs.Bool("no-net", false, "disable networking (otherwise defaults to pure-Go NAT unless --wt is set)")
+		allowLoop             = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
+		disks                 multiFlag
+		ports                 multiFlag
+		mounts, syscallMounts multiFlag
+		syscallNetNS          string
 	)
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
 	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
+	fs.Func("syscall-netns", "publish host TCP/UDP as /run/netns/NAME", func(name string) error {
+		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\x00") {
+			return fmt.Errorf("invalid network namespace name %q", name)
+		}
+		syscallNetNS = name
+		return nil
+	})
+	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: HOST_DIR:/guest/path[:ro] (repeatable)")
 	fs.Var(&mounts, "mount", "mount host directory into guest via 9P: HOST_DIR:/guest/path[:ro] (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
@@ -207,7 +216,7 @@ func run(args []string) int {
 
 	var mountCfgs []unkernel.MountConfig
 	for _, spec := range mounts {
-		mc, err := parseMountSpec(spec)
+		mc, err := parseMountSpec("mount", spec)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
 			return 2
@@ -215,21 +224,32 @@ func run(args []string) int {
 		mountCfgs = append(mountCfgs, mc)
 	}
 
+	var direct []unkernel.MountConfig
+	for _, spec := range syscallMounts {
+		mc, err := parseMountSpec("syscall-mount", spec)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
+			return 2
+		}
+		direct = append(direct, mc)
+	}
 	vm, err := unkernel.Start(ctx, unkernel.Config{
-		DLLPath:      *dllPath,
-		KernelPath:   *kernelPath,
-		InitrdPath:   *initrdPath,
-		Distro:       *distro,
-		DataDisk:     *dataDisk,
-		DataTemplate: *dataTemplate,
-		Disks:        diskCfgs,
-		Mounts:       mountCfgs,
-		WebTransport: wtCfg,
-		NAT:          natCfg,
-		Cmdline:      *cmdline,
-		MemoryMiB:    *memoryMiB,
-		CPUs:         uint32(*cpus),
-		ConsoleOut:   conOut,
+		SyscallMounts: direct,
+		SyscallNetNS:  syscallNetNS,
+		DLLPath:       *dllPath,
+		KernelPath:    *kernelPath,
+		InitrdPath:    *initrdPath,
+		Distro:        *distro,
+		DataDisk:      *dataDisk,
+		DataTemplate:  *dataTemplate,
+		Disks:         diskCfgs,
+		Mounts:        mountCfgs,
+		WebTransport:  wtCfg,
+		NAT:           natCfg,
+		Cmdline:       *cmdline,
+		MemoryMiB:     *memoryMiB,
+		CPUs:          uint32(*cpus),
+		ConsoleOut:    conOut,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "unkernel: start failed: %v\n", err)

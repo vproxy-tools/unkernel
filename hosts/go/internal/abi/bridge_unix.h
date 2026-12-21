@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "unkernel.h"
+#include "uk_syscall.h"
 
 typedef uk_vm_t *    (*uk_fn_create_t)(const uk_config_t *, char *, uint64_t);
 typedef void         (*uk_fn_request_stop_t)(uk_vm_t *);
@@ -28,6 +29,8 @@ typedef uint32_t     (*uk_fn_atomic_and_u32_t)(uk_vm_t *, uint64_t, uint32_t);
 typedef struct uk_unix_lib {
     void                         *dl_handle;
     uk_fn_create_t                p_create;
+    uk_vm_t *(*p_create_with_syscalls)(const uk_config_t *, const uk_syscall_table_t *, char *, uint64_t);
+    int32_t (*p_init_all)(uk_syscall_table_t *);
     uk_fn_request_stop_t          p_request_stop;
     uk_fn_destroy_t               p_destroy;
     uk_fn_arena_retain_t          p_arena_retain;
@@ -48,6 +51,8 @@ typedef struct uk_unix_lib {
 uint32_t  uk_unix_current_tid(void);
 int       uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err_cap);
 uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
+                         int network,
+                         const uk_file_export_t *exports, uint32_t count,
                          uint32_t nr_cpus,
                          uint64_t memory_bytes,
                          const char *kernel_path,

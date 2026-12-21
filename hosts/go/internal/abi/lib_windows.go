@@ -21,9 +21,10 @@ import (
 // Library wraps a process-resident libunkernel.dll loaded via LazyDLL (zero cgo).
 type Library struct {
 	path string
-	dll  *syscall.LazyDLL
 
 	pCreate             *syscall.LazyProc
+	pCreateWithSyscalls *syscall.LazyProc
+	pInitAll            *syscall.LazyProc
 	pRequestStop        *syscall.LazyProc
 	pDestroy            *syscall.LazyProc
 	pArenaRetain        *syscall.LazyProc
@@ -45,8 +46,8 @@ var (
 	libMu      sync.Mutex
 	loadedLibs = make(map[string]*Library)
 
-	k32              = syscall.NewLazyDLL("kernel32.dll")
-	pGetCurrentTID   = k32.NewProc("GetCurrentThreadId")
+	k32            = syscall.NewLazyDLL("kernel32.dll")
+	pGetCurrentTID = k32.NewProc("GetCurrentThreadId")
 )
 
 // GetCurrentThreadID returns the calling Win32 OS thread ID.
@@ -109,7 +110,8 @@ func Load(dllPath string) (*Library, error) {
 
 	lib := &Library{
 		path:                dllPath,
-		dll:                 dll,
+		pCreateWithSyscalls: dll.NewProc("uk_create_with_syscalls"),
+		pInitAll:            dll.NewProc("uk_host_syscalls_init_all"),
 		pCreate:             dll.NewProc("uk_create"),
 		pRequestStop:        dll.NewProc("uk_request_stop"),
 		pDestroy:            dll.NewProc("uk_destroy"),
@@ -129,7 +131,7 @@ func Load(dllPath string) (*Library, error) {
 	}
 
 	required := []*syscall.LazyProc{
-		lib.pCreate, lib.pRequestStop, lib.pDestroy,
+		lib.pCreate, lib.pCreateWithSyscalls, lib.pInitAll, lib.pRequestStop, lib.pDestroy,
 		lib.pArenaRetain, lib.pArenaRelease,
 		lib.pArenaRetainRWSlice, lib.pArenaReleaseHandle,
 		lib.pIRQWordOffset, lib.pLinuxBanner,
@@ -323,6 +325,7 @@ func cStringFromBuf(b []byte) string {
 
 // CreateParams holds Go-friendly parameters for uk_create.
 type CreateParams struct {
+	Syscalls    Syscalls
 	NrCPUs      uint32
 	MemoryBytes uint64
 	KernelPath  string
@@ -373,11 +376,16 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 	}
 
 	errBuf := make([]byte, 512)
-	vm, _, _ := l.pCreate.Call(
-		uintptr(unsafe.Pointer(&cfg)),
-		uintptr(unsafe.Pointer(&errBuf[0])),
-		uintptr(len(errBuf)),
-	)
+	var vm uintptr
+	if p.Syscalls.Enabled() {
+		var err error
+		vm, err = l.createSyscalls(&cfg, p.Syscalls, errBuf)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		vm, _, _ = l.pCreate.Call(uintptr(unsafe.Pointer(&cfg)), uintptr(unsafe.Pointer(&errBuf[0])), uintptr(len(errBuf)))
+	}
 	runtime.KeepAlive(kPath)
 	runtime.KeepAlive(iPath)
 	runtime.KeepAlive(p.InitrdBytes)
@@ -534,4 +542,59 @@ func (l *Library) AtomicStoreU32(vm uintptr, gpa uint64, val uint32) {
 func (l *Library) AtomicAndU32(vm uintptr, gpa uint64, mask uint32) uint32 {
 	r, _, _ := l.pAtomicAndU32.Call(vm, uintptr(gpa), uintptr(mask))
 	return uint32(r)
+}
+
+// Matches uk_syscall.h on Win64. The runtime copies the configuration
+// during creation.
+type fileExport struct {
+	id       uint64
+	path     *byte
+	readOnly uint32
+}
+type socketTable struct {
+	size uint32
+	ops  [15]uintptr
+}
+type fileTable struct {
+	size, count uint32
+	exports     *fileExport
+	ops         [21]uintptr
+}
+type syscallTable struct {
+	size                 uint32
+	attach, stop, detach uintptr
+	socket               *socketTable
+	file                 *fileTable
+}
+
+func (l *Library) createSyscalls(cfg *Config, calls Syscalls, errBuf []byte) (uintptr, error) {
+	var table syscallTable
+	if rc, _, _ := l.pInitAll.Call(uintptr(unsafe.Pointer(&table))); int32(rc) != 0 {
+		return 0, fmt.Errorf("uk_host_syscalls_init_all failed (%d)", int32(rc))
+	}
+	if table.socket == nil || table.socket.size != uint32(unsafe.Sizeof(*table.socket)) ||
+		table.file == nil || table.file.size != uint32(unsafe.Sizeof(*table.file)) {
+		return 0, errors.New("invalid built-in syscall table")
+	}
+	if !calls.Network {
+		table.socket = nil
+	}
+	if len(calls.Exports) > 0 {
+		files := *table.file
+		exports := make([]fileExport, len(calls.Exports))
+		for i, item := range calls.Exports {
+			exports[i] = fileExport{id: item.ID, path: &cStringBytes(item.Path)[0]}
+			if item.ReadOnly {
+				exports[i].readOnly = 1
+			}
+		}
+		files.exports = &exports[0]
+		files.count = uint32(len(exports))
+		table.file = &files
+	} else {
+		table.file = nil
+	}
+	vm, _, _ := l.pCreateWithSyscalls.Call(uintptr(unsafe.Pointer(cfg)), uintptr(unsafe.Pointer(&table)), uintptr(unsafe.Pointer(&errBuf[0])), uintptr(len(errBuf)))
+	runtime.KeepAlive(&table)
+	return vm, nil
 }
