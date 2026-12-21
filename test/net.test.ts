@@ -133,22 +133,34 @@ test("UDP flows: one per guest port and remote, replies from the remote, local a
 	assert.equal(out.length, 0);
 	assert.equal(flows.length, 3);
 
-	// A refused flow reaches the guest as ICMP port unreachable quoting its datagram.
-	flows[1]!.ev.onClose(Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
+	stack.close();
+	assert.ok(flows.every((f) => f.closed));
+	assert.equal(stack.udp.size, 0);
+	assert.equal(stack.udpSweep, null);
+});
+
+test("UDP flows: ECONNREFUSED returns ICMP port unreachable quoting the latest datagram", () => {
+	const { flows, backend } = fakeUdp();
+	const { stack, out } = mkStack(backend);
+	const dst = ip4("1.1.1.1");
+	const last = udp(5001, dst, 123, new Uint8Array(7));
+	stack.send(udp(5001, dst, 123, new Uint8Array(1)));
+	stack.send(last);
+	stack.send(udp(5002, dst, 123, new Uint8Array(1)));
+	flows[0]!.ev.onClose(Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
+	assert.equal(out.length, 1);
 	const u = out.shift()!;
 	assert.equal(u.icmpType, 3);
 	assert.equal(u.f[35], 3, "port unreachable");
-	assert.equal(ip4str(u.src!), "1.1.1.1");
-	assert.equal(u.dv.getUint16(42 + 20), 5001, "quotes the guest's UDP header");
-	assert.equal(stack.udp.size, 2);
+	assert.equal(u.src, dst);
+	assert.equal(u.dst, GUEST);
+	assert.deepEqual(u.f.subarray(42), last.subarray(14, 42), "quoted IP and UDP headers");
+	assert.equal(stack.udp.size, 1, "only the refused flow is gone");
 	// The next datagram on that flow opens a new one.
-	stack.send(udp(5001, ip4("1.1.1.1"), 123, enc("e")));
-	assert.equal(flows.length, 4);
-
+	stack.send(last);
+	assert.equal(flows.length, 3);
 	stack.close();
-	assert.ok(flows.every((f) => f.closed || f === flows[1]));
-	assert.equal(stack.udp.size, 0);
-	assert.equal(stack.udpSweep, null);
+	assert.ok(flows[1]!.closed && flows[2]!.closed);
 });
 
 test("UDP flows: idle ones expire, the least recently used goes past the limit", () => {
@@ -173,22 +185,32 @@ test("UDP flows: idle ones expire, the least recently used goes past the limit",
 	stack.close();
 });
 
-test("UDP through the direct backend: an echo via the gateway, port unreachable from a closed port", async () => {
+test("UDP through the direct backend: echo both datagrams via the gateway in either order", async (t) => {
 	const srv = dgram.createSocket("udp4");
 	srv.on("message", (m, rinfo) => srv.send(m, rinfo.port, rinfo.address));
 	await new Promise<void>((r) => srv.bind(0, "127.0.0.1", r));
+	t.after(() => srv.close());
 	const port = srv.address().port;
 	const b = directBackend();
 	const { stack, out } = mkStack(b);
+	t.after(() => { stack.close(); b.close!(); });
 	const gw = ip4("10.0.2.2");
+	const small = new TextEncoder().encode("hello");
 	const big = new Uint8Array(4000).map((_, i) => i & 255); // more than an MTU: one frame to the guest
-	stack.send(udp(5353, gw, port, new TextEncoder().encode("hello")));
+	stack.send(udp(5353, gw, port, small));
 	stack.send(udp(5353, gw, port, big));
-	await until(() => out.length === 2);
-	assert.equal(Buffer.from(out[0]!.payload).toString(), "hello");
-	assert.deepEqual(out[1]!.payload, big);
-	assert.ok(out.every((r) => r.src === gw && r.sport === port && r.dport === 5353));
+	await until(() => out.length >= 2);
+	assert.deepEqual(out.map((r) => r.payload).sort((a, b) => a.length - b.length), [small, big]);
+	assert.ok(out.every((r) => r.src === gw && r.dst === GUEST && r.sport === port && r.dport === 5353));
+});
 
+test("UDP through the direct backend: port unreachable from a closed port", {
+	skip: process.platform === "win32" && "libuv ignores UDP WSAECONNRESET on Windows",
+}, async (t) => {
+	const b = directBackend();
+	const { stack, out } = mkStack(b);
+	t.after(() => { stack.close(); b.close!(); });
+	const gw = ip4("10.0.2.2");
 	const closed = dgram.createSocket("udp4");
 	await new Promise<void>((r) => closed.bind(0, "127.0.0.1", r));
 	const dead = closed.address().port;
@@ -201,14 +223,15 @@ test("UDP through the direct backend: an echo via the gateway, port unreachable 
 	const u = out.find((r) => r.icmpType === 3);
 	assert.ok(u, "ICMP port unreachable");
 	assert.equal(u.f[35], 3);
+});
 
+test("UDP through the direct backend: port zero closes the flow with ERR_SOCKET_BAD_PORT", (t) => {
+	const b = directBackend();
+	t.after(() => b.close!());
 	// Node's connect() throws for port 0: the flow closes with the error instead.
 	let err: Error | null = null;
 	b.udp!({ host: "127.0.0.1", port: 0 }, { onMessage() {}, onClose(e) { err = e; } }).send(new Uint8Array(1));
 	assert.equal((err as { code?: string } | null)?.code, "ERR_SOCKET_BAD_PORT");
-	stack.close();
-	b.close!();
-	srv.close();
 });
 
 test("UDP through Wisp: a stream per flow, a packet per datagram, a refused one is port unreachable", async () => {
