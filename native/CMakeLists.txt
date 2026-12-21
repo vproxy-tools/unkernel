@@ -68,6 +68,8 @@ set_target_properties(libunkernel PROPERTIES
     PREFIX ""
 )
 
+add_subdirectory(../hosts/syscall syscall)
+
 # M0 native verification harness
 add_executable(uk_m0_test
     tests/uk_m0_test.c
