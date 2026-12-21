@@ -7,7 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
@@ -180,6 +180,59 @@ test("M2: interactive console, Ctrl-C, SIGWINCH, and clean poweroff", async (t) 
 	assert.equal(exit.kind, "halt");
 	assert.equal(exit.code, 0);
 	assert.equal(vm.kernel.memory.buffer.byteLength, 0, "External ArrayBuffer must be detached after exit");
+});
+
+test("M2: an unregistered Node VM uses the guest network", () => {
+	const addon = loadNativeAddon();
+	const cmdline = "console=hvc0 rdinit=/usr/bin/kwsock-test -- guest";
+	let output = "";
+	let memory: Buffer;
+	const vm = addon.create({
+		kernelPath,
+		initrdPath,
+		cmdline,
+		memoryBytes: 256 * 1024 * 1024,
+		onConsoleWrite(gpa, len) {
+			output += memory.toString("utf8", gpa, gpa + len);
+			return len;
+		},
+	});
+	try {
+		memory = Buffer.from(vm.memory);
+		// uk_boot_layout places the v2 boot block just after the page-aligned initrd.
+		const args = memory.indexOf(cmdline + "\0", vm.rwStart);
+		assert.ok(args >= vm.rwStart);
+		const boot = args + 4096 + Math.ceil(statSync(initrdPath).size / 4096) * 4096;
+		assert.equal(memory.readUInt32LE(boot), 2);
+		assert.equal(memory.readUInt32LE(boot + 4), 80);
+		assert.equal(memory.readBigUInt64LE(boot + 48), BigInt(args));
+		assert.equal(memory.readUInt32LE(boot + 12) & 6, 0);
+		const deadline = Date.now() + 30000;
+		for (;;) {
+			const e = addon.resume(vm);
+			if (e.kind === addon.EXIT_HALT) {
+				assert.equal(e.exitCode, 0, output.slice(-1000));
+				break;
+			}
+			assert.ok(e.kind === addon.EXIT_IDLE || e.kind === addon.EXIT_YIELD);
+			assert.ok(Date.now() < deadline, output.slice(-1000));
+		}
+		assert.match(output, /kwsock guest PASS/);
+		const report = process.report.getReport() as { sharedObjects: string[] };
+		assert.ok(!report.sharedObjects.some(p => /libunkernel_syscall\.(dll|so|dylib)$/i.test(p)));
+		if (process.env.UNKERNEL_NATIVE_ADDON) {
+			const plugin = realpathSync.native(process.env.UNKERNEL_NATIVE_ADDON);
+			const loaded = report.sharedObjects.filter(p => /[\\/](unkernel_node\.node|libunkernel\.(dll|so|dylib))$/i.test(p));
+			assert.equal(loaded.length, 2, loaded.join("\n"));
+			for (const p of loaded) {
+				const actual = realpathSync.native(p);
+				assert.equal(path.dirname(actual), path.dirname(plugin));
+				console.log("loaded", actual);
+			}
+		}
+	} finally {
+		addon.destroy(vm);
+	}
 });
 
 test("M2: re-entrancy returns UK_EXIT_BUSY and rwSlice isolation + detach works", async () => {

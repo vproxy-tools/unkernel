@@ -174,6 +174,11 @@ mkdir -p "$tstage/usr/bin"
 for t in kwtest kwbench kwrec kwcap; do
 	"${cc_guest[@]}" -o "$tstage/usr/bin/$t" "$guest/src/test/$t.c"
 done
+if [ -n "${KW_NATIVE_TESTS:-}" ]; then
+	for t in kwsock kwfile; do
+		"${cc_guest[@]}" -o "$tstage/usr/bin/$t-test" "$guest/src/test/$t.c"
+	done
+fi
 "$zig" cc -target aarch64-linux-none -mcpu=generic -nostdlib -ffreestanding -static -O2 \
 	-fno-stack-protector -s "-ffile-prefix-map=$root/=" -o "$tstage/usr/bin/abitest" "$guest/src/test/abitest.c"
 

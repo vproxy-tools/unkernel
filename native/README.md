@@ -122,7 +122,7 @@ Run all steps (incremental) or each step on its own:
 | `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux / macOS | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go` |
 | `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux / macOS + Docker | `dll` + `node` + `kernel` + `kernel-smp` |
 | `fixtures` | `node native/build.mjs fixtures` | Linux, WSL2 or Docker | prepares distro images and an empty ext4 template |
-| `test-c` | `node native/build.mjs test-c` | Windows / Linux / macOS | M0 stack switches and relocation checks, M1 ABI and shell |
+| `test-c` | `node native/build.mjs test-c` | Windows / Linux / macOS | M0 stack switches and relocation checks, ABI, shell and IRQ tests on UP and two-CPU SMP |
 | `test` | `pnpm test:native` (`node native/build.mjs test`) | Windows / Linux / macOS | runs M2–M5 and `test/api.test.ts` on the Native backend |
 | `test-go` | `pnpm test:native:go` (`node native/build.mjs test-go`) | Windows / Linux / macOS | runs `transport` and `hosts/go` test suites |
 

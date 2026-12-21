@@ -376,12 +376,19 @@ build_native() {
 	if [ "$variant" = smp ]; then
 		grep -qx CONFIG_SMP=y "$out/.config"
 	fi
+	if [[ ${KW_TEST_IRQ_FAIL:-0} == 1 ]]; then
+		[[ $variant == up && $out_elf == vmlinux.elf ]] || return 1
+		k+=("CFLAGS_kwsock.o=-I$root/include -include $root/native/tests/irq-fail.h")
+		k+=("CFLAGS_kwfile.o=-I$root/include -include $root/native/tests/file-irq.h")
+		out_elf=irq-fail.elf
+	fi
 	"${k[@]}" vmlinux 2>&1 | tee "$out/build.log"
 	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
 	if [ "$variant" != smp ]; then
-		KW_BASE_OUT="$out/initramfs" KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
+		KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
+			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"
 	fi
 	cp "$out/vmlinux" "$dest/$out_elf"

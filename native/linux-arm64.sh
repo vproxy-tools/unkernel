@@ -38,5 +38,5 @@ case "$target" in
 esac
 case "$target" in
     all|kernel-smp) cp "$out/vmlinux-smp.elf" native/build/ ;;
-    m0) cp "$out/m0_test.elf" native/build/ ;;
+    m0) cp "$out"/{m0_test.elf,syscall.elf} native/build/ ;;
 esac

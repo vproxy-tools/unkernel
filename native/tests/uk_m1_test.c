@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 #include "unkernel.h"
+#include "uk_syscall.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -12,6 +13,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CONSOLE_IRQ (1U << 1)
@@ -119,9 +121,11 @@ static int64_t input(void *ud, uint64_t dst, uint64_t len)
 
 int main(int argc, char **argv)
 {
-    if (argc != 4 || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
-                      strcmp(argv[3], "interactive"))) {
-        fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio abi|shell|interactive\n");
+    int smp = argc == 5 && !strcmp(argv[4], "--smp");
+    if ((argc != 4 && !smp) || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
+                               strcmp(argv[3], "interactive"))) {
+        fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
+                "abi|shell|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
@@ -132,7 +136,7 @@ int main(int argc, char **argv)
     ops.panic_write = panic_output;
     uk_config_t cfg = {0};
     cfg.abi_version = UK_PUBLIC_ABI_VERSION;
-    cfg.nr_cpus = 1;
+    cfg.nr_cpus = smp ? 2 : 1;
     cfg.memory_bytes = 512ULL << 20;
     cfg.kernel_path = argv[1];
     cfg.initrd_path = argv[2];
@@ -156,7 +160,8 @@ int main(int argc, char **argv)
             printf("halt=%d\n", event.exit_code);
             ok = !event.exit_code && (uintptr_t)console.arena > UK_MAX_MEMORY_BYTES &&
                  uk_irq_word_offset(vm) >= console.rw && uk_linux_banner(vm) &&
-                 strstr(console.log, "canary OK");
+                 strstr(console.log, "canary OK") &&
+                 (!smp || strstr(console.log, "Brought up 1 node, 2 CPUs"));
             if (abi)
                 ok = ok && strstr(console.log, "abitest: 0 failure(s)") && !strstr(console.log, "FAIL ");
             else if (!interactive)
@@ -181,6 +186,6 @@ int main(int argc, char **argv)
     }
     uk_destroy(vm);
     uk_arena_release(console.arena);
-    printf("M1 %s %s\n", argv[3], ok ? "PASS" : "FAIL");
+    printf("M1 %s %s %s\n", smp ? "SMP" : "UP", argv[3], ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

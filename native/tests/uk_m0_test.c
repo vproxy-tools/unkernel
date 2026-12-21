@@ -153,6 +153,33 @@ typedef struct worker_args {
     uint64_t    arena_base_val;
 } worker_args_t;
 
+/* Both arenas must be live before either thread may destroy its VM. A
+ * sequential pair of mappings can legitimately reuse an address. */
+static void both_created(void)
+{
+#ifdef _WIN32
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static CONDITION_VARIABLE ready = CONDITION_VARIABLE_INIT;
+    static int count;
+    AcquireSRWLockExclusive(&lock);
+    if (++count == 2)
+        WakeAllConditionVariable(&ready);
+    while (count < 2)
+        SleepConditionVariableSRW(&ready, &lock, INFINITE, 0);
+    ReleaseSRWLockExclusive(&lock);
+#else
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+    static int count;
+    pthread_mutex_lock(&lock);
+    if (++count == 2)
+        pthread_cond_broadcast(&ready);
+    while (count < 2)
+        pthread_cond_wait(&ready, &lock);
+    pthread_mutex_unlock(&lock);
+#endif
+}
+
 static int run_instance(worker_args_t *wa)
 {
     wa->passed = 0;
@@ -180,6 +207,7 @@ static int run_instance(worker_args_t *wa)
 
     char err[256] = {0};
     uk_vm_t *vm = uk_create(&cfg, err, sizeof(err));
+    both_created();
     if (!vm) {
         fprintf(stderr, "[inst %d] FAIL uk_create: %s\n", wa->inst_id, err);
         return 1;
@@ -369,13 +397,15 @@ int main(int argc, char **argv)
     HANDLE threads[2];
     threads[0] = CreateThread(NULL, 0, run_instance_thread, &w1, 0, NULL);
     threads[1] = CreateThread(NULL, 0, run_instance_thread, &w2, 0, NULL);
-    WaitForMultipleObjects(2, threads, TRUE, INFINITE);
+    if (!threads[0] || !threads[1] || WaitForMultipleObjects(2, threads, TRUE, INFINITE) == WAIT_FAILED)
+        return 1;
     CloseHandle(threads[0]);
     CloseHandle(threads[1]);
 #else
     pthread_t threads[2];
-    pthread_create(&threads[0], NULL, run_instance_thread, &w1);
-    pthread_create(&threads[1], NULL, run_instance_thread, &w2);
+    if (pthread_create(&threads[0], NULL, run_instance_thread, &w1) ||
+        pthread_create(&threads[1], NULL, run_instance_thread, &w2))
+        return 1;
     pthread_join(threads[0], NULL);
     pthread_join(threads[1], NULL);
 #endif

@@ -330,9 +330,13 @@ function runCTests() {
 	} finally {
 		unlinkSync(bad);
 	}
-	for (const mode of ["abi", "shell"]) {
-		run(path.join(host, "uk_m1_test" + exe), [path.join(out, "vmlinux.elf"), path.join(out, "base.cpio"), mode]);
+	for (const smp of [false, true]) {
+		const kernel = path.join(out, smp ? "vmlinux-smp.elf" : "vmlinux.elf");
+		for (const mode of ["abi", "shell"]) {
+			run(path.join(host, "uk_m1_test" + exe), [kernel, path.join(out, "base.cpio"), mode, ...(smp ? ["--smp"] : [])]);
+		}
 	}
+	run(path.join(host, "uk_irq_test" + exe), ["syscall.elf", "vmlinux.elf", "vmlinux-smp.elf", "base.cpio"].map(name => path.join(out, name)));
 }
 
 // The TAP container publishes its QUIC test ports on macOS loopback.
