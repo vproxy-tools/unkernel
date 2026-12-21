@@ -8,22 +8,14 @@ package kwtty
 import (
 	"context"
 	"os"
-	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
 )
 
-func isReadAborted(err error) bool {
-	return err == syscall.ERROR_OPERATION_ABORTED
-}
-
-// AttachTerminal binds a live PTY Session to local stdin/stdout on Windows:
-// - Puts stdin into raw mode (if it is a console) with guaranteed defer term.Restore
-// - Enables Windows VT output processing so ANSI colors/editing render properly
-// - Polls term.GetSize every 150ms and sends RESIZE frames on changes
-// - Cancels pending console reads via CancelIoEx when session exits or ctx cancels
-func AttachTerminal(ctx context.Context, sess *Session, stdin *os.File, stdout *os.File) (ExitStatus, error) {
+// Attach enables VT output and polls the console window for size changes.
+func (t Terminal) Attach(ctx context.Context, stdin, stdout *os.File) error {
 	inFd := int(stdin.Fd())
 	outFd := int(stdout.Fd())
 
@@ -33,7 +25,7 @@ func AttachTerminal(ctx context.Context, sess *Session, stdin *os.File, stdout *
 	if isInTTY {
 		oldState, err := term.MakeRaw(inFd)
 		if err != nil {
-			return ExitStatus{ExitCode: -1}, err
+			return err
 		}
 		defer func() {
 			_ = term.Restore(inFd, oldState)
@@ -58,11 +50,19 @@ func AttachTerminal(ctx context.Context, sess *Session, stdin *os.File, stdout *
 		}
 	}
 
-	cancelStdin := func() {
-		if isInTTY {
-			_ = windows.CancelIoEx(windows.Handle(stdin.Fd()), nil)
-		}
+	if !isInTTY {
+		t.Quit = nil
 	}
-
-	return AttachStreams(ctx, sess, stdin, stdout, getSize, cancelStdin)
+	// A redirected pipe may still be open on VM exit. Cancellation can
+	// race the gap between checking the context and entering ReadFile.
+	return t.attachStreams(ctx, stdin, getSize, nil, func(done <-chan struct{}) {
+		for {
+			_ = windows.CancelIoEx(windows.Handle(inFd), nil)
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	})
 }

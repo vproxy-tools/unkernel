@@ -183,6 +183,22 @@ with `./native/build/unkernel` (and use Unix paths for `--mount`).
 .\native\build\unkernel.exe --distro none --no-net --console
 ```
 
+### Interactive terminal
+
+With no command, the CLI opens a login shell over `kwtty`. When the shell
+exits (including `exit 7` or Ctrl-D), the CLI opens a fresh login shell in
+the same VM. Mounts and running services stay up. With `--console`, the CLI
+connects the keyboard and screen directly to `hvc0` and guest init handles
+shell restarts. Both modes forward Ctrl-C to the guest and track terminal size.
+
+Use `poweroff` for a clean shutdown or Ctrl-] to stop the VM immediately.
+An explicit program or `--exec` runs once and returns its exit status.
+The SDK's `VM.Interactive` still opens a single session.
+
+Run the [terminal checks](../../native/tests/check-terminal.py) from the repo
+root with the CLI and library paths as arguments. The checks use a Unix PTY or
+Windows ConPTY (Python package `pywinpty`) and both kernel images.
+
 ### Direct host networking and files
 
 The native runtime library includes both syscall implementations. The CLI
@@ -231,7 +247,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--cmdline` | `DefaultCmdline` | Override Linux kernel command line |
 | `--user` | `""` | Guest user for PTY / `--exec` sessions |
 | `--exec` | `""` | Run a command via `kwtty` (`sh -c ...`), print output, shut down, and exit |
-| `--console` | `false` | Attach directly to `hvc0` console instead of `kwtty` PTY |
+| `--console` | `false` | Attach keyboard, output and window size directly to the `hvc0` console |
 | `--boot-log` | `false` | Stream complete `hvc0` log lines to `stderr` until interactive PTY/exec starts |
 | `--timeout` | `0` | Optional overall timeout (e.g. `60s`) |
 | `--wt` | `""` | HTTP/3 WebTransport L2 bridge URL |

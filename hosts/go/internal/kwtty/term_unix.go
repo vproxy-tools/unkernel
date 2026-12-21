@@ -17,10 +17,6 @@ import (
 	"golang.org/x/term"
 )
 
-func isReadAborted(err error) bool {
-	return err == syscall.EINTR || err == io.EOF
-}
-
 // pollableFileReader wraps an *os.File using unix.Poll with a cancel pipe so
 // blocking stdin reads exit immediately on session close or ctx cancellation
 // without altering stdin's O_NONBLOCK state or leaking goroutines.
@@ -83,11 +79,8 @@ func (p *pollableFileReader) Cleanup() {
 	_ = p.cancelR.Close()
 }
 
-// AttachTerminal binds a live PTY Session to local stdin/stdout on Unix/Linux/macOS:
-// - Puts stdin into raw mode (if it is a TTY) with guaranteed defer term.Restore
-// - Listens for SIGWINCH and sends RESIZE frames immediately on changes
-// - Cancels pending stdin reads cleanly via a poll wakeup pipe on exit or ctx cancel
-func AttachTerminal(ctx context.Context, sess *Session, stdin *os.File, stdout *os.File) (ExitStatus, error) {
+// Attach tracks SIGWINCH and wakes blocked reads via a cancellation pipe.
+func (t Terminal) Attach(ctx context.Context, stdin, stdout *os.File) error {
 	inFd := int(stdin.Fd())
 	outFd := int(stdout.Fd())
 
@@ -97,54 +90,29 @@ func AttachTerminal(ctx context.Context, sess *Session, stdin *os.File, stdout *
 	if isInTTY {
 		oldState, err := term.MakeRaw(inFd)
 		if err != nil {
-			return ExitStatus{ExitCode: -1}, err
+			return err
 		}
 		defer func() {
 			_ = term.Restore(inFd, oldState)
 		}()
 	}
 
+	if !isInTTY {
+		t.Quit = nil
+	}
 	var getSize func() (int, int, error)
-	var resizeCh chan struct{}
+	var resizeCh chan os.Signal
 	if isOutTTY {
-		getSize = func() (int, int, error) {
-			return term.GetSize(outFd)
-		}
-		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, syscall.SIGWINCH)
-		resizeCh = make(chan struct{}, 1)
-		stopSig := make(chan struct{})
-		sigDone := make(chan struct{})
-		go func() {
-			defer close(sigDone)
-			for {
-				select {
-				case <-sigCh:
-					select {
-					case resizeCh <- struct{}{}:
-					default:
-					}
-				case <-stopSig:
-					return
-				}
-			}
-		}()
-		defer func() {
-			signal.Stop(sigCh)
-			close(stopSig)
-			<-sigDone
-		}()
+		getSize = func() (int, int, error) { return term.GetSize(outFd) }
+		resizeCh = make(chan os.Signal, 1)
+		signal.Notify(resizeCh, syscall.SIGWINCH)
+		defer signal.Stop(resizeCh)
 	}
 
-	var reader io.Reader = stdin
-	var cancelStdin func()
-	if stdin != nil {
-		if pr, err := newPollableFileReader(stdin); err == nil {
-			defer pr.Cleanup()
-			reader = pr
-			cancelStdin = pr.Cancel
-		}
+	reader, err := newPollableFileReader(stdin)
+	if err != nil {
+		return err
 	}
-
-	return attachStreamsWithResize(ctx, sess, reader, stdout, getSize, resizeCh, cancelStdin)
+	defer reader.Cleanup()
+	return t.attachStreams(ctx, reader, getSize, resizeCh, func(<-chan struct{}) { reader.Cancel() })
 }

@@ -4,6 +4,7 @@
 package kwtty
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -15,150 +16,173 @@ import (
 
 const resizePollInterval = 150 * time.Millisecond
 
-// AttachStreams pumps I/O between arbitrary readers/writers and a PTY Session,
-// optionally polling getSize for resize notifications. Exported for cross-platform
-// unit testing of resize polling and cancellation cleanup.
-func AttachStreams(
-	ctx context.Context,
-	sess *Session,
-	stdin io.Reader,
-	stdout io.Writer,
-	getSize func() (cols, rows int, err error),
-	cancelStdin func(),
-) (ExitStatus, error) {
-	return attachStreamsWithResize(ctx, sess, stdin, stdout, getSize, nil, cancelStdin)
+// Terminal connects local keyboard and size events to a guest endpoint.
+// Wait owns the endpoint lifetime and any output forwarding. hvc0 output
+// already goes directly to the writer configured at VM startup.
+type Terminal struct {
+	Write  func([]byte) error
+	Resize func(rows, cols uint16)
+	Wait   func(context.Context) error
+	Quit   func() // optional local Ctrl-] escape on a real terminal
 }
 
-func attachStreamsWithResize(
-	ctx context.Context,
-	sess *Session,
-	stdin io.Reader,
-	stdout io.Writer,
-	getSize func() (cols, rows int, err error),
-	resizeCh <-chan struct{},
-	cancelStdin func(),
-) (ExitStatus, error) {
+// PTYTerminal keeps one local reader and terminal mode across login shells.
+// Reopening the Windows console after CancelIoEx can lose the next keystrokes.
+// A nil reopen runs a single session, as required for explicit commands and SDK calls.
+func PTYTerminal(sess *Session, stdout io.Writer, status *ExitStatus,
+	reopen func(context.Context) (*Session, error)) Terminal {
+	var mu sync.Mutex
+	active := sess
+	var rows, cols uint16
+	return Terminal{
+		Write: func(p []byte) error {
+			mu.Lock()
+			s := active
+			mu.Unlock()
+			_, err := s.Write(p)
+			if reopen != nil {
+				// A write racing EXIT must not retire the shared keyboard reader.
+				return nil
+			}
+			return err
+		},
+		Resize: func(r, c uint16) {
+			mu.Lock()
+			rows, cols = r, c
+			s := active
+			mu.Unlock()
+			_ = s.Resize(r, c)
+		},
+		Wait: func(ctx context.Context) error {
+			for {
+				s := active
+				err := s.forwardOutput(ctx, stdout, status)
+				if reopen == nil {
+					return err
+				}
+				_ = s.Close()
+				if err != nil || status.Err != nil {
+					return err
+				}
+				next, err := reopen(ctx)
+				if err != nil {
+					return err
+				}
+				// A resize during OPEN may have reached only the old PTY.
+				mu.Lock()
+				active = next
+				_ = next.Resize(rows, cols)
+				mu.Unlock()
+			}
+		},
+	}
+}
+
+func (s *Session) forwardOutput(ctx context.Context, stdout io.Writer, status *ExitStatus) error {
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.conn.SetWriteDeadline(time.Now())
+		_ = s.Signal("HUP")
+		_ = s.Close()
+	})
+	defer stop()
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if _, err := io.Copy(stdout, s); err != nil && ctx.Err() == nil {
+		return err
+	}
+	*status, _ = s.Wait(context.Background())
+	return ctx.Err()
+}
+
+// AttachTerminal runs one PTY session, restoring local terminal modes on return.
+func AttachTerminal(ctx context.Context, sess *Session, stdin, stdout *os.File) (ExitStatus, error) {
+	st := ExitStatus{ExitCode: -1}
+	err := PTYTerminal(sess, stdout, &st, nil).Attach(ctx, stdin, stdout)
+	return st, err
+}
+
+// AttachStreams pumps I/O between arbitrary readers/writers and a PTY Session.
+func AttachStreams(ctx context.Context, sess *Session, stdin io.Reader, stdout io.Writer,
+	getSize func() (cols, rows int, err error), cancelStdin func()) (ExitStatus, error) {
+	st := ExitStatus{ExitCode: -1}
+	var stopInput func(<-chan struct{})
+	if cancelStdin != nil {
+		stopInput = func(<-chan struct{}) { cancelStdin() }
+	}
+	err := PTYTerminal(sess, stdout, &st, nil).attachStreams(ctx, stdin, getSize, nil, stopInput)
+	return st, err
+}
+
+func (t Terminal) attachStreams(ctx context.Context, stdin io.Reader,
+	getSize func() (cols, rows int, err error), resizeCh <-chan os.Signal, stopInput func(<-chan struct{})) error {
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	var wg sync.WaitGroup
-
-	// 1. Window size notifications (event-driven via resizeCh on Unix, or periodic polling on Windows/tests).
 	if getSize != nil {
-		lastCols, lastRows, err := getSize()
-		if err == nil && lastCols > 0 && lastRows > 0 {
-			_ = sess.Resize(uint16(lastRows), uint16(lastCols))
+		var cols, rows int
+		resize := func() {
+			c, r, err := getSize()
+			if err == nil && c > 0 && r > 0 && (c != cols || r != rows) {
+				cols, rows = c, r
+				t.Resize(uint16(r), uint16(c))
+			}
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			checkResize := func() {
-				c, r, err := getSize()
-				if err == nil && c > 0 && r > 0 && (c != lastCols || r != lastRows) {
-					lastCols, lastRows = c, r
-					_ = sess.Resize(uint16(r), uint16(c))
-				}
+		resize()
+		wg.Go(func() {
+			var tick <-chan time.Time
+			if resizeCh == nil {
+				timer := time.NewTicker(resizePollInterval)
+				defer timer.Stop()
+				tick = timer.C
 			}
-			if resizeCh != nil {
-				for {
-					select {
-					case <-runCtx.Done():
-						return
-					case <-sess.Done():
-						return
-					case <-resizeCh:
-						checkResize()
-					}
-				}
-			}
-			ticker := time.NewTicker(resizePollInterval)
-			defer ticker.Stop()
 			for {
 				select {
 				case <-runCtx.Done():
 					return
-				case <-sess.Done():
-					return
-				case <-ticker.C:
-					checkResize()
+				case <-resizeCh:
+				case <-tick:
 				}
+				resize()
 			}
-		}()
+		})
 	}
 
-	// 2. Output pump: guest PTY -> stdout.
-	outDone := make(chan struct{})
-	go func() {
-		defer close(outDone)
-		buf := make([]byte, 4096)
-		for {
-			n, err := sess.Read(buf)
-			if n > 0 && stdout != nil {
-				_, _ = stdout.Write(buf[:n])
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	// 3. Input pump: stdin -> guest PTY.
-	inDone := make(chan struct{})
 	if stdin != nil {
+		done := make(chan struct{})
 		go func() {
-			defer close(inDone)
+			defer close(done)
 			buf := make([]byte, 1024)
-			for {
+			for runCtx.Err() == nil {
 				n, err := stdin.Read(buf)
+				if runCtx.Err() != nil {
+					return
+				}
 				if n > 0 {
-					if _, werr := sess.Write(buf[:n]); werr != nil {
+					if t.Quit != nil && bytes.IndexByte(buf[:n], 0x1d) >= 0 {
+						t.Quit()
+						return
+					}
+					if t.Write(buf[:n]) != nil {
 						return
 					}
 				}
 				if err != nil {
-					if isReadAborted(err) {
-						return
-					}
 					return
-				}
-				select {
-				case <-runCtx.Done():
-					return
-				case <-sess.Done():
-					return
-				default:
 				}
 			}
 		}()
-	} else {
-		close(inDone)
+		if stopInput != nil {
+			defer func() {
+				stopInput(done)
+				<-done
+			}()
+		}
 	}
 
-	// Wait for session exit or context cancellation.
-	var waitErr error
-	select {
-	case <-sess.Done():
-	case <-ctx.Done():
-		waitErr = ctx.Err()
-		_ = sess.Signal("HUP")
-		_ = sess.Close()
-	}
-
+	err := t.Wait(ctx)
 	cancel()
-	if cancelStdin != nil {
-		cancelStdin()
-	}
-	<-outDone
 	wg.Wait()
-	if cancelStdin != nil || stdin == nil {
-		<-inDone
-	}
-
-	st, _ := sess.Wait(context.Background())
-	if waitErr != nil {
-		return st, waitErr
-	}
-	return st, nil
+	return err
 }
 
 // InitialTerminalSize returns the current terminal dimensions, or (24, 80).

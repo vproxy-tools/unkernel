@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -233,6 +234,7 @@ func run(args []string) int {
 		}
 		direct = append(direct, mc)
 	}
+	rows, cols := kwtty.InitialTerminalSize(os.Stdout)
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		SyscallMounts: direct,
 		SyscallNetNS:  syscallNetNS,
@@ -250,6 +252,8 @@ func run(args []string) int {
 		MemoryMiB:     *memoryMiB,
 		CPUs:          uint32(*cpus),
 		ConsoleOut:    conOut,
+		ConsoleRows:   rows,
+		ConsoleCols:   cols,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "unkernel: start failed: %v\n", err)
@@ -284,47 +288,85 @@ func run(args []string) int {
 		return res.ExitCode
 	}
 
-	// Direct hvc0 console mode.
+	// A guest poweroff or reboot can stop CPU 0 while a PTY is still
+	// waiting for data, or while a replacement shell is opening.
+	termCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	quit := errors.New("local terminal escape")
+	escape := func() { cancel(quit) }
 	if *consoleMode {
-		res, err := vm.Wait(ctx)
+		var res unkernel.ExitResult
+		console := kwtty.Terminal{
+			Write: vm.WriteConsole, Resize: vm.ResizeConsole, Quit: escape,
+			Wait: func(ctx context.Context) error {
+				var err error
+				res, err = vm.Wait(ctx)
+				return err
+			},
+		}
+		err := console.Attach(termCtx, os.Stdin, os.Stdout)
+		if context.Cause(termCtx) == quit {
+			return 0
+		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "unkernel: wait failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "unkernel: console failed: %v\n", err)
 			return 1
 		}
 		return int(res.Code)
 	}
 
-	// Default: interactive kwtty PTY session (with raw mode, resize polling, and defer Restore).
-	var file string
-	var cmdArgs []string
+	exited := errors.New("VM exited")
+	go func() {
+		if _, err := vm.Wait(termCtx); err == nil {
+			cancel(exited)
+		}
+	}()
+	opts := unkernel.PTYOptions{User: *user}
 	if rem := fs.Args(); len(rem) > 0 {
-		file = rem[0]
-		cmdArgs = rem[1:]
+		opts.File, opts.Args = rem[0], rem[1:]
 	}
-	rows, cols := kwtty.InitialTerminalSize(os.Stdout)
-	sess, err := vm.OpenPTY(ctx, unkernel.PTYOptions{
-		File: file,
-		Args: cmdArgs,
-		User: *user,
-		Rows: rows,
-		Cols: cols,
-	})
-	if bootLog != nil {
-		bootLog.Mute()
+
+	open := func(ctx context.Context) (*unkernel.PTYSession, error) {
+		opts.Rows, opts.Cols = kwtty.InitialTerminalSize(os.Stdout)
+		return vm.OpenPTY(ctx, opts)
 	}
 	var st unkernel.PTYExitStatus
+	sess, err := open(termCtx)
 	if err == nil {
-		defer sess.Close()
-		st, err = kwtty.AttachTerminal(ctx, sess, os.Stdin, os.Stdout)
+		if bootLog != nil {
+			bootLog.Mute()
+		}
+		if opts.File != "" {
+			open = nil
+		}
+		terminal := kwtty.PTYTerminal(sess, os.Stdout, &st, open)
+		if opts.File == "" {
+			terminal.Quit = escape
+		}
+		err = terminal.Attach(termCtx, os.Stdin, os.Stdout)
+		_ = sess.Close()
 	}
 
+	if context.Cause(termCtx) == quit {
+		return 0
+	}
+	if ctx.Err() != nil {
+		return 130
+	}
+	if context.Cause(termCtx) == exited {
+		res, _ := vm.Wait(ctx)
+		return int(res.Code)
+	}
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
-	_, _ = vm.Shutdown(shutCtx)
+	res, shutErr := vm.Shutdown(shutCtx)
 	cancelShut()
-
+	if err == nil {
+		err = st.Err
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return 130
+		if opts.File == "" && shutErr == nil && st.Err != nil {
+			// The guest may close kwtty before completing its shutdown.
+			return int(res.Code)
 		}
 		fmt.Fprintf(os.Stderr, "unkernel: interactive session failed: %v\n", err)
 		return 1
@@ -332,8 +374,5 @@ func run(args []string) int {
 	if st.Signal != 0 {
 		return 128 + st.Signal
 	}
-	if st.ExitCode >= 0 {
-		return st.ExitCode
-	}
-	return 0
+	return st.ExitCode
 }
