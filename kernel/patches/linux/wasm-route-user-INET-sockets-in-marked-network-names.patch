@@ -1,0 +1,1419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 21 Dec 2026 11:10:51 +0800
+Subject: [PATCH] wasm: route user INET sockets in marked network namespaces
+
+Select native TCP and UDP on successful creation of the dummy link in
+a noninitial network namespace. Keep socket ownership across setns and
+allow direct netns fd joins when the native socket provider is ready.
+---
+ include/linux/nsproxy.h     |    3 +
+ include/net/net_namespace.h |    3 +
+ kernel/nsproxy.c            |    3 +
+ net/Makefile                |    4 +
+ net/core/net_namespace.c    |   13 +-
+ net/core/rtnetlink.c        |   15 +
+ net/kwsock.c                | 1132 +++++++++++++++++++++++++++++++++++
+ net/kwsock.h                |   31 +
+ net/socket.c                |   57 +-
+ 9 files changed, 1240 insertions(+), 21 deletions(-)
+ create mode 100644 net/kwsock.c
+ create mode 100644 net/kwsock.h
+
+diff --git a/include/linux/nsproxy.h b/include/linux/nsproxy.h
+--- a/include/linux/nsproxy.h
++++ b/include/linux/nsproxy.h
+@@ -52,6 +52,9 @@ extern struct nsproxy init_nsproxy;
+  * used and tested.
+  */
+ struct nsset {
++#ifdef CONFIG_KW_NATIVE
++	bool netns_fd;
++#endif
+ 	unsigned flags;
+ 	struct nsproxy *nsproxy;
+ 	struct fs_struct *fs;
+diff --git a/include/net/net_namespace.h b/include/net/net_namespace.h
+--- a/include/net/net_namespace.h
++++ b/include/net/net_namespace.h
+@@ -60,6 +60,9 @@ struct bpf_prog;
+ #define NETDEV_HASHENTRIES (1 << NETDEV_HASHBITS)
+ 
+ struct net {
++#ifdef CONFIG_KW_NATIVE
++	bool kw_host_socket;	/* latched on successful dummy creation */
++#endif
+ 	/* First cache line can be often dirtied.
+ 	 * Do not place here read-mostly fields.
+ 	 */
+diff --git a/kernel/nsproxy.c b/kernel/nsproxy.c
+--- a/kernel/nsproxy.c
++++ b/kernel/nsproxy.c
+@@ -593,6 +593,9 @@ SYSCALL_DEFINE2(setns, int, fd, int, flags)
+ 	if (err)
+ 		goto out;
+ 
++#ifdef CONFIG_KW_NATIVE
++	nsset.netns_fd = ns && flags == CLONE_NEWNET;
++#endif
+ 	if (proc_ns_file(fd_file(f)))
+ 		err = validate_ns(&nsset, ns);
+ 	else
+diff --git a/net/Makefile b/net/Makefile
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -15,6 +15,10 @@ obj-$(CONFIG_LLC)		+= llc/
+ obj-y				+= ethernet/ 802/ sched/ netlink/ bpf/ ethtool/
+ obj-$(CONFIG_NETFILTER)		+= netfilter/
+ obj-$(CONFIG_INET)		+= ipv4/
++ifeq ($(CONFIG_KW_NATIVE),y)
++obj-$(CONFIG_INET)		+= kwsock.o
++CFLAGS_kwsock.o			+= -I$(KW_INCLUDE)
++endif
+ obj-$(CONFIG_TLS)		+= tls/
+ obj-$(CONFIG_XFRM)		+= xfrm/
+ obj-$(CONFIG_UNIX)		+= unix/
+diff --git a/net/core/net_namespace.c b/net/core/net_namespace.c
+--- a/net/core/net_namespace.c
++++ b/net/core/net_namespace.c
+@@ -26,6 +26,9 @@
+ #include <net/sock.h>
+ #include <net/netlink.h>
+ #include <net/net_namespace.h>
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++#include "../kwsock.h"
++#endif
+ #include <net/netns/generic.h>
+ 
+ /*
+@@ -1538,8 +1541,14 @@ static int netns_install(struct nsset *nsset, struct ns_common *ns)
+ 	struct nsproxy *nsproxy = nsset->nsproxy;
+ 	struct net *net = to_net_ns(ns);
+ 
+-	if (!ns_capable(net->user_ns, CAP_SYS_ADMIN) ||
+-	    !ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN))
++	bool accessible = false;
++
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++	/* Only an open nsfs network fd opts in. Never relax pidfd setns. */
++	accessible = nsset->netns_fd && !kwsock_available();
++#endif
++	if (!accessible && (!ns_capable(net->user_ns, CAP_SYS_ADMIN) ||
++			    !ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)))
+ 		return -EPERM;
+ 
+ 	put_net(nsproxy->net_ns);
+diff --git a/net/core/rtnetlink.c b/net/core/rtnetlink.c
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -53,6 +53,9 @@
+ #include <net/fib_rules.h>
+ #include <net/rtnetlink.h>
+ #include <net/net_namespace.h>
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++#include "../kwsock.h"
++#endif
+ #include <net/netdev_lock.h>
+ #include <net/devlink.h>
+ #if IS_ENABLED(CONFIG_IPV6)
+@@ -3994,6 +3997,18 @@ static int rtnl_newlink_create(struct sk_buff *skb, struct ifinfomsg *ifm,
+ 			goto out_unregister;
+ 	}
+ 
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++	/* Moving an existing link also emits NETDEV_REGISTER. Only creation
++	 * here can permanently select the backend in the destination net.
++	 */
++	if (!net_eq(tgt_net, &init_net) && !strcmp(ops->kind, "dummy") &&
++	    !strcmp(dev->name, "host_syscall0")) {
++		err = kwsock_available();
++		if (err)
++			goto out_unregister;
++		WRITE_ONCE(tgt_net->kw_host_socket, true);
++	}
++#endif
+ out:
+ 	return err;
+ out_unregister:
+diff --git a/net/kwsock.c b/net/kwsock.c
+new file mode 100644
+--- /dev/null
++++ b/net/kwsock.c
+@@ -0,0 +1,1132 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 unkernel contributors */
++
++#include <linux/completion.h>
++#include <linux/hashtable.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/reboot.h>
++#include <linux/workqueue.h>
++#include <linux/net.h>
++#include <linux/poll.h>
++#include <linux/sockios.h>
++#include <linux/tcp.h>
++#include <linux/termios.h>
++#include <linux/uio.h>
++#include <net/inet_common.h>
++#include <net/inet_sock.h>
++#include <net/sock.h>
++#include <net/ipv6.h>
++#include <asm/native.h>
++#include <uk_runtime_abi.h>
++#include "kwsock.h"
++
++struct kwsock {
++	struct inet_sock inet;
++	struct hlist_node link;
++	struct kwsock_close *close;
++	spinlock_t lock; /* protects ready and seq */
++	u32 ready;
++	u64 seq;
++	u64 token;
++	int protocol;
++};
++
++static int kwsock_status __ro_after_init = -EOPNOTSUPP;
++static struct proto kwsock_proto = {
++	.name		= "KWSOCK",
++	.owner		= THIS_MODULE,
++	.obj_size	= sizeof(struct kwsock),
++};
++
++static_assert(offsetof(struct kwsock, inet.sk) == 0);
++#if IS_ENABLED(CONFIG_IPV6)
++struct kwsock6 {
++	struct kwsock kw;
++	struct ipv6_pinfo inet6;
++};
++
++static_assert(offsetof(struct kwsock6, kw.inet.sk) == 0);
++static_assert(offsetof(struct kwsock6, inet6) == sizeof(struct kwsock));
++static struct proto kwsock6_proto = {
++	.name			= "KWSOCK6",
++	.owner			= THIS_MODULE,
++	.obj_size		= sizeof(struct kwsock6),
++	.ipv6_pinfo_offset	= offsetof(struct kwsock6, inet6),
++};
++static struct proto_ops kwsock6_ops __ro_after_init;
++#endif
++
++static inline struct kwsock *kw_sk(struct sock *sk)
++{
++	return container_of(inet_sk(sk), struct kwsock, inet);
++}
++
++/* Events can outlive both a numeric fd and the task doing the last fput. */
++struct kwsock_close {
++	struct hlist_node link;
++	u64 token;
++	struct completion done;
++	refcount_t refs;
++};
++
++static DEFINE_HASHTABLE(kwsock_active, 6);
++static DEFINE_HASHTABLE(kwsock_closing, 6);
++static DEFINE_SPINLOCK(kwsock_lock);
++static DECLARE_WAIT_QUEUE_HEAD(kwsock_init_wait);
++static atomic_t kwsock_epoch = ATOMIC_INIT(0);
++static bool kwsock_stopping;
++static struct workqueue_struct *kwsock_wq;
++static struct uk_socket_ring kwsock_ring __aligned(64);
++
++static void kwsock_close_put(struct kwsock_close *close)
++{
++	if (refcount_dec_and_test(&close->refs))
++		kfree(close);
++}
++
++static void kwsock_close_done(u64 token)
++{
++	struct kwsock_close *close;
++
++	spin_lock(&kwsock_lock);
++	hash_for_each_possible(kwsock_closing, close, link, token) {
++		if (close->token != token)
++			continue;
++		hash_del(&close->link);
++		spin_unlock(&kwsock_lock);
++		complete(&close->done);
++		kwsock_close_put(close);
++		return;
++	}
++	spin_unlock(&kwsock_lock);
++}
++
++static struct sock *kwsock_find(u64 token)
++{
++	struct kwsock *kw;
++	struct sock *sk = NULL;
++
++	spin_lock(&kwsock_lock);
++	hash_for_each_possible(kwsock_active, kw, link, token) {
++		if (kw->token == token) {
++			sk = &kw->inet.sk;
++			sock_hold(sk);
++			break;
++		}
++	}
++	spin_unlock(&kwsock_lock);
++	return sk;
++}
++
++static __poll_t kwsock_poll_mask(u32 mask)
++{
++	__poll_t events = 0;
++
++	if (mask & UK_SOCKET_IN)
++		events |= EPOLLIN | EPOLLRDNORM;
++	if (mask & UK_SOCKET_OUT)
++		events |= EPOLLOUT | EPOLLWRNORM;
++	if (mask & UK_SOCKET_ERR)
++		events |= EPOLLERR;
++	if (mask & UK_SOCKET_HUP)
++		events |= EPOLLHUP;
++	if (mask & UK_SOCKET_RDHUP)
++		events |= EPOLLRDHUP;
++	return events;
++}
++
++static u32 kwsock_ready(struct sock *sk)
++{
++	u32 mask = READ_ONCE(kw_sk(sk)->ready);
++	u8 shutdown = READ_ONCE(sk->sk_shutdown);
++
++	if (shutdown & RCV_SHUTDOWN)
++		mask |= UK_SOCKET_IN | UK_SOCKET_RDHUP;
++	if (shutdown & SEND_SHUTDOWN) {
++		mask |= UK_SOCKET_OUT;
++		if (mask & UK_SOCKET_RDHUP)
++			mask |= UK_SOCKET_HUP;
++	}
++	return mask;
++}
++
++static void kwsock_wake(struct sock *sk, __poll_t wake)
++{
++	struct socket_wq *wq;
++
++	if (!wake)
++		return;
++	rcu_read_lock();
++	wq = rcu_dereference(sk->sk_wq);
++	if (skwq_has_sleeper(wq))
++		wake_up_interruptible_poll(&wq->wait, wake);
++	rcu_read_unlock();
++}
++
++/* A synchronous operation can return after a newer event on another CPU.
++ * Its byte count is still valid. Only the ring carries queued edges, even
++ * if an operation such as MSG_PEEK has already returned the same mask.
++ */
++static void kwsock_update(struct sock *sk, u64 seq, u32 mask, u32 edges)
++{
++	struct kwsock *kw = kw_sk(sk);
++	__poll_t wake;
++
++	spin_lock(&kw->lock);
++	if (seq > kw->seq) {
++		kw->seq = seq;
++		WRITE_ONCE(kw->ready, mask);
++	}
++	wake = kwsock_poll_mask(edges & kw->ready);
++	spin_unlock(&kw->lock);
++	kwsock_wake(sk, wake);
++}
++
++static void kwsock_deliver(const struct uk_host_socket_event *event)
++{
++	struct sock *sk;
++
++	switch (event->kind) {
++	case UK_HOST_SOCKET_EVENT_INIT:
++		atomic_inc(&kwsock_epoch);
++		wake_up_all(&kwsock_init_wait);
++		break;
++	case UK_HOST_SOCKET_EVENT_READY:
++		sk = kwsock_find(event->token);
++		if (sk) {
++			kwsock_update(sk, event->seq, event->mask, event->edges);
++			sock_put(sk);
++		}
++		break;
++	case UK_HOST_SOCKET_EVENT_CLOSE_DONE:
++		kwsock_close_done(event->token);
++		break;
++	}
++}
++
++/* Process a single snapshot so a continuous producer cannot monopolize
++ * the worker. Only a full ring needs a call back to the host.
++ */
++static void kwsock_process(struct work_struct *work)
++{
++	struct uk_ring_state *state = &kwsock_ring.state;
++	u32 head = READ_ONCE(state->head);
++	u32 tail = uk_ring_tail(state);
++
++	if (WARN_ON_ONCE(tail - head > UK_RING_CAPACITY))
++		return;
++	while (head != tail) {
++		kwsock_deliver(&kwsock_ring.entries[head % UK_RING_CAPACITY]);
++		head++;
++	}
++	if (uk_ring_release(state, head) && !READ_ONCE(kwsock_stopping)) {
++		struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_RING };
++
++		uk_host_socket(&req);
++	}
++	if (uk_ring_tail(state) != head && !READ_ONCE(kwsock_stopping))
++		queue_work(kwsock_wq, work);
++}
++
++static DECLARE_WORK(kwsock_work, kwsock_process);
++
++static irqreturn_t kwsock_irq(int irq, void *data)
++{
++	if (!READ_ONCE(kwsock_stopping))
++		queue_work(kwsock_wq, &kwsock_work);
++	return IRQ_HANDLED;
++}
++
++static int kwsock_reboot(struct notifier_block *nb, unsigned long code, void *data)
++{
++	struct kwsock_close *close;
++	struct hlist_node *tmp;
++	int bucket;
++
++	spin_lock(&kwsock_lock);
++	WRITE_ONCE(kwsock_stopping, true);
++	spin_unlock(&kwsock_lock);
++	wake_up_all(&kwsock_init_wait);
++	disable_irq(WASM_IRQ_SOCK);
++	cancel_work_sync(&kwsock_work);
++	destroy_workqueue(kwsock_wq);
++
++	spin_lock(&kwsock_lock);
++	hash_for_each_safe(kwsock_closing, bucket, tmp, close, link) {
++		hash_del(&close->link);
++		complete(&close->done);
++		kwsock_close_put(close);
++	}
++	spin_unlock(&kwsock_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block kwsock_reboot_nb = {
++	.notifier_call = kwsock_reboot,
++};
++
++static int kwsock_release(struct socket *sock)
++{
++	struct sock *sk = sock->sk;
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_CLOSE };
++	struct kwsock_close *close;
++	struct kwsock *kw;
++	bool active, submit;
++
++	if (!sk)
++		return 0;
++	kw = kw_sk(sk);
++	close = kw->close;
++	req.token = kw->token;
++	spin_lock(&kwsock_lock);
++	active = !hlist_unhashed(&kw->link);
++	if (active)
++		hash_del(&kw->link);
++	submit = req.token && !kwsock_stopping;
++	if (submit) {
++		close->token = req.token;
++		refcount_inc(&close->refs);
++		hash_add(kwsock_closing, &close->link, close->token);
++	}
++	spin_unlock(&kwsock_lock);
++	sock_orphan(sk);
++	sock->sk = NULL;
++	if (active)
++		sock_put(sk);
++	sock_put(sk);
++
++	if (submit) {
++		if (uk_host_socket(&req) != UK_SOCKET_CLOSE_PENDING)
++			kwsock_close_done(req.token);
++		else
++			wait_for_completion_killable(&close->done);
++	}
++	kwsock_close_put(close);
++	return 0;
++}
++
++/* Snapshot the epoch before yielding, so completion before sleep also
++ * makes forward progress. No task or kernel pointer crosses the ABI.
++ */
++static int kwsock_start(struct uk_host_socket_req *req)
++{
++	int epoch, err;
++	s64 rc;
++
++	for (;;) {
++		epoch = atomic_read(&kwsock_epoch);
++		if (READ_ONCE(kwsock_stopping))
++			return -ESHUTDOWN;
++		rc = uk_host_socket(req);
++		if (rc != -EINPROGRESS)
++			return rc > 0 || rc < -MAX_ERRNO ? -EIO : rc;
++		err = wait_event_interruptible(kwsock_init_wait,
++					       atomic_read(&kwsock_epoch) != epoch ||
++					       READ_ONCE(kwsock_stopping));
++		if (err)
++			return err;
++	}
++}
++
++static int kwsock_arm(struct sock *sk)
++{
++	struct kwsock *kw = kw_sk(sk);
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_ARM,
++		.token = kw->token,
++		.args.flags = UK_SOCKET_IN | UK_SOCKET_OUT,
++	};
++	int err;
++
++	sock_hold(sk);
++	spin_lock(&kwsock_lock);
++	hash_add(kwsock_active, &kw->link, kw->token);
++	spin_unlock(&kwsock_lock);
++	err = kwsock_start(&req);
++	if (!err)
++		kwsock_update(sk, req.result.seq, req.result.mask, 0);
++	return err;
++}
++
++/* Only the address bytes and port cross the ABI in network order. */
++static int kwsock_address(struct uk_socket_address *dst, const void *src, int len)
++{
++	const struct sockaddr_in *in = src;
++	const struct sockaddr_in6 *in6 = src;
++
++	if (len < (int)sizeof(in->sin_family))
++		return -EINVAL;
++	dst->family = in->sin_family;
++	if (dst->family == AF_INET6) {
++		if (len < SIN6_LEN_RFC2133)
++			return -EINVAL;
++		dst->port = in6->sin6_port;
++		memcpy(dst->address, &in6->sin6_addr, sizeof(in6->sin6_addr));
++		if (len >= (int)sizeof(*in6))
++			dst->scope = in6->sin6_scope_id;
++		return 0;
++	}
++	if (dst->family != AF_INET)
++		return -EAFNOSUPPORT;
++	if (len < (int)sizeof(*in))
++		return -EINVAL;
++	dst->port = in->sin_port;
++	memcpy(dst->address, &in->sin_addr, sizeof(in->sin_addr));
++	return 0;
++}
++
++static int kwsock_name(struct sock *sk, void *dst, const struct uk_socket_address *src)
++{
++	struct sockaddr_in in = {
++		.sin_family = AF_INET,
++		.sin_port = src->port,
++	};
++
++	if (src->family != sk->sk_family)
++		return -EIO;
++	if (src->family == AF_INET6) {
++		struct sockaddr_in6 in6 = {
++			.sin6_family = AF_INET6,
++			.sin6_port = src->port,
++			.sin6_scope_id = src->scope,
++		};
++
++		memcpy(&in6.sin6_addr, src->address, sizeof(in6.sin6_addr));
++		memcpy(dst, &in6, sizeof(in6));
++		return sizeof(in6);
++	}
++	if (src->family != AF_INET || src->scope)
++		return -EIO;
++	memcpy(&in.sin_addr, src->address, sizeof(in.sin_addr));
++	memcpy(dst, &in, sizeof(in));
++	return sizeof(in);
++}
++
++static int kwsock_call(struct socket *sock, struct uk_host_socket_req *req)
++{
++	s64 rc;
++
++	req->token = kw_sk(sock->sk)->token;
++	rc = uk_host_socket(req);
++	if (req->result.seq)
++		kwsock_update(sock->sk, req->result.seq, req->result.mask, 0);
++	if (rc < -MAX_ERRNO || rc > INT_MAX)
++		return -EIO;
++	return rc;
++}
++
++static int kwsock_bind(struct socket *sock, struct sockaddr_unsized *addr, int len)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_BIND };
++	int err;
++
++	err = kwsock_address(&req.args.addr, addr, len);
++	if (err)
++		return err;
++	err = kwsock_call(sock, &req);
++	return err > 0 ? -EIO : err;
++}
++
++static int kwsock_getname(struct socket *sock, struct sockaddr *addr, int peer)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_GETNAME,
++		.args.value = !!peer,
++	};
++	int err = kwsock_call(sock, &req);
++
++	if (err)
++		return err < 0 ? err : -EIO;
++	return kwsock_name(sock->sk, addr, &req.result.addr);
++}
++
++static int kwsock_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_READABLE_BYTES };
++	int rc;
++
++	switch (cmd) {
++	case SIOCGIFADDR:
++	case SIOCGIFNETMASK:
++	case SIOCGIFBRDADDR:
++	case SIOCGIFDSTADDR:
++		/* These queries use devinet_ioctl in the guest network
++		 * namespace. Never forward arbitrary ioctls to the host.
++		 */
++		if (sock->sk->sk_family == AF_INET)
++			return inet_ioctl(sock, cmd, arg);
++		return -ENOIOCTLCMD;
++	case SIOCINQ:
++		break;
++	default:
++		return -ENOIOCTLCMD;
++	}
++	rc = kwsock_call(sock, &req);
++	return rc < 0 ? rc : put_user(rc, (int __user *)arg);
++}
++
++/* Each host attempt refreshes the snapshot and rearms missing directions
++ * before returning. Recheck after enqueuing in case a ring event raced us.
++ * Concurrent readers can consume the data before we run again.
++ */
++static int kwsock_wait(struct sock *sk, u32 events, long *timeo)
++{
++	long left;
++
++	if (!*timeo)
++		return -EAGAIN;
++	if (signal_pending(current))
++		return sock_intr_errno(*timeo);
++	events |= UK_SOCKET_ERR | UK_SOCKET_HUP;
++	left = wait_event_interruptible_timeout(*sk_sleep(sk),
++			kwsock_ready(sk) & events, *timeo);
++	if (left < 0)
++		return sock_intr_errno(*timeo);
++	*timeo = left;
++	return left ? 0 : -EAGAIN;
++}
++
++static int kwsock_dgram_connect(struct socket *sock, struct sockaddr_unsized *addr,
++				int len)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_CONNECT };
++	int rc;
++
++	/* AF_UNSPEC needs only the family. Never copy padding or the old
++	 * peer address into a disconnect request. The host serializes it
++	 * with explicit destinations, ordinary sends and error delivery.
++	 */
++	if (len < (int)sizeof(addr->sa_family))
++		return -EINVAL;
++	if (addr->sa_family != AF_UNSPEC) {
++		rc = kwsock_address(&req.args.addr, addr, len);
++		if (rc)
++			return rc;
++	}
++	rc = kwsock_call(sock, &req);
++	return rc > 0 ? -EIO : rc;
++}
++
++/* Retries and syscall restarts observe the original connection. The host
++ * serializes completion and consumption of the pending error. Serialize
++ * socket state transitions here, releasing the socket before any wait.
++ */
++static int kwsock_connect(struct socket *sock, struct sockaddr_unsized *addr,
++			  int len, int flags)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_CONNECT };
++	struct sock *sk = sock->sk;
++	long timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
++	int rc, pending = 0;
++
++	if (sock->type == SOCK_DGRAM)
++		return kwsock_dgram_connect(sock, addr, len);
++	rc = kwsock_address(&req.args.addr, addr, len);
++	if (rc)
++		return rc;
++	for (;;) {
++		lock_sock(sk);
++		if (sock->state == SS_CONNECTED) {
++			release_sock(sk);
++			return -EISCONN;
++		}
++		memset(&req.result, 0, sizeof(req.result));
++		rc = kwsock_call(sock, &req);
++		if (rc == -EINPROGRESS || rc == -EALREADY) {
++			if (!pending)
++				pending = rc;
++			sock->state = SS_CONNECTING;
++		} else {
++			sock->state = rc ? SS_UNCONNECTED : SS_CONNECTED;
++			release_sock(sk);
++			return rc > 0 ? -EIO : rc;
++		}
++		release_sock(sk);
++		rc = kwsock_wait(sk, UK_SOCKET_OUT, &timeo);
++		if (rc)
++			return rc == -EAGAIN ? pending : rc;
++	}
++}
++
++static int kwsock_shutdown(struct socket *sock, int how)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_SHUTDOWN,
++		.args.value = how,
++	};
++	struct sock *sk = sock->sk;
++	struct kwsock *kw = kw_sk(sk);
++	u32 extra;
++	int rc;
++
++	if (how < SHUT_RD || how > SHUT_RDWR)
++		return -EINVAL;
++	rc = kwsock_call(sock, &req);
++	if (rc)
++		return rc > 0 ? -EIO : rc;
++	spin_lock(&kw->lock);
++	WRITE_ONCE(sk->sk_shutdown, sk->sk_shutdown | (how + 1));
++	extra = kwsock_ready(sk) & ~kw->ready;
++	spin_unlock(&kw->lock);
++	/* The ring delivers host edges. Also wake for locally synthesized bits. */
++	kwsock_wake(sk, kwsock_poll_mask(extra));
++	return 0;
++}
++
++/* A host call uses one contiguous kernel buffer. Only streams may
++ * retry with a smaller allocation. Never hold the buffer across a wait.
++ */
++static void *kwsock_buffer(struct socket *sock, size_t *len)
++{
++	size_t size;
++	void *data;
++
++	if (sock->type != SOCK_STREAM)
++		return kmalloc(*len, GFP_KERNEL);
++	size = min_t(size_t, *len, KMALLOC_MAX_SIZE);
++	while (size > PAGE_SIZE) {
++		data = kmalloc(size, GFP_NOWAIT | __GFP_NOWARN);
++		if (data) {
++			*len = size;
++			return data;
++		}
++		size = rounddown_pow_of_two(size - 1);
++	}
++	*len = size;
++	return kmalloc(size, GFP_KERNEL);
++}
++
++/* Copy from a private iterator so a failed send consumes no user bytes. */
++static int kwsock_try_send(struct socket *sock, struct msghdr *msg, size_t len)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_SEND };
++	struct iov_iter iter = msg->msg_iter;
++	void *data = NULL;
++	int rc;
++
++	if (sock->type == SOCK_DGRAM && msg->msg_name) {
++		rc = kwsock_address(&req.args.addr, msg->msg_name, msg->msg_namelen);
++		if (rc)
++			return rc;
++	}
++
++	if (sock->type == SOCK_DGRAM)
++		req.args.flags = msg->msg_flags & MSG_MORE;
++	if (len) {
++		size_t copied;
++
++		data = kwsock_buffer(sock, &len);
++		if (!data)
++			return -ENOMEM;
++		copied = copy_from_iter(data, len, &iter);
++
++		if (!copied || (sock->type == SOCK_DGRAM && copied != len)) {
++			kfree(data);
++			return -EFAULT;
++		}
++		len = copied;
++		req.data_gpa = uk_ptr_to_gpa(data, len);
++		req.len = len;
++	}
++	rc = kwsock_call(sock, &req);
++	kfree(data);
++	if (rc < 0)
++		return rc;
++	if (rc > len || (sock->type == SOCK_DGRAM && rc != len))
++		return -EIO;
++	iov_iter_advance(&msg->msg_iter, rc);
++	return rc;
++}
++
++static int kwsock_try_recv(struct socket *sock, struct msghdr *msg,
++			  size_t len, int flags)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_RECV };
++	struct uk_socket_result *res = &req.result;
++	void *data = NULL;
++	int rc;
++
++	req.args.flags = flags & MSG_PEEK;
++	if (sock->type == SOCK_DGRAM)
++		len = min_t(size_t, len, UK_UDP_MAX_DATA);
++	if (len) {
++		data = kwsock_buffer(sock, &len);
++		if (!data)
++			return -ENOMEM;
++		req.data_gpa = uk_ptr_to_gpa(data, len);
++		req.len = len;
++	}
++	rc = kwsock_call(sock, &req);
++	if (rc < 0)
++		goto out;
++	if (sock->type == SOCK_STREAM) {
++		if (rc > len || res->copied != rc || res->packet_len != rc) {
++			rc = -EIO;
++		} else if (flags & MSG_TRUNC) {
++			iov_iter_advance(&msg->msg_iter, rc);
++		} else if (rc) {
++			rc = copy_to_iter(data, rc, &msg->msg_iter);
++			if (!rc)
++				rc = -EFAULT;
++		}
++		goto out;
++	}
++	if (res->packet_len > UK_UDP_MAX_DATA ||
++	    res->copied != min_t(size_t, res->packet_len, len) ||
++	    rc != res->copied) {
++		rc = -EIO;
++		goto out;
++	}
++	if (res->copied && copy_to_iter(data, res->copied, &msg->msg_iter) != res->copied) {
++		rc = -EFAULT;
++		goto out;
++	}
++	if (msg->msg_name) {
++		rc = kwsock_name(sock->sk, msg->msg_name, &res->addr);
++		if (rc < 0)
++			goto out;
++		msg->msg_namelen = rc;
++	}
++	if (res->packet_len > res->copied)
++		msg->msg_flags |= MSG_TRUNC;
++	rc = flags & MSG_TRUNC ? res->packet_len : res->copied;
++out:
++	kfree(data);
++	return rc;
++}
++
++static int kwsock_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
++{
++	struct sock *sk = sock->sk;
++	long timeo = sock_sndtimeo(sk, msg->msg_flags & MSG_DONTWAIT);
++	bool stream = sock->type == SOCK_STREAM;
++	int rc, done = 0;
++
++	if (msg->msg_controllen ||
++	    (msg->msg_flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_BATCH |
++				 MSG_MORE | MSG_SPLICE_PAGES)))
++		return -EOPNOTSUPP;
++	if (!stream && len > (sk->sk_family == AF_INET6 ? 65527 : 65507))
++		return -EMSGSIZE;
++	for (;;) {
++		rc = kwsock_try_send(sock, msg, len);
++		if (rc == -EAGAIN) {
++			rc = kwsock_wait(sk, UK_SOCKET_OUT, &timeo);
++			if (!rc)
++				continue;
++		}
++		if (rc <= 0)
++			break;
++		done += rc;
++		len -= rc;
++		if (!len || !stream || signal_pending(current))
++			break;
++		cond_resched();
++	}
++	if (!done && rc == -EPIPE && !(msg->msg_flags & MSG_NOSIGNAL))
++		send_sig(SIGPIPE, current, 0);
++	return done ?: rc;
++}
++
++static int kwsock_recvmsg(struct socket *sock, struct msghdr *msg,
++			  size_t len, int flags)
++{
++	struct sock *sk = sock->sk;
++	long timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
++	bool stream = sock->type == SOCK_STREAM;
++	int rc, done = 0;
++
++	if (flags & MSG_ERRQUEUE)
++		return -EAGAIN;
++	if (flags & ~(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL |
++		      MSG_CMSG_CLOEXEC | MSG_WAITFORONE))
++		return -EOPNOTSUPP;
++	if (stream)
++		msg->msg_namelen = 0;
++	for (;;) {
++		rc = kwsock_try_recv(sock, msg, len, flags);
++		if (rc == -EAGAIN) {
++			if (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)
++				return done;
++			rc = kwsock_wait(sk, UK_SOCKET_IN | UK_SOCKET_RDHUP, &timeo);
++			if (!rc)
++				continue;
++		}
++		if (!stream || rc <= 0)
++			break;
++		done += rc;
++		len -= rc;
++		/* A second peek would duplicate the same stream prefix. */
++		if (!len || !(flags & MSG_WAITALL) || (flags & MSG_PEEK) || signal_pending(current))
++			break;
++		cond_resched();
++	}
++	return done ?: rc;
++}
++
++static __poll_t kwsock_poll(struct file *file, struct socket *sock, poll_table *wait)
++{
++	sock_poll_wait(file, sock, wait);
++	return kwsock_poll_mask(kwsock_ready(sock->sk));
++}
++
++static bool kwsock_timeout(int level, int name)
++{
++	return level == SOL_SOCKET &&
++	       (name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ||
++		name == SO_SNDTIMEO_OLD || name == SO_SNDTIMEO_NEW);
++}
++
++/* Some resolvers require setsockopt to succeed before sending DNS.
++ * Accept optional error reporting locally. There is no MSG_ERRQUEUE
++ * on this backend, so getsockopt still reports it disabled.
++ */
++static bool kwsock_ignored_option(struct socket *sock, int level, int name)
++{
++	if (level == SOL_IP)
++		return name == IP_RECVERR || name == IP_RECVERR_RFC4884;
++	if (level == SOL_IPV6 && sock->sk->sk_family == AF_INET6)
++		return name == IPV6_RECVERR || name == IPV6_RECVERR_RFC4884;
++	return false;
++}
++
++static int kwsock_ignore_recverr(int level, int name, sockptr_t optval,
++				 unsigned int optlen)
++{
++	int value;
++
++	if (optlen >= sizeof(value)) {
++		if (copy_from_sockptr(&value, optval, sizeof(value)))
++			return -EFAULT;
++	} else {
++		unsigned char byte;
++
++		/* IPv4 also accepts a byte or an empty value (disable). */
++		if (level != SOL_IP)
++			return -EINVAL;
++		if (!optlen)
++			return 0;
++		if (copy_from_sockptr(&byte, optval, sizeof(byte)))
++			return -EFAULT;
++		value = byte;
++	}
++	if ((name == IP_RECVERR_RFC4884 || name == IPV6_RECVERR_RFC4884) &&
++	    value != 0 && value != 1)
++		return -EINVAL;
++	return 0;
++}
++
++/* Keep small options beside the request on the direct-mapped kernel
++ * stack. Only the synchronous callback can access this buffer. A zero
++ * length still reaches the provider, with no data GPA.
++ */
++static int kwsock_opt_bytes(struct socket *sock, struct uk_host_socket_req *req,
++			    sockptr_t optval, unsigned int len, sockptr_t *optlen)
++{
++	u8 small[64] __aligned(8) = {};
++	void *data = small;
++	int rc;
++
++	if (len > KMALLOC_MAX_SIZE)
++		return -ENOMEM;
++	if (len) {
++		if (len > sizeof(small))
++			data = kzalloc(len, GFP_KERNEL | __GFP_NOWARN);
++		if (!data)
++			return -ENOMEM;
++		if (!optlen && copy_from_sockptr(data, optval, len)) {
++			rc = -EFAULT;
++			goto out;
++		}
++		req->data_gpa = uk_ptr_to_gpa(data, len);
++		req->len = len;
++	}
++	rc = kwsock_call(sock, req);
++	if (rc < 0)
++		goto out;
++	if (rc || req->result.copied > (optlen ? len : 0)) {
++		rc = -EIO;
++		goto out;
++	}
++	if (optlen) {
++		len = req->result.copied;
++		if ((len && copy_to_sockptr(optval, data, len)) ||
++		    copy_to_sockptr(*optlen, &len, sizeof(len)))
++			rc = -EFAULT;
++	}
++out:
++	if (data != small)
++		kfree(data);
++	return rc;
++}
++
++static int kwsock_setsockopt(struct socket *sock, int level, int optname,
++			     sockptr_t optval, unsigned int optlen)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_SETOPT,
++		.args.protocol = level,
++		.args.option = optname,
++	};
++	int value;
++
++	if (kwsock_timeout(level, optname))
++		return sock_setsockopt(sock, level, optname, optval, optlen);
++	if (kwsock_ignored_option(sock, level, optname))
++		return kwsock_ignore_recverr(level, optname, optval, optlen);
++	if (level == SOL_SOCKET && optname == SO_RCVLOWAT) {
++		if (optlen < sizeof(value))
++			return -EINVAL;
++		if (copy_from_sockptr(&value, optval, sizeof(value)))
++			return -EFAULT;
++		return value == 1 ? 0 : -EOPNOTSUPP;
++	}
++	return kwsock_opt_bytes(sock, &req, optval, optlen, NULL);
++}
++
++int kwsock_getsockopt(struct socket *sock, int level, int optname,
++		      sockptr_t optval, sockptr_t optlen)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_GETOPT,
++		.args.protocol = level,
++		.args.option = optname,
++	};
++	int len, value = 0;
++
++	if (kwsock_timeout(level, optname) ||
++	    (level == SOL_SOCKET && (optname == SO_TYPE || optname == SO_DOMAIN ||
++				     optname == SO_ACCEPTCONN || optname == SO_RCVLOWAT)))
++		return sk_getsockopt(sock->sk, level, optname, optval, optlen);
++	if (copy_from_sockptr(&len, optlen, sizeof(len)))
++		return -EFAULT;
++	if (len < 0)
++		return -EINVAL;
++	if (level == SOL_SOCKET && optname == SO_PROTOCOL)
++		value = kw_sk(sock->sk)->protocol;
++	else if (!kwsock_ignored_option(sock, level, optname))
++		return kwsock_opt_bytes(sock, &req, optval, len, &optlen);
++
++	len = min_t(int, len, sizeof(value));
++	if (copy_to_sockptr(optval, &value, len) ||
++	    copy_to_sockptr(optlen, &len, sizeof(len)))
++		return -EFAULT;
++	return 0;
++}
++
++static int kwsock_listen(struct socket *sock, int backlog)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_LISTEN,
++		.args.value = backlog,
++	};
++	struct sock *sk = sock->sk;
++	int rc = -EINVAL;
++
++	if (sock->type != SOCK_STREAM)
++		return -EOPNOTSUPP;
++	lock_sock(sk);
++	if (sock->state == SS_UNCONNECTED) {
++		rc = kwsock_call(sock, &req);
++		if (!rc)
++			WRITE_ONCE(sk->sk_state, TCP_LISTEN);
++	}
++	release_sock(sk);
++	return rc > 0 ? -EIO : rc;
++}
++
++static const struct proto_ops kwsock_ops;
++
++static int kwsock_alloc(struct net *net, struct socket *sock, int family,
++			int protocol)
++{
++	const struct proto_ops *ops = &kwsock_ops;
++	struct proto *prot = &kwsock_proto;
++	struct kwsock_close *close;
++	struct sock *sk;
++
++#if IS_ENABLED(CONFIG_IPV6)
++	if (family == AF_INET6) {
++		prot = &kwsock6_proto;
++		ops = &kwsock6_ops;
++	}
++#endif
++	close = kzalloc_obj(*close);
++	if (!close)
++		return -ENOMEM;
++	init_completion(&close->done);
++	refcount_set(&close->refs, 1);
++	sk = sk_alloc(net, family, GFP_KERNEL, prot, 0);
++	if (!sk) {
++		kfree(close);
++		return -ENOMEM;
++	}
++	sock_init_data(sock, sk);
++#if IS_ENABLED(CONFIG_IPV6)
++	if (family == AF_INET6)
++		inet_sk(sk)->pinet6 = &container_of(kw_sk(sk), struct kwsock6, kw)->inet6;
++#endif
++	kw_sk(sk)->close = close;
++	spin_lock_init(&kw_sk(sk)->lock);
++	/* Keep sk_protocol zero. Generic busy-poll, timestamp and diag code
++	 * uses it to infer tcp_sock or udp_sock layout from an INET socket.
++	 */
++	kw_sk(sk)->protocol = protocol;
++	set_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
++	sock->ops = ops;
++	return 0;
++}
++
++static int kwsock_attach(struct socket *sock, u64 token, int rc)
++{
++	kw_sk(sock->sk)->token = token;
++	if (!rc)
++		rc = token ? kwsock_arm(sock->sk) : -EIO;
++	if (rc)
++		kwsock_release(sock);
++	return rc > 0 ? -EIO : rc;
++}
++
++static int kwsock_accept(struct socket *sock, struct socket *child,
++			 struct proto_accept_arg *arg)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_ACCEPT };
++	struct sock *sk = sock->sk;
++	long timeo = sock_rcvtimeo(sk, arg->flags & O_NONBLOCK);
++	int rc;
++
++	if (sock->type != SOCK_STREAM)
++		return -EOPNOTSUPP;
++	if (READ_ONCE(sk->sk_state) != TCP_LISTEN)
++		return -EINVAL;
++	rc = kwsock_alloc(sock_net(sk), child, sk->sk_family, kw_sk(sk)->protocol);
++	if (rc)
++		return rc;
++
++	/* The snapshot describes the listener, even on success. Register
++	 * the new token separately before asking for the child's snapshot.
++	 */
++	for (;;) {
++		memset(&req.result, 0, sizeof(req.result));
++		rc = kwsock_call(sock, &req);
++		if (rc != -EAGAIN)
++			break;
++		rc = kwsock_wait(sk, UK_SOCKET_IN, &timeo);
++		if (rc)
++			break;
++	}
++	rc = kwsock_attach(child, req.result.token, rc);
++	if (rc)
++		return rc;
++	child->sk->sk_rcvtimeo = READ_ONCE(sk->sk_rcvtimeo);
++	child->sk->sk_sndtimeo = READ_ONCE(sk->sk_sndtimeo);
++	child->state = SS_CONNECTED;
++	return 0;
++}
++
++static const struct proto_ops kwsock_ops = {
++	.family		= PF_INET,
++	.owner		= THIS_MODULE,
++	.release	= kwsock_release,
++	.bind		= kwsock_bind,
++	.connect	= kwsock_connect,
++	.socketpair	= sock_no_socketpair,
++	.accept		= kwsock_accept,
++	.getname	= kwsock_getname,
++	.poll		= kwsock_poll,
++	.ioctl		= kwsock_ioctl,
++	.listen		= kwsock_listen,
++	.shutdown	= kwsock_shutdown,
++	.setsockopt	= kwsock_setsockopt,
++	.sendmsg	= kwsock_sendmsg,
++	.recvmsg	= kwsock_recvmsg,
++	.mmap		= sock_no_mmap,
++};
++
++bool kwsock_is_host(const struct proto_ops *ops)
++{
++#if IS_ENABLED(CONFIG_IPV6)
++	if (ops == &kwsock6_ops)
++		return true;
++#endif
++	return ops == &kwsock_ops;
++}
++
++int kwsock_create(struct net *net, struct socket *sock, int family, int protocol)
++{
++	struct uk_host_socket_req req = {
++		.op = UK_HOST_SOCKET_OP_CREATE,
++	};
++	int rc;
++
++	if (kwsock_status)
++		return kwsock_status;
++	if (family != AF_INET && !(IS_ENABLED(CONFIG_IPV6) && family == AF_INET6))
++		return -EAFNOSUPPORT;
++	if (!protocol)
++		protocol = sock->type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
++	rc = kwsock_alloc(net, sock, family, protocol);
++	if (rc)
++		return rc;
++
++	req.args.addr.family = family;
++	req.args.type = sock->type;
++	req.args.protocol = protocol;
++	rc = kwsock_start(&req);
++	return kwsock_attach(sock, req.result.token, rc);
++}
++
++int kwsock_available(void)
++{
++	return kwsock_status;
++}
++
++static int __init kwsock_init(void)
++{
++	struct uk_host_socket_req req = { .op = UK_HOST_SOCKET_OP_RING };
++
++	static_assert(WASM_IRQ_SOCK == UK_IRQ_SOCK);
++	if (!uk_host_socket_enabled())
++		return 0;
++	kwsock_status = proto_register(&kwsock_proto, 1);
++	if (kwsock_status)
++		return kwsock_status;
++#if IS_ENABLED(CONFIG_IPV6)
++	kwsock6_ops = kwsock_ops;
++	kwsock6_ops.family = PF_INET6;
++	kwsock_status = proto_register(&kwsock6_proto, 1);
++	if (kwsock_status) {
++		proto_unregister(&kwsock_proto);
++		return kwsock_status;
++	}
++#endif
++	kwsock_wq = alloc_workqueue("kwsock", WQ_UNBOUND, 0);
++	if (!kwsock_wq) {
++		kwsock_status = -ENOMEM;
++		goto unregister;
++	}
++	kwsock_status = request_irq(WASM_IRQ_SOCK, kwsock_irq, 0, "kwsock", NULL);
++	if (kwsock_status)
++		goto destroy;
++	kwsock_status = register_reboot_notifier(&kwsock_reboot_nb);
++	if (!kwsock_status) {
++		kwsock_ring.state.armed = 1;
++		req.len = sizeof(kwsock_ring);
++		req.data_gpa = uk_ptr_to_gpa(&kwsock_ring, req.len);
++		kwsock_status = uk_host_socket(&req);
++		if (!kwsock_status)
++			return 0;
++		unregister_reboot_notifier(&kwsock_reboot_nb);
++	}
++	free_irq(WASM_IRQ_SOCK, NULL);
++destroy:
++	destroy_workqueue(kwsock_wq);
++unregister:
++#if IS_ENABLED(CONFIG_IPV6)
++	proto_unregister(&kwsock6_proto);
++#endif
++	proto_unregister(&kwsock_proto);
++	return kwsock_status;
++}
++device_initcall(kwsock_init);
+diff --git a/net/kwsock.h b/net/kwsock.h
+new file mode 100644
+--- /dev/null
++++ b/net/kwsock.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef _NET_KWSOCK_H
++#define _NET_KWSOCK_H
++
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++#include <net/net_namespace.h>
++
++int kwsock_available(void);
++
++static inline bool kwsock_selected(struct net *net, int family, int type, int protocol)
++{
++	if (!READ_ONCE(net->kw_host_socket))
++		return false;
++	if (family != AF_INET && family != AF_INET6)
++		return false;
++	return (type == SOCK_STREAM && (!protocol || protocol == IPPROTO_TCP)) ||
++	       (type == SOCK_DGRAM && (!protocol || protocol == IPPROTO_UDP));
++}
++
++bool kwsock_is_host(const struct proto_ops *ops);
++int kwsock_create(struct net *net, struct socket *sock, int family, int protocol);
++int kwsock_getsockopt(struct socket *sock, int level, int optname,
++		      sockptr_t optval, sockptr_t optlen);
++#else
++static inline bool kwsock_selected(struct net *net, int family, int type, int protocol)
++{
++	return false;
++}
++#endif
++#endif
+diff --git a/net/socket.c b/net/socket.c
+--- a/net/socket.c
++++ b/net/socket.c
+@@ -99,6 +99,7 @@
+ #include <net/cls_cgroup.h>
+ 
+ #include <net/sock.h>
++#include "kwsock.h"
+ #include <linux/netfilter.h>
+ 
+ #include <linux/if_tun.h>
+@@ -1587,23 +1588,8 @@ int sock_wake_async(struct socket_wq *wq, int how, int band)
+ }
+ EXPORT_SYMBOL(sock_wake_async);
+ 
+-/**
+- *	__sock_create - creates a socket
+- *	@net: net namespace
+- *	@family: protocol family (AF_INET, ...)
+- *	@type: communication type (SOCK_STREAM, ...)
+- *	@protocol: protocol (0, ...)
+- *	@res: new socket
+- *	@kern: boolean for kernel space sockets
+- *
+- *	Creates a new socket and assigns it to @res, passing through LSM.
+- *	Returns 0 or an error. On failure @res is set to %NULL. @kern must
+- *	be set to true if the socket resides in kernel space.
+- *	This function internally uses GFP_KERNEL.
+- */
+-
+-int __sock_create(struct net *net, int family, int type, int protocol,
+-			 struct socket **res, int kern)
++static int sock_create_backend(struct net *net, int family, int type, int protocol,
++			       struct socket **res, int kern, bool host)
+ {
+ 	int err;
+ 	struct socket *sock;
+@@ -1673,7 +1659,12 @@ int __sock_create(struct net *net, int family, int type, int protocol,
+ 	/* Now protected by module ref count */
+ 	rcu_read_unlock();
+ 
+-	err = pf->create(net, sock, protocol, kern);
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++	if (host)
++		err = kwsock_create(net, sock, family, protocol);
++	else
++#endif
++		err = pf->create(net, sock, protocol, kern);
+ 	if (err < 0) {
+ 		/* ->create should release the allocated sock->sk object on error
+ 		 * and make sure sock->sk is set to NULL to avoid use-after-free
+@@ -1716,6 +1707,27 @@ int __sock_create(struct net *net, int family, int type, int protocol,
+ 	rcu_read_unlock();
+ 	goto out_sock_release;
+ }
++
++/**
++ *	__sock_create - creates a socket
++ *	@net: net namespace
++ *	@family: protocol family (AF_INET, ...)
++ *	@type: communication type (SOCK_STREAM, ...)
++ *	@protocol: protocol (0, ...)
++ *	@res: new socket
++ *	@kern: boolean for kernel space sockets
++ *
++ *	Creates a new socket and assigns it to @res, passing through LSM.
++ *	Returns 0 or an error. On failure @res is set to %NULL. @kern must
++ *	be set to true if the socket resides in kernel space.
++ *	This function internally uses GFP_KERNEL.
++ */
++
++int __sock_create(struct net *net, int family, int type, int protocol,
++		  struct socket **res, int kern)
++{
++	return sock_create_backend(net, family, type, protocol, res, kern, false);
++}
+ EXPORT_SYMBOL(__sock_create);
+ 
+ /**
+@@ -1755,6 +1767,7 @@ EXPORT_SYMBOL(sock_create_kern);
+ 
+ static struct socket *__sys_socket_create(int family, int type, int protocol)
+ {
++	struct net *net = current->nsproxy->net_ns;
+ 	struct socket *sock;
+ 	int retval;
+ 
+@@ -1768,7 +1781,8 @@ static struct socket *__sys_socket_create(int family, int type, int protocol)
+ 		return ERR_PTR(-EINVAL);
+ 	type &= SOCK_TYPE_MASK;
+ 
+-	retval = sock_create(family, type, protocol, &sock);
++	retval = sock_create_backend(net, family, type, protocol, &sock, 0,
++				     kwsock_selected(net, family, type, protocol));
+ 	if (retval < 0)
+ 		return ERR_PTR(retval);
+ 
+@@ -2480,6 +2494,11 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
+ 		copy_from_sockptr(&max_optlen, optlen, sizeof(int));
+ 
+ 	ops = READ_ONCE(sock->ops);
++#if defined(CONFIG_KW_NATIVE) && defined(CONFIG_INET)
++	if (kwsock_is_host(ops)) {
++		err = kwsock_getsockopt(sock, level, optname, optval, optlen);
++	} else
++#endif
+ 	if (level == SOL_SOCKET) {
+ 		err = sk_getsockopt(sock->sk, level, optname, optval, optlen);
+ 	} else if (ops->getsockopt_iter) {

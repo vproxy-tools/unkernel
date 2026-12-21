@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 20 Dec 2026 01:30:51 +0800
+Subject: [PATCH] wasm: negotiate native host socket requests at boot
+
+Advertise the socket protocol only when INET is built. Require the
+runtime to opt in for this VM before yielding on the calling CPU.
+---
+ arch/wasm/include/asm/native.h |  3 +++
+ arch/wasm/kernel/native.c      | 15 +++++++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -8,6 +8,9 @@
+ 
+ struct task_struct;
+ struct uk_yield_req;
++struct uk_host_socket_req;
++bool uk_host_socket_enabled(void);
++s64 uk_host_socket(struct uk_host_socket_req *req);
+ void uk_prepare_stack(struct task_struct *task);
+ void uk_check_stack(struct task_struct *task);
+ s64 uk_host_device(struct uk_yield_req *req);
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -39,6 +39,7 @@ static const struct {
+ #else
+ 		UK_ARCH_X86_64,
+ #endif
++		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
+ 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
+ 		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
+ 		(UK_BASE_ALIGN < THREAD_SIZE ? UK_IMG_FLAG_REL_STACK : 0),
+@@ -107,6 +108,20 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
+ 	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
+ }
+ 
++bool uk_host_socket_enabled(void)
++{
++	return IS_ENABLED(CONFIG_INET) && (boot.flags & UK_BOOT_FLAG_HOST_SOCKET);
++}
++
++s64 uk_host_socket(struct uk_host_socket_req *req)
++{
++	if (!uk_host_socket_enabled())
++		return -EOPNOTSUPP;
++	req->size = sizeof(*req);
++	return host3(UK_YIELD_HOST_SOCKET, uk_ptr_to_gpa(req, sizeof(*req)),
++		     sizeof(*req), 0);
++}
++
+ static inline s64 host(u32 kind, u64 a0, u64 a1)
+ {
+ 	return host3(kind, a0, a1, 0);

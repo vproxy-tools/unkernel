@@ -4,7 +4,7 @@ Date: Thu, 17 Dec 2026 19:04:54 +0000
 Subject: [PATCH] wasm: support native AArch64 UP and SMP kernels
 
 ---
- arch/wasm/Kconfig                |  3 +-
+ arch/wasm/Kconfig                |  4 +-
  arch/wasm/Makefile               |  6 ++-
  arch/wasm/include/asm/current.h  |  8 ++-
  arch/wasm/include/asm/irqflags.h |  8 ++-
@@ -14,17 +14,18 @@ Subject: [PATCH] wasm: support native AArch64 UP and SMP kernels
  arch/wasm/kernel/native.lds.h    |  4 +-
  arch/wasm/kernel/switch-arm64.S  | 83 ++++++++++++++++++++++++++++++++
  scripts/Makefile.clang           |  2 +-
- 10 files changed, 173 insertions(+), 12 deletions(-)
+ 10 files changed, 174 insertions(+), 12 deletions(-)
  create mode 100644 arch/wasm/kernel/switch-arm64.S
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -56,7 +56,8 @@ config MMU
+@@ -56,7 +56,9 @@ config MMU
  
  # KW_NATIVE also selects the compiler target before Kconfig runs.
  config KW_NATIVE
 -	def_bool "$(KW_NATIVE)" = "x86_64"
++	select XXHASH
 +	imply PAGE_REPORTING
 +	def_bool "$(KW_NATIVE)" = "x86_64" || "$(KW_NATIVE)" = "aarch64"
  

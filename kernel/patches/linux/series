@@ -43,3 +43,6 @@ wasm-add-a-native-x86-64-UP-kernel-with-an-arm64-con.patch
 wasm-wire-native-device-imports-and-GPA-translation-.patch
 wasm-add-native-x86-64-SMP-support.patch
 wasm-support-native-AArch64-UP-and-SMP-kernels.patch
+wasm-negotiate-native-host-socket-requests-at-boot.patch
+wasm-route-user-INET-sockets-in-marked-network-names.patch
+wasm-mount-native-file-exports-with-kwfilefs.patch

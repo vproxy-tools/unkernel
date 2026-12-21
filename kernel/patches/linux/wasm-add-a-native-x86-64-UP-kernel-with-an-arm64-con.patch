@@ -30,8 +30,9 @@ Build an external ELF PIE when KW_NATIVE=x86_64 is set. Switch tasks on private 
  arch/wasm/mm/fault.c                      |   2 +-
  arch/wasm/mm/init.c                       |   7 +
  arch/wasm/mm/tlb.c                        |   4 +-
+ include/uapi/linux/eventpoll.h            |   5 +-
  scripts/Makefile.clang                    |   2 +-
- 25 files changed, 494 insertions(+), 15 deletions(-)
+ 26 files changed, 498 insertions(+), 16 deletions(-)
  create mode 100644 arch/wasm/configs/kw_native_min_defconfig
  create mode 100644 arch/wasm/include/asm/native.h
  create mode 100644 arch/wasm/kernel/native.c
@@ -865,6 +866,21 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
  	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
  	kw_set_pgd(cpu, __pa(swapper_pg_dir));
  	kw_loaded_mm = &init_mm;
+diff --git a/include/uapi/linux/eventpoll.h b/include/uapi/linux/eventpoll.h
+--- a/include/uapi/linux/eventpoll.h
++++ b/include/uapi/linux/eventpoll.h
+@@ -74,7 +74,10 @@
+  *
+  * UML/x86_64 needs the same packing as x86_64
+  */
+-#ifdef __x86_64__
++/* Native wasm uses the arm64 userspace layout on x86-64 hosts. */
++#if defined(__KERNEL__) && defined(CONFIG_KW_NATIVE)
++#define EPOLL_PACKED
++#elif defined(__x86_64__)
+ #define EPOLL_PACKED __attribute__((packed))
+ #else
+ #define EPOLL_PACKED
 diff --git a/scripts/Makefile.clang b/scripts/Makefile.clang
 --- a/scripts/Makefile.clang
 +++ b/scripts/Makefile.clang
