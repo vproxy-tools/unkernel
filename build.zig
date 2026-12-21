@@ -81,7 +81,8 @@ pub fn build(b: *std.Build) void {
         .cpu_features_add = if (arm) std.Target.aarch64.featureSet(&.{.reserve_x18}) else .empty,
     });
     const kernel_opts = kwOptions(b, stats, false, jit_threshold, jit_grow, jit_chain_grow_shift, false, 0, 1, atomics);
-    const kernel_mod = kwemuModule(b, kernel, lib_optimize, kwHeader(b, kernel, lib_optimize), kernel_opts, !atomics);
+    // Even a UP guest shares its IRQ word with native host threads.
+    const kernel_mod = kwemuModule(b, kernel, lib_optimize, kwHeader(b, kernel, lib_optimize), kernel_opts, false);
     kernel_mod.pic = true;
     kernel_mod.red_zone = false;
     const kernel_lib = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kernel_mod });

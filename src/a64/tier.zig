@@ -176,11 +176,10 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &code_epoch.v).*;
 }
 
-/// Poll `*irq_pending`: on native SMP use an acquire load so cross-thread
-/// writes from another CPU or the host have defined atomic ordering.
+/// Host threads can raise IRQs on native UP as well as SMP.
 pub inline fn irqPending(irq: ?*const volatile u32) bool {
     const p = irq orelse return false;
-    if (comptime c.smp and !builtin.cpu.arch.isWasm()) {
+    if (comptime !builtin.cpu.arch.isWasm()) {
         return @atomicLoad(u32, @constCast(@volatileCast(p)), .acquire) != 0;
     }
     return p.* != 0;
