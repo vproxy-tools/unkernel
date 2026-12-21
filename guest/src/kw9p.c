@@ -35,11 +35,13 @@
 #define KW9P_PORT 564
 #define KW9P_OPTIONS "cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072"
 
+static const char *tool = "kw9p";
+
 static int fail(const char *what, const char *arg)
 {
 	int e = errno;
 
-	fprintf(stderr, "kw9p: %s%s%s: %s (errno %d)\n", what, arg ? " " : "", arg ? arg : "", strerror(e), e);
+	fprintf(stderr, "%s: %s%s%s: %s (errno %d)\n", tool, what, arg ? " " : "", arg ? arg : "", strerror(e), e);
 	return 1;
 }
 
@@ -76,10 +78,13 @@ int main(int argc, char **argv)
 	unsigned long flags = 0;
 	struct stat st, pst;
 	int s;
+	int direct = argc && !strcmp(argv[0], "kwfilefs");
 
+	if (direct)
+		tool = "kwfilefs";
 	if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "ro")) || !*argv[1] ||
 	    strchr(argv[1], ',') || strlen(argv[1]) > 64 || argv[2][0] != '/' || strlen(argv[2]) >= sizeof(path) - 4) {
-		fprintf(stderr, "usage: kwbox 9p NAME MOUNTPOINT [ro]\n");
+		fprintf(stderr, "usage: kwbox %s MOUNTPOINT [ro]\n", direct ? "syscall-mount ID" : "9p NAME");
 		return 2;
 	}
 	name = argv[1];
@@ -96,6 +101,15 @@ int main(int argc, char **argv)
 	if (st.st_dev != pst.st_dev || st.st_ino == pst.st_ino) {
 		errno = EBUSY;
 		return fail("already a mount point:", dir);
+	}
+
+	if (direct) {
+		if (strspn(name, "0123456789") != strlen(name))
+			return 2;
+		snprintf(source, sizeof(source), "kwfile:%s", name);
+		if (mount(source, dir, "kwfilefs", flags, NULL))
+			return fail("mount", dir);
+		return 0;
 	}
 
 	s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
