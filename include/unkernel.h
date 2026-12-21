@@ -27,6 +27,7 @@ extern "C" {
 #define UK_PUBLIC_ABI_VERSION 1U
 
 typedef struct uk_vm uk_vm_t;
+typedef struct uk_syscall_table uk_syscall_table_t;
 
 typedef enum uk_exit_kind {
     UK_EXIT_IDLE  = 1, /* Guest kernel idle; timeout_ns is next timer (-1 = infinite) */
@@ -84,6 +85,8 @@ typedef struct uk_config {
 #define UK_CFG_FLAG_FORCE_HIGH_ARENA (1U << 0) /* Require arena_base > 4 GiB (test/audit) */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
+UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,
+                                        char *err_buf, uint64_t err_cap);
 UK_API void     uk_request_stop(uk_vm_t *vm);
 UK_API void     uk_destroy(uk_vm_t *vm);
 

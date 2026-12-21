@@ -30,6 +30,37 @@
 #define UK_SEC_CON_MAX_BYTES   (512U * 1024U)
 #define UK_SEC_PANIC_MAX_BYTES (64U * 1024U)
 
+/* A driver can notify another VM, whose callback can stop the first. */
+struct vm_notification {
+    uk_vm_t *vm;
+    struct vm_notification *prev;
+};
+static _Thread_local struct vm_notification *notifying;
+static _Thread_local uk_vcpu_t *secondary;
+
+static int notifying_here(uk_vm_t *vm)
+{
+    for (struct vm_notification *n = notifying; n; n = n->prev)
+        if (n->vm == vm)
+            return 1;
+    return 0;
+}
+
+static void vm_notify(uk_vm_t *vm)
+{
+    if (vm->ops.notify && !notifying_here(vm)) {
+        int tracked = vm->syscalls != NULL;
+        if (tracked && !vm_begin_notify(vm))
+            return;
+        struct vm_notification frame = { vm, notifying };
+        notifying = &frame;
+        vm->ops.notify(vm->ops.user_data);
+        notifying = frame.prev;
+        if (tracked)
+            vm_end_notify(vm);
+    }
+}
+
 #ifdef _WIN32
 static LARGE_INTEGER g_qpc_freq;
 static INIT_ONCE     g_qpc_once = INIT_ONCE_STATIC_INIT;
@@ -180,7 +211,7 @@ static int validate_read_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
     return a && gpa >= 65536 && gpa <= a->size && len <= a->size - gpa;
 }
 
-static int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
+int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len)
 {
     if (!a || gpa < a->rw_start || gpa > a->size || len > a->size - gpa)
         return 0;
@@ -220,6 +251,10 @@ static void vm_kick_secondaries(uk_vm_t *vm)
 
     for (uint32_t i = 1; i < UK_MAX_CPUS; i++) {
         uk_vcpu_t *vc = &vm->vcpus[i];
+        /* A concurrent CPU_START publishes the slot only after filling
+         * its IRQ address and creating the thread. */
+        if (!uk_a_load_i32(&vc->thread_active))
+            continue;
         uint64_t gpa = vc->irq_word_gpa;
         if (gpa && validate_rw_range(a, gpa, sizeof(uint32_t))) {
             void *word = a->base + gpa;
@@ -235,34 +270,40 @@ static void vm_kick_secondaries(uk_vm_t *vm)
     void *wa0 = uk_a_load_ptr(&vm->vcpus[0].wait_addr);
     if (wa0)
         uk_futex_wake_all(wa0);
-    if (vm->host_irqs_gpa && validate_rw_range(a, vm->host_irqs_gpa, sizeof(uint32_t))) {
-        uk_futex_wake_all(a->base + vm->host_irqs_gpa);
-    }
+    uint64_t irq = uk_irq_word_offset(vm);
+    if (irq)
+        uk_futex_wake_all(a->base + irq);
 }
 
-/* Stop and join every secondary CPU thread (idempotent, must not be called from a secondary). */
+/* A secondary that inherited final release from its own callback only
+ * enters here at thread exit, after leaving its last guest operation. */
 static void vm_stop_secondaries(uk_vm_t *vm)
 {
     uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
 
     for (uint32_t i = 1; i < UK_MAX_CPUS; i++) {
-        if (uk_a_xchg_i32(&vm->vcpus[i].thread_active, 0) != 0) {
+        if (uk_a_load_i32(&vm->vcpus[i].thread_active)) {
             /* Re-kick in case a thread entered futex wait right before stop_requested */
             vm_kick_secondaries(vm);
 #ifdef _WIN32
             HANDLE h = vm->vcpus[i].thread;
             vm->vcpus[i].thread = NULL;
             if (h) {
-                WaitForSingleObject(h, INFINITE);
+                if (secondary != &vm->vcpus[i])
+                    WaitForSingleObject(h, INFINITE);
                 CloseHandle(h);
             }
 #else
-            pthread_join(vm->vcpus[i].thread, NULL);
+            if (secondary == &vm->vcpus[i])
+                pthread_detach(pthread_self());
+            else
+                pthread_join(vm->vcpus[i].thread, NULL);
 #ifdef UK_IOS
             uk_a_dec_i32(&vm->arena->vcpus);
 #endif
 #endif
+            uk_a_xchg_i32(&vm->vcpus[i].thread_active, 0);
         }
     }
 }
@@ -410,8 +451,8 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
         return -14; /* -EFAULT */
 
     uk_futex_wake_all(a->base + word_gpa);
-    if (word_gpa == vm->host_irqs_gpa && vm->ops.notify)
-        vm->ops.notify(vm->ops.user_data);
+    if (word_gpa == uk_irq_word_offset(vm))
+        vm_notify(vm);
     return 0;
 }
 
@@ -420,14 +461,14 @@ static void sec_signal_halt(uk_vm_t *vm, int32_t code)
     int64_t state = (1LL << 32) | (int64_t)(uint32_t)code;
     uk_a_cas_i64(&vm->sec_halt_state, 0, state);
     uk_a_xchg_i32(&vm->stop_requested, 1);
-    if (vm->host_irqs_gpa && validate_rw_range(vm->arena, vm->host_irqs_gpa, sizeof(uint32_t))) {
-        void *w0 = vm->arena->base + vm->host_irqs_gpa;
+    uint64_t irq = uk_irq_word_offset(vm);
+    if (irq) {
+        void *w0 = vm->arena->base + irq;
         uk_a_or_u32(w0, UK_KW_IPI_STOP_BIT);
         uk_futex_wake_all(w0);
     }
     vm_kick_secondaries(vm);
-    if (vm->ops.notify)
-        vm->ops.notify(vm->ops.user_data);
+    vm_notify(vm);
 }
 
 static void secondary_cpu_run(uk_vcpu_t *vc)
@@ -435,6 +476,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
     uk_vm_t *vm = vc->vm;
     uk_arena_t *a = vm->arena;
 
+    secondary = vc;
     for (;;) {
         if (uk_a_load_i32(&vm->stop_requested) != 0)
             break;
@@ -450,6 +492,10 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)vc->ctx.active_req;
 
         switch (req->kind) {
+        case UK_YIELD_HOST_SOCKET:
+        case UK_YIELD_HOST_FILE:
+            vm_handle_syscall(vm, vc, req);
+            continue;
 #ifdef UK_IOS
         case UK_YIELD_REPORT_FREE:
             handle_report(vm, vc, req);
@@ -482,8 +528,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
             if (len > 0 && validate_rw_range(a, gpa, len)) {
                 sec_io_append(vm, &vm->sec_con_buf, &vm->sec_con_len, &vm->sec_con_cap,
                               UK_SEC_CON_MAX_BYTES, a->base + gpa, (size_t)len);
-                if (vm->ops.notify)
-                    vm->ops.notify(vm->ops.user_data);
+                vm_notify(vm);
             }
             req->basic.ret = (int64_t)len;
             vc->ctx.yield_ret = (int64_t)len;
@@ -496,8 +541,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
             if (len > 0 && validate_rw_range(a, gpa, len)) {
                 sec_io_append(vm, &vm->sec_panic_buf, &vm->sec_panic_len, &vm->sec_panic_cap,
                               UK_SEC_PANIC_MAX_BYTES, a->base + gpa, (size_t)len);
-                if (vm->ops.notify)
-                    vm->ops.notify(vm->ops.user_data);
+                vm_notify(vm);
             }
             req->basic.ret = 0;
             vc->ctx.yield_ret = 0;
@@ -537,6 +581,9 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
 
 done:
     uk_a_xchg_i32(&vc->running, 0);
+    if (vc->release_on_exit)
+        vm_release(vm);
+    secondary = NULL;
 }
 
 #ifdef _WIN32
@@ -580,7 +627,7 @@ static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
     if (uk_a_load_i32(&vc->thread_active) != 0)
         return -16; /* -EBUSY */
 
-    memset(vc, 0, sizeof(*vc));
+    memset(&vc->ctx, 0, sizeof(vc->ctx));
     vc->vm               = vm;
     vc->cpu_id           = arg.cpu;
     vc->irq_word_gpa     = arg.irq_word_gpa;
@@ -616,7 +663,11 @@ static int64_t vm_handle_cpu_start(uk_vm_t *vm, const struct uk_yield_req *req)
 
 static void vm_finalize_free(uk_vm_t *vm)
 {
+    vm_close_notifications(vm);
+    vm_stop_syscalls(vm);
     vm_stop_secondaries(vm);
+    vm_detach_syscalls(vm);
+    vm_free_syscalls(vm);
     uk_mutex_destroy(&vm->sec_io_lock);
     free(vm->sec_con_buf);
     free(vm->sec_panic_buf);
@@ -631,7 +682,33 @@ static void vm_finalize_free(uk_vm_t *vm)
     uk_arena_unref(a);
 }
 
+void vm_release(uk_vm_t *vm)
+{
+    /* The resume owner can leave through IDLE concurrently with destroy.
+     * A secondary returning from notify may then hold the last reference.
+     * Never free its stack or join it in the middle of a guest operation. */
+    if (secondary && secondary->vm == vm && !secondary->release_on_exit) {
+        int32_t refs = uk_a_load_i32(&vm->refs);
+        while (refs > 1) {
+            int32_t prev = uk_a_cas_i32(&vm->refs, refs, refs - 1);
+            if (prev == refs)
+                return;
+            refs = prev;
+        }
+        secondary->release_on_exit = 1;
+        return;
+    }
+    if (uk_a_dec_i32(&vm->refs) == 0)
+        vm_finalize_free(vm);
+}
+
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap)
+{
+    return uk_create_with_syscalls(cfg, NULL, err_buf, err_cap);
+}
+
+UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,
+                                        char *err_buf, uint64_t err_cap)
 {
     if (!cfg) {
         uk_set_err(err_buf, err_cap, "cfg is NULL");
@@ -685,6 +762,12 @@ UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_ca
     vm->vcpus[0].ctx.boot_info_va = loaded.boot_info_va;
     vm->vcpus[0].ctx.kernel_sp    = loaded.boot_stack_top_va;
     vm->vcpus[0].ctx.started      = 0;
+    vm->refs = 1;
+    if (table && vm_attach_syscalls(vm, table, (struct uk_boot_info *)(uintptr_t)loaded.boot_info_va,
+                                    err_buf, err_cap) != 0) {
+        vm_release(vm);
+        return NULL;
+    }
     vm->state                 = UK_STATE_IDLE;
     return vm;
 }
@@ -693,10 +776,13 @@ UK_API void uk_request_stop(uk_vm_t *vm)
 {
     if (!vm)
         return;
-    uk_a_xchg_i32(&vm->stop_requested, 1);
-    vm_kick_secondaries(vm);
-    if (vm->ops.notify)
-        vm->ops.notify(vm->ops.user_data);
+    uk_a_inc_i32(&vm->refs);
+    if (!uk_a_xchg_i32(&vm->stop_requested, 1)) {
+        vm_stop_syscalls(vm);
+        vm_kick_secondaries(vm);
+        vm_notify(vm);
+    }
+    vm_release(vm);
 }
 
 UK_API void uk_destroy(uk_vm_t *vm)
@@ -704,13 +790,24 @@ UK_API void uk_destroy(uk_vm_t *vm)
     if (!vm)
         return;
     uk_a_xchg_i32(&vm->stop_requested, 1);
+    vm_close_notifications(vm);
+    vm_stop_syscalls(vm);
     vm_kick_secondaries(vm);
 
     /* The resume owner stays RUNNING across callbacks. A single atomic
      * transition decides which side must join the vCPUs and release RAM. */
     int32_t prev = uk_a_xchg_i32(&vm->state, UK_STATE_DESTROYING);
-    if (prev == UK_STATE_IDLE || prev == UK_STATE_HALTED)
-        vm_finalize_free(vm);
+    if (prev == UK_STATE_IDLE || prev == UK_STATE_HALTED) {
+        if (secondary && secondary->vm == vm) {
+            secondary->release_on_exit = 1;
+            return;
+        }
+        if (vm->syscalls && !notifying_here(vm)) {
+            vm_stop_secondaries(vm);
+            vm_detach_syscalls(vm);
+        }
+        vm_release(vm);
+    }
 }
 
 UK_API uint8_t *uk_arena_retain(uk_vm_t *vm, uint64_t *out_size, uint64_t *out_rw_start)
@@ -783,7 +880,7 @@ UK_API void uk_arena_release_handle(void *arena_handle)
 
 UK_API uint64_t uk_irq_word_offset(uk_vm_t *vm)
 {
-    return vm ? vm->host_irqs_gpa : 0;
+    return vm ? (uint64_t)uk_a_load_i64(&vm->host_irqs_gpa) : 0;
 }
 
 UK_API const char *uk_linux_banner(uk_vm_t *vm)
@@ -799,14 +896,13 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask)
 {
     if (!vm || !vm->arena || irq_mask == 0)
         return;
-    if (vm->host_irqs_gpa >= vm->arena->rw_start &&
-        vm->host_irqs_gpa + sizeof(uint32_t) <= vm->arena->size) {
-        void *word = vm->arena->base + vm->host_irqs_gpa;
+    uint64_t irq = uk_irq_word_offset(vm);
+    if (irq) {
+        void *word = vm->arena->base + irq;
         uk_a_or_u32(word, irq_mask);
         uk_futex_wake_all(word);
     }
-    if (vm->ops.notify)
-        vm->ops.notify(vm->ops.user_data);
+    vm_notify(vm);
 }
 
 UK_API uint16_t uk_atomic_load_u16(uk_vm_t *vm, uint64_t gpa)
@@ -916,20 +1012,30 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)cpu0->ctx.active_req;
 
         switch (req->kind) {
+        case UK_YIELD_HOST_SOCKET:
+        case UK_YIELD_HOST_FILE:
+            vm_handle_syscall(vm, cpu0, req);
+            continue;
         case UK_YIELD_REGISTER: {
             uint64_t reg_gpa = req->basic.a0;
             if (validate_rw_range(a, reg_gpa, sizeof(struct uk_kernel_reg))) {
-                const struct uk_kernel_reg *kr = (const struct uk_kernel_reg *)(a->base + reg_gpa);
-                vm->host_irqs_gpa      = kr->host_irqs_gpa;
-                vm->linux_banner_gpa   = kr->linux_banner_gpa;
-                vm->prof_gpa           = kr->prof_gpa;
-                vm->secondary_entry_va = kr->secondary_entry_va;
-                cpu0->irq_word_gpa     = kr->host_irqs_gpa;
+                struct uk_kernel_reg kr;
+                memcpy(&kr, a->base + reg_gpa, sizeof(kr));
+                if ((kr.host_irqs_gpa & 3) || !validate_rw_range(a, kr.host_irqs_gpa, 4) ||
+                    uk_irq_word_offset(vm)) {
+                    req->basic.ret = cpu0->ctx.yield_ret = -14;
+                    continue;
+                }
+                vm->linux_banner_gpa   = kr.linux_banner_gpa;
+                vm->prof_gpa           = kr.prof_gpa;
+                vm->secondary_entry_va = kr.secondary_entry_va;
+                cpu0->irq_word_gpa     = kr.host_irqs_gpa;
                 if (req->basic.a1 && req->basic.a2 &&
                     validate_rw_range(a, req->basic.a1, req->basic.a2)) {
                     vm->host_stage_gpa  = req->basic.a1;
                     vm->host_stage_size = req->basic.a2;
                 }
+                uk_a_cas_i64(&vm->host_irqs_gpa, 0, (int64_t)kr.host_irqs_gpa);
                 req->basic.ret = 0;
                 cpu0->ctx.yield_ret = 0;
             } else {
@@ -1069,12 +1175,11 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             continue;
         }
 
-        case UK_YIELD_IDLE:
+        case UK_YIELD_IDLE: {
             vm_flush_sec_io(vm);
             /* Fast re-entry if a secondary CPU or host set an IRQ bit right before idle */
-            if (vm->nr_cpus > 1U &&
-                vm->host_irqs_gpa && validate_rw_range(a, vm->host_irqs_gpa, sizeof(uint32_t)) &&
-                uk_a_load_acq_u32(a->base + vm->host_irqs_gpa) != 0) {
+            uint64_t irq = uk_irq_word_offset(vm);
+            if (irq && uk_a_load_acq_u32(a->base + irq) != 0) {
                 req->basic.ret = 0;
                 cpu0->ctx.yield_ret = 0;
                 continue;
@@ -1085,6 +1190,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             req->basic.ret = 0;
             cpu0->ctx.yield_ret = 0;
             goto leave;
+        }
 
         case UK_YIELD_SLICE:
             vm_flush_sec_io(vm);
@@ -1114,9 +1220,19 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
     }
 
 leave:
+#ifdef UK_IOS
+    if (uk_a_load_i32(&a->mapping_lost)) {
+        halted = cpu0_halted = 1;
+        out.kind = UK_EXIT_ERROR;
+        out.exit_code = -14;
+    }
+#endif
     if (halted) {
+        vm_close_notifications(vm);
+        vm_stop_syscalls(vm);
         vm_stop_secondaries(vm);
         vm_flush_sec_io(vm);
+        vm_detach_syscalls(vm);
         if (!cpu0_halted) {
             int64_t sh = uk_a_load_i64(&vm->sec_halt_state);
             if (sh != 0) {
@@ -1126,15 +1242,9 @@ leave:
             }
         }
     }
-#ifdef UK_IOS
-    if (uk_a_load_i32(&a->mapping_lost)) {
-        out.kind = UK_EXIT_ERROR;
-        out.exit_code = -14;
-    }
-#endif
     if (uk_a_cas_i32(&vm->state, UK_STATE_RUNNING,
                      halted ? UK_STATE_HALTED : UK_STATE_IDLE) == UK_STATE_DESTROYING)
-        vm_finalize_free(vm);
+        vm_release(vm);
     return out;
 }
 

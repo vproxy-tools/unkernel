@@ -45,6 +45,7 @@ add_library(libunkernel SHARED
     memory/elf_loader.c
     runtime/veh.c
     runtime/vm.c
+    runtime/syscall.c
     ${UK_ARCH_SRC}
 )
 

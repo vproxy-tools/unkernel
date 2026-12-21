@@ -10,6 +10,7 @@
 #pragma once
 
 #include "uk_device_req.h"
+#include "uk_syscall_types.h"
 
 #define UK_RUNTIME_ABI_VERSION 2U
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
@@ -23,8 +24,41 @@
 
 #define UK_IMG_FLAG_REL_STACK  (1U << 2)
 #define UK_IMG_FLAG_PAGE_REPORTING (1U << 3)
+#define UK_IMG_FLAG_HOST_SOCKET    (1U << 6)
+#define UK_IMG_FLAG_HOST_FILE      (1U << 7)
 
 #define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)
+#define UK_BOOT_FLAG_HOST_SOCKET    (1U << 1)
+#define UK_BOOT_FLAG_HOST_FILE      (1U << 2)
+#define UK_BOOT_FLAG_WIDE_INO       (1U << 3)
+
+struct uk_host_socket_req {
+    uint32_t size, op, reserved;
+    uint64_t token, data_gpa, len;
+    struct uk_socket_args args;
+    struct uk_socket_result result;
+};
+UK_STATIC_ASSERT(sizeof(struct uk_host_socket_req) == 152, "socket request ABI");
+UK_STATIC_ASSERT(offsetof(struct uk_host_socket_req, result) == 88, "socket output offset");
+
+enum uk_host_file_action {
+    UK_FILE_SUBMIT = 1, UK_FILE_RING, UK_FILE_CANCEL
+};
+
+struct uk_host_file_target {
+    uint32_t target_kind;
+    uint64_t token, dir_token, path_gpa, path_len;
+};
+
+struct uk_host_file_req {
+    uint32_t size, action, op;
+    uint64_t request_id;
+    struct uk_host_file_target target[2];
+    uint64_t offset, data_gpa, len;
+    uint32_t flags, mode, uid, gid;
+};
+UK_STATIC_ASSERT(sizeof(struct uk_host_file_req) == 144, "file request ABI");
+
 #define UK_REPORT_MAX 32U
 
 struct uk_free_range {
@@ -61,6 +95,8 @@ enum uk_yield_kind {
     UK_YIELD_FUTEX_WAIT = 14, /* M5 SMP */
     UK_YIELD_FUTEX_WAKE = 15, /* M5 SMP */
     UK_YIELD_REPORT_FREE = 16, /* a0: uk_free_range[] GPA, a1: count, synchronous */
+    UK_YIELD_HOST_SOCKET = 17, /* a0: request GPA, a1: size, a2: zero */
+    UK_YIELD_HOST_FILE   = 18,
 };
 
 struct uk_kernel_reg {

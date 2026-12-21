@@ -211,7 +211,7 @@ typedef struct uk_vcpu {
     uk_vcpu_ctx_t    ctx;          /* MUST be offset 0 (aliased as uk_vcpu_ctx_t*) */
     struct uk_vm    *vm;
     uint32_t         cpu_id;
-    uint32_t         _pad;
+    uint32_t         release_on_exit; /* only the secondary itself accesses this */
     uint64_t         irq_word_gpa;
     uk_thread_t      thread;
     uk_atomic_i32_t  thread_active;
@@ -230,6 +230,8 @@ typedef enum uk_vm_state {
 
 struct uk_vm {
     uk_arena_t      *arena;
+    struct uk_syscalls *syscalls;
+    uk_atomic_i32_t  refs; /* destroy/resume owner plus active external callbacks */
     uk_vcpu_t        vcpus[UK_MAX_CPUS];
     uint32_t         nr_cpus;
     uint32_t         image_flags;
@@ -237,7 +239,7 @@ struct uk_vm {
     uk_atomic_i32_t  state;
     uk_atomic_i32_t  stop_requested;
     uk_atomic_i64_t  sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
-    uint64_t         host_irqs_gpa;
+    uk_atomic_i64_t  host_irqs_gpa;
     uint64_t         linux_banner_gpa;
     uint64_t         prof_gpa;
     uint64_t         secondary_entry_va;
@@ -255,7 +257,19 @@ struct uk_vm {
     size_t           sec_panic_cap;
 };
 
-/* Error formatting helper */
+/* Runtime ownership and syscall dispatch. */
+void vm_release(uk_vm_t *vm);
+int vm_begin_notify(uk_vm_t *vm);
+void vm_end_notify(uk_vm_t *vm);
+void vm_close_notifications(uk_vm_t *vm);
+int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_boot_info *boot,
+                       char *err, uint64_t cap);
+void vm_stop_syscalls(uk_vm_t *vm);
+void vm_detach_syscalls(uk_vm_t *vm);
+void vm_free_syscalls(uk_vm_t *vm);
+void vm_handle_syscall(uk_vm_t *vm, uk_vcpu_t *cpu, struct uk_yield_req *req);
+int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len);
+
 void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...);
 
 /* Arena helpers (native/memory/arena.c) */
