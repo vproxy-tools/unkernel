@@ -21,7 +21,8 @@ listen = lib.uk_host_socket_listen
 accept = lib.uk_host_socket_accept
 shutdown = lib.uk_host_socket_shutdown
 getopt = lib.uk_host_socket_getopt
-for fn in (connect, listen, accept, shutdown, getopt):
+setopt = lib.uk_host_socket_setopt
+for fn in (connect, listen, accept, shutdown, getopt, setopt):
     fn.argtypes, fn.restype = [ptr, c.POINTER(Request)], c.c_int64
 
 
@@ -106,6 +107,39 @@ def established(vm, server):
     assert lib.uk_host_socket_recv(vm.ctx, request(10, vm.token)) == 0
     assert lib.uk_host_socket_send(vm.ctx, request(9, vm.token)) == 0
     return peer
+
+
+def bulk_write():
+    # Non-repeating chunk boundaries expose duplicate or skipped prefixes
+    # when a nonblocking write only accepts part of the supplied buffer.
+    data = bytes(range(251)) * 4096
+    buf = c.create_string_buffer(data)
+    with client() as (vm, server):
+        with established(vm, server) as peer:
+            pos = 0
+            for size, nodelay in ((65535, 0), (65536, 1), (131072, 0), (524289, 0)):
+                val = c.c_int(nodelay)
+                opt = dict(protocol=6, option=1, length=c.sizeof(val))
+                req = request(13, vm.token, input=c.addressof(val), **opt)
+                assert setopt(vm.ctx, req) == 0
+                end = pos + size
+                while pos < end:
+                    req = request(9, vm.token, input=c.addressof(buf) + pos, length=end - pos)
+                    n = lib.uk_host_socket_send(vm.ctx, req)
+                    val.value = -1
+                    check = request(12, vm.token, output=c.addressof(val), **opt)
+                    assert getopt(vm.ctx, check) == 0 and val.value == nodelay
+                    if n == -11:
+                        ready(vm, OUT)
+                        continue
+                    assert 0 < n <= end - pos, n
+                    left = n
+                    while left:
+                        chunk = peer.recv(left)
+                        assert chunk and chunk == data[pos:pos + len(chunk)]
+                        pos += len(chunk)
+                        left -= len(chunk)
+            assert error(vm) == 0
 
 
 def half_close():
@@ -290,6 +324,7 @@ def server():
 
 with ThreadPoolExecutor(max_workers=4) as pool:
     list(pool.map(refused, ('connect', 'send', 'recv', 'option')))
+bulk_write()
 half_close()
 local_half_close()
 reset()

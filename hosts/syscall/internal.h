@@ -126,6 +126,7 @@ struct host_socket {
     bool fin, eof, shut_rd, shut_wr, reset;
 #ifdef _WIN32
     bool reuseaddr;
+    bool checked_endpoints, same_address;
     int bind_error;
 #endif
 };
