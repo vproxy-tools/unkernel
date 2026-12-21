@@ -13,3 +13,7 @@ tmp/
 native/build/
 hosts/node/build/
 hosts/rust/target/
+/kernel/tools/syscalls/linux-x64.txt
+/kernel/tools/syscalls/linux-aarch64.txt
+/kernel/tools/syscalls/linux-diff.txt
+/kernel/tools/syscalls/linux-layout.txt
