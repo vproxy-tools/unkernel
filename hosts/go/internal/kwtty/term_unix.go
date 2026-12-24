@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -79,6 +80,55 @@ func (p *pollableFileReader) Cleanup() {
 	_ = p.cancelR.Close()
 }
 
+// drainTerminalReplies consumes any pending or in-flight terminal emulator
+// replies (such as ESC[row;colR in response to busybox ash's ESC[6n cursor
+// position query emitted right before poweroff) while stdin is still in raw
+// mode, preventing them from leaking into the host shell prompt after exit.
+func drainTerminalReplies(fd int, lastQuery func() time.Time) {
+	recentQuery := false
+	if lastQuery != nil {
+		if ts := lastQuery(); !ts.IsZero() && time.Since(ts) < 250*time.Millisecond {
+			recentQuery = true
+		}
+	}
+	start := time.Now()
+	maxEnd := start.Add(250 * time.Millisecond)
+	deadline := start
+	if recentQuery {
+		deadline = start.Add(120 * time.Millisecond)
+	}
+	var buf [256]byte
+	for {
+		timeoutMs := 0
+		if rem := time.Until(deadline); rem > 0 {
+			timeoutMs = int(rem.Milliseconds())
+			if timeoutMs == 0 {
+				timeoutMs = 1
+			}
+		}
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, timeoutMs)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || n == 0 || fds[0].Revents&unix.POLLIN == 0 {
+			break
+		}
+		r, rerr := unix.Read(fd, buf[:])
+		if rerr == unix.EINTR {
+			continue
+		}
+		if r <= 0 {
+			break
+		}
+		next := time.Now().Add(35 * time.Millisecond)
+		if next.After(maxEnd) {
+			next = maxEnd
+		}
+		deadline = next
+	}
+}
+
 // Attach tracks SIGWINCH and wakes blocked reads via a cancellation pipe.
 func (t Terminal) Attach(ctx context.Context, stdin, stdout *os.File) error {
 	inFd := int(stdin.Fd())
@@ -93,6 +143,7 @@ func (t Terminal) Attach(ctx context.Context, stdin, stdout *os.File) error {
 			return err
 		}
 		defer func() {
+			drainTerminalReplies(inFd, t.LastQuery)
 			_ = term.Restore(inFd, oldState)
 		}()
 	}

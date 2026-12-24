@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/term"
@@ -20,10 +21,89 @@ const resizePollInterval = 150 * time.Millisecond
 // Wait owns the endpoint lifetime and any output forwarding. hvc0 output
 // already goes directly to the writer configured at VM startup.
 type Terminal struct {
-	Write  func([]byte) error
-	Resize func(rows, cols uint16)
-	Wait   func(context.Context) error
-	Quit   func() // optional local Ctrl-] escape on a real terminal
+	Write     func([]byte) error
+	Resize    func(rows, cols uint16)
+	Wait      func(context.Context) error
+	Quit      func()           // optional local Ctrl-] escape on a real terminal
+	LastQuery func() time.Time // optional timestamp of most recent terminal query written to stdout
+}
+
+// terminalQueryTracker wraps stdout to detect CSI terminal queries (such as
+// busybox ash's ESC[6n cursor position query) that cause the host terminal
+// emulator to send an asynchronous reply on stdin.
+type terminalQueryTracker struct {
+	dst       io.Writer
+	mu        sync.Mutex
+	tail      [8]byte
+	tailLen   int
+	lastQuery atomic.Int64
+}
+
+func (q *terminalQueryTracker) Write(p []byte) (int, error) {
+	n, err := q.dst.Write(p)
+	if n > 0 {
+		q.scan(p[:n])
+	}
+	return n, err
+}
+
+func (q *terminalQueryTracker) LastQuery() time.Time {
+	ns := q.lastQuery.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (q *terminalQueryTracker) scan(p []byte) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.tailLen > 0 || bytes.IndexByte(p, 0x1b) >= 0 {
+		var combined []byte
+		if q.tailLen > 0 {
+			combined = make([]byte, q.tailLen+len(p))
+			copy(combined, q.tail[:q.tailLen])
+			copy(combined[q.tailLen:], p)
+		} else {
+			combined = p
+		}
+		if hasTerminalQuery(combined) {
+			q.lastQuery.Store(time.Now().UnixNano())
+		}
+	}
+	if len(p) >= len(q.tail) {
+		copy(q.tail[:], p[len(p)-len(q.tail):])
+		q.tailLen = len(q.tail)
+	} else {
+		keep := len(q.tail) - len(p)
+		if keep > q.tailLen {
+			keep = q.tailLen
+		}
+		if keep > 0 && keep < q.tailLen {
+			copy(q.tail[:keep], q.tail[q.tailLen-keep:q.tailLen])
+		}
+		copy(q.tail[keep:], p)
+		q.tailLen = keep + len(p)
+	}
+}
+
+func hasTerminalQuery(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != 0x1b || i+2 >= len(b) || b[i+1] != '[' {
+			continue
+		}
+		rest := b[i+2:]
+		if bytes.HasPrefix(rest, []byte("6n")) ||
+			bytes.HasPrefix(rest, []byte("?6n")) ||
+			bytes.HasPrefix(rest, []byte("5n")) ||
+			bytes.HasPrefix(rest, []byte("c")) ||
+			bytes.HasPrefix(rest, []byte("0c")) ||
+			bytes.HasPrefix(rest, []byte(">c")) ||
+			bytes.HasPrefix(rest, []byte(">0c")) {
+			return true
+		}
+	}
+	return false
 }
 
 // PTYTerminal keeps one local reader and terminal mode across login shells.
@@ -34,7 +114,13 @@ func PTYTerminal(sess *Session, stdout io.Writer, status *ExitStatus,
 	var mu sync.Mutex
 	active := sess
 	var rows, cols uint16
-	return Terminal{
+	var tracker *terminalQueryTracker
+	out := stdout
+	if stdout != nil {
+		tracker = &terminalQueryTracker{dst: stdout}
+		out = tracker
+	}
+	t := Terminal{
 		Write: func(p []byte) error {
 			mu.Lock()
 			s := active
@@ -56,7 +142,7 @@ func PTYTerminal(sess *Session, stdout io.Writer, status *ExitStatus,
 		Wait: func(ctx context.Context) error {
 			for {
 				s := active
-				err := s.forwardOutput(ctx, stdout, status)
+				err := s.forwardOutput(ctx, out, status)
 				if reopen == nil {
 					return err
 				}
@@ -76,6 +162,10 @@ func PTYTerminal(sess *Session, stdout io.Writer, status *ExitStatus,
 			}
 		},
 	}
+	if tracker != nil {
+		t.LastQuery = tracker.LastQuery
+	}
+	return t
 }
 
 func (s *Session) forwardOutput(ctx context.Context, stdout io.Writer, status *ExitStatus) error {
