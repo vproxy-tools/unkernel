@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 15:33:00 +0800
+Subject: [PATCH] wasm: resume emulation after a native exec
+
+Allow a mounted native task to exec a guest ELF when its file table
+is private, all runtime files will close and no native child still
+depends on host wait semantics. Leave the old binding intact until
+the guest has installed the new image.
+
+Detach the binding before asking the host to retire. Return to the
+existing user loop without restoring the old PC or unmapping scratch
+addresses in the new mm. Keep the original guest task and parent.
+
+Pass the guest signal mask and explicit ignores to the native
+launcher. Apply the host signal state after successful guest exec.
+---
+ arch/wasm/include/asm/native.h   |  2 +-
+ arch/wasm/kernel/native_reexec.h | 59 ++++++++++++++++++++++++++++-
+ arch/wasm/kernel/native_user.c   | 64 +++++++++++++++++++++++++++-----
+ arch/wasm/kernel/native_user.h   |  2 +-
+ arch/wasm/kernel/traps.c         |  5 ++-
+ fs/exec.c                        |  4 +-
+ 6 files changed, 121 insertions(+), 15 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -27,7 +27,7 @@ struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+ struct open_how;
+ bool uk_native_mount_enabled(void);
+-bool uk_native_exec_blocked(void);
++bool uk_native_exec_blocked(const struct linux_binprm *bprm);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+ void uk_native_exit(void);
+ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -139,10 +139,55 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
+ 	return off == bytes ? 0 : -EINVAL;
+ }
+ 
++/* Native children still have a host wait relationship. Their host
++ * death cannot substitute for a guest exit status. Runtime descriptors
++ * have no guest file to inherit, except those exec will close anyway.
++ */
++static bool native_can_emulate(struct native_task *n)
++{
++	struct native_runtime *rt = n->runtime;
++	unsigned long fd;
++	void *entry;
++
++	if (!n->initial || test_thread_flag(TIF_KW_CHILD) ||
++	    refcount_read(&rt->family->refs) != 1)
++		return false;
++	xa_for_each(&rt->flags, fd, entry)
++		if (!(xa_to_value(entry) & O_CLOEXEC))
++			return false;
++	return true;
++}
++
++/* begin_new_exec has already reset caught handlers and made sighand
++ * private. Apply the host's current ignore set before unblocking signals.
++ */
++static void native_resume_emulation(struct native_task *n, struct native_reexec *ctx)
++{
++	struct ukn_response final = { .action = UKN_EXEC_EMU, .id = ctx->request->id };
++	sigset_t mask;
++	unsigned int sig;
++
++	native_exec_close(n);
++	clear_thread_flag(TIF_KW_NATIVE);
++	native_detach(n, &final);
++
++	for (sig = 1; sig <= _NSIG; sig++) {
++		struct k_sigaction act = {};
++
++		if (sig_kernel_only(sig))
++			continue;
++		act.sa.sa_handler = ctx->ignored & sigmask(sig) ? SIG_IGN : SIG_DFL;
++		if (current->sighand->action[sig - 1].sa.sa_handler != act.sa.sa_handler)
++			do_sigaction(sig, &act, NULL);
++	}
++	siginitset(&mask, ctx->blocked);
++	set_current_blocked(&mask);
++}
++
+ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 			       struct ukn_slot *slot, int nr)
+ {
+-	struct native_reexec ctx = { .request = req };
++	struct native_reexec ctx = { .request = req, .old_mm = current->mm };
+ 	struct ukn_exec_input *input __free(kvfree) = NULL;
+ 	unsigned long argv, envp;
+ 	int dirfd, flags;
+@@ -169,9 +214,21 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 	envp = argv + (input->argc + 1) * sizeof(unsigned long);
+ 	dirfd = input->dirfd;
+ 	flags = input->flags;
++	ctx.blocked = input->blocked;
++	ctx.ignored = input->ignored;
++	ctx.allow_emu = native_can_emulate(n);
+ 	kvfree(no_free_ptr(input));
+ 	n->exec = &ctx;
+ 	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
++	if (current->mm != ctx.old_mm && !ctx.committed) {
++		/* exec_mmap already disposed of all old scratch mappings.
++		 * Never munmap their numeric addresses in the new program.
++		 */
++		if (ret || !ctx.allow_emu)
++			do_exit(125 << 8);
++		native_resume_emulation(n, &ctx);
++		return 0;
++	}
+ 	n->exec = NULL;
+ out:
+ 	if (ctx.map)
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -94,9 +94,11 @@ static struct native_runtime *native_runtime_alloc(struct native_family *family)
+ 
+ struct native_reexec {
+ 	struct ukn_request *request;
++	struct mm_struct *old_mm;
+ 	unsigned long map;
+ 	size_t length;
+-	bool committed;
++	u64 blocked, ignored;
++	bool committed, allow_emu;
+ };
+ 
+ /*
+@@ -117,6 +119,7 @@ struct native_task {
+ 	int start_error, exit_status;
+ 	wait_queue_head_t wait;
+ 	struct ukn_request request;
++	bool initial;
+ 	bool pending, in_call, group_exit, cancelled, fork_locked;
+ 	void __user *buffer, *guard;
+ };
+@@ -175,6 +178,7 @@ static struct native_task *native_claim(struct native_task *creator)
+ 		if (n->owner || n->task)
+ 			continue;
+ 		n->owner = current;
++		n->initial = !creator;
+ 		n->creator = creator;
+ 		n->group_exit = false;
+ 		n->cancelled = false;
+@@ -199,7 +203,7 @@ static struct native_task *native_current(void)
+ 	return NULL;
+ }
+ 
+-static void native_release(struct native_task *n)
++static void native_detach(struct native_task *n, struct ukn_response *final)
+ {
+ 	struct native_runtime *rt = n->runtime;
+ 	u64 kill;
+@@ -215,13 +219,25 @@ static void native_release(struct native_task *n)
+ 	n->buffer = NULL;
+ 	kill = n->task;
+ 	spin_unlock(&native_lock);
+-	if (kill)
++	/* Keep the slot reserved until EXIT. The host can consume this
++	 * last reply and exit immediately, without signaling a new image.
++	 */
++	if (kill && (!final || uk_native_host(UK_YIELD_NATIVE_SEND,
++					      uk_ptr_to_gpa(final, sizeof(*final)), 0, 0)))
+ 		uk_native_host(UK_YIELD_NATIVE_KILL, kill, 0, 0);
+ 	native_runtime_put(rt);
+ }
+ 
++static void native_release(struct native_task *n)
++{
++	native_detach(n, NULL);
++}
++
+ static void native_unmap(struct native_task *n)
+ {
++	/* A fatal exec error can reach do_exit in the new address space. */
++	if (n->exec && current->mm != n->exec->old_mm)
++		return;
+ 	if (n->exec && n->exec->map) {
+ 		vm_munmap(n->exec->map, n->exec->length);
+ 		n->exec->map = 0;
+@@ -569,6 +585,21 @@ static void native_swap_files(struct files_struct **saved)
+ 	task_unlock(current);
+ }
+ 
++/* Both native ABIs and the guest use one 64-bit kernel signal word.
++ * Caught handlers reset on exec. Explicitly ignored signals survive.
++ */
++static void native_exec_signals(struct ukn_exec *exec)
++{
++	unsigned int sig;
++
++	BUILD_BUG_ON(_NSIG != 64 || sizeof(sigset_t) != sizeof(exec->blocked));
++	guard(spinlock_irq)(&current->sighand->siglock);
++	exec->blocked = current->blocked.sig[0];
++	for (sig = 1; sig <= _NSIG; sig++)
++		if (current->sighand->action[sig - 1].sa.sa_handler == SIG_IGN)
++			exec->ignored |= sigmask(sig);
++}
++
+ static void native_activate(void)
+ {
+ 	sigset_t mask;
+@@ -636,18 +667,21 @@ static int native_validate(struct linux_binprm *bprm)
+ static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
+ static void native_exec_close(struct native_task *n);
+ 
+-/* The native task may only enter begin_new_exec after the host accepted
+- * the final authorized image. Other binary handlers can rewrite scripts,
+- * but cannot commit an emulated image on this path.
++/* Only the original guest process can resume emulation. Native images
++ * still require a successful host commit before begin_new_exec.
+  */
+-bool uk_native_exec_blocked(void)
++bool uk_native_exec_blocked(const struct linux_binprm *bprm)
+ {
+ 	struct native_task *n;
+ 
+ 	if (!test_thread_flag(TIF_KW_NATIVE))
+ 		return false;
+ 	n = native_current();
+-	return !n || !n->exec || !n->exec->committed;
++	if (!n || !n->exec)
++		return true;
++	if (n->exec->committed)
++		return false;
++	return !n->exec->allow_emu || memcmp(bprm->buf, ELFMAG, SELFMAG);
+ }
+ 
+ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+@@ -735,6 +769,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		fds = NULL;
+ 		goto fail;
+ 	}
++	native_exec_signals(&exec);
+ 	exec.slot = n - tasks;
+ 	exec.policy = NATIVE_POLICY | UKN_DIRECT_RUNTIME | n->streams;
+ 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+@@ -1292,6 +1327,9 @@ static long native_syscall6(struct native_task *n, int nr, unsigned long a0,
+ 	 * if the notify flag was already consumed by other exit work.
+ 	 */
+ 	ret = regs->user.x[0];
++	/* A successful exec installed an entry PC, not a restarted SVC. */
++	if (n->exec && n->exec->old_mm != current->mm)
++		return ret;
+ 	if (regs->user.pc != pc || ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
+ 	    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK) {
+ 		regs->user.pc = pc;
+@@ -2107,7 +2145,7 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 	}
+ }
+ 
+-void __noreturn uk_native_user_loop(struct pt_regs *regs)
++void uk_native_user_loop(struct pt_regs *regs)
+ {
+ 	struct native_task *n;
+ 	struct ukn_request req;
+@@ -2129,6 +2167,14 @@ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+ 		if (req.type != UKN_SYSCALL)
+ 			do_exit(125 << 8);
+ 		resp.result = native_call(n, &req, &resp);
++		if (!test_thread_flag(TIF_KW_NATIVE)) {
++			/* The old binding is gone. Return to the existing emulation
++			 * loop with the registers installed by the ELF loader.
++			 */
++			local_irq_disable();
++			irqentry_exit_to_user_mode(regs);
++			return;
++		}
+ 		/* Direct VFS calls can defer fput until the next user return. */
+ 		if (task_work_pending(current))
+ 			task_work_run();
+diff --git a/arch/wasm/kernel/native_user.h b/arch/wasm/kernel/native_user.h
+--- a/arch/wasm/kernel/native_user.h
++++ b/arch/wasm/kernel/native_user.h
+@@ -14,7 +14,7 @@ void do_syscall(struct pt_regs *regs);
+ void __init uk_native_reserve(void);
+ void __init uk_native_reserve_pool(bool mounted);
+ s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy);
+-void __noreturn uk_native_user_loop(struct pt_regs *regs);
++void uk_native_user_loop(struct pt_regs *regs);
+ #endif
+ 
+ #endif
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -153,8 +153,11 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		bool prof, step;
+ 
+ #ifdef CONFIG_KW_NATIVE
+-		if (unlikely(test_thread_flag(TIF_KW_NATIVE)))
++		if (unlikely(test_thread_flag(TIF_KW_NATIVE))) {
+ 			uk_native_user_loop(regs);
++			/* An exec can return on another CPU. Reload wasm_kw_cpu. */
++			continue;
++		}
+ #endif
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1152,7 +1152,7 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	int retval;
+ 
+ #ifdef CONFIG_KW_NATIVE
+-	if (uk_native_exec_blocked())
++	if (uk_native_exec_blocked(bprm))
+ 		return -EOPNOTSUPP;
+ #endif
+ 	/* A pending PT_INTERP substitution this format cannot consume. */
+@@ -1799,7 +1799,7 @@ static int search_binary_handler(struct linux_binprm *bprm)
+ 
+ 		if (token)
+ 			return uk_native_exec(bprm, token);
+-		if (uk_native_exec_blocked())
++		if (uk_native_exec_blocked(bprm))
+ 			return -EOPNOTSUPP;
+ 	}
+ #endif

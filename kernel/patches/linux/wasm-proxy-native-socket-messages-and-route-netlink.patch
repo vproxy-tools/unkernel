@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:23:07 +0800
+Subject: [PATCH] wasm: proxy native socket messages and route netlink
+
+Hold the guest socket through sendmsg and recvmsg batches. Copy each
+message independently, preserve ancillary data, and count entries
+only after native writeback. Report remaining time and deferred errors
+for recvmmsg. Keep descriptor passing and zero-copy operations disabled.
+
+Allow NETLINK_ROUTE and fixed-size interface queries in the guest
+network namespace. Leave authorization to the guest kernel.
+---
+ arch/wasm/kernel/native_msg.h    | 251 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_socket.h |  34 ++++-
+ arch/wasm/kernel/native_user.c   |  40 ++++-
+ net/kwsock.c                     |   5 +
+ 4 files changed, 319 insertions(+), 11 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_msg.h
+
+diff --git a/arch/wasm/kernel/native_msg.h b/arch/wasm/kernel/native_msg.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_msg.h
+@@ -0,0 +1,251 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_MSG_H
++#define WASM_NATIVE_MSG_H
++
++/* Restrict both new and inherited descriptors. In particular, Unix
++ * sockets could install received files behind the host fd registry.
++ */
++static bool native_message_socket(struct socket *sock)
++{
++	struct sock *sk = sock->sk;
++
++	if (!sk)
++		return false;
++	if (sk->sk_family == AF_NETLINK)
++		return sk->sk_protocol == NETLINK_ROUTE &&
++		       (sock->type == SOCK_RAW || sock->type == SOCK_DGRAM);
++	if (sk->sk_family != AF_INET && sk->sk_family != AF_INET6)
++		return false;
++#ifdef CONFIG_INET
++	if (kwsock_is_host(READ_ONCE(sock->ops)))
++		return true;
++#endif
++	return (sock->type == SOCK_STREAM && sk->sk_protocol == IPPROTO_TCP) ||
++	       (sock->type == SOCK_DGRAM && sk->sk_protocol == IPPROTO_UDP);
++}
++
++/* The two LP64 ABIs agree on cmsghdr and its alignment. Only opaque
++ * value data may accompany the payload. Never import descriptor rights.
++ */
++static int native_message_control(struct msghdr *msg)
++{
++	struct cmsghdr *cmsg;
++
++	BUILD_BUG_ON(sizeof(*cmsg) != 16);
++	BUILD_BUG_ON(offsetof(struct ukn_slot, msg.control) % __alignof__(*cmsg));
++	for_each_cmsghdr(cmsg, msg) {
++		if (!CMSG_OK(msg, cmsg))
++			return -EINVAL;
++		if (cmsg->cmsg_level != SOL_SOCKET)
++			continue;
++		switch (cmsg->cmsg_type) {
++		case SCM_RIGHTS:
++		case SCM_PIDFD:
++		case SCM_DEVMEM_DMABUF:
++		case SCM_DEVMEM_LINEAR:
++			return -EOPNOTSUPP;
++		}
++	}
++	return 0;
++}
++
++/* The slot remains private to this thread until MSG_OUT. A synchronous
++ * kvec never contains a native process pointer. The protocol may neither
++ * retain its pages nor use the internal sendpage flags.
++ */
++static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool send,
++			       unsigned int flags, size_t accessible)
++{
++	struct ukn_msg *wire = &slot->msg;
++	struct sockaddr_storage address = {};
++	struct msghdr msg = {};
++	struct kvec vec = { .iov_base = slot->data };
++	bool stream = sock->type == SOCK_STREAM;
++	u64 size = READ_ONCE(wire->size);
++	int addrlen = READ_ONCE(wire->addrlen);
++	unsigned int control = READ_ONCE(wire->control_len);
++	size_t len = min_t(u64, size, UKN_DATA_SIZE);
++	size_t copied, used;
++	long ret;
++
++	if (accessible > len || addrlen < -1 || addrlen > (int)sizeof(address) ||
++	    control > sizeof(wire->control))
++		return -EINVAL;
++	if (send && !stream) {
++		if (size > UKN_DATA_SIZE)
++			return -EMSGSIZE;
++		if (accessible < size)
++			return -EFAULT;
++	}
++	if (send || (stream && !(flags & MSG_TRUNC)))
++		len = accessible;
++	vec.iov_len = len;
++	msg.msg_control = wire->control;
++	msg.msg_controllen = control;
++	if (sock->file->f_flags & O_NONBLOCK)
++		flags |= MSG_DONTWAIT;
++	if (send) {
++		if (addrlen > 0) {
++			memcpy(&address, wire->addr, addrlen);
++			msg.msg_name = &address;
++			msg.msg_namelen = addrlen;
++		}
++#ifdef CONFIG_INET
++		/* kwsock rejects all send control data before inspecting it. */
++		if (control && kwsock_is_host(READ_ONCE(sock->ops)))
++			return -EOPNOTSUPP;
++#endif
++		ret = native_message_control(&msg);
++		if (ret)
++			return ret;
++		msg.msg_flags = flags;
++		wire->copied = 0;
++		return kernel_sendmsg(sock, &msg, &vec, 1, len);
++	}
++
++	/* Like ____sys_recvmsg, supply a full address buffer independent
++	 * of the caller's capacity. The host copies only the requested prefix.
++	 */
++	msg.msg_name = &address;
++	msg.msg_flags = flags & MSG_CMSG_CLOEXEC;
++	memset(wire->control, 0, control);
++	ret = kernel_recvmsg(sock, &msg, &vec, 1, len, flags);
++	if (ret < 0)
++		return ret;
++	copied = stream && (flags & MSG_TRUNC) ? 0 : min_t(size_t, len, ret);
++	if (copied > accessible)
++		return -EFAULT;
++	used = (u8 *)msg.msg_control - wire->control;
++	if (used > control || msg.msg_namelen < 0 || msg.msg_namelen > sizeof(address))
++		return -EIO;
++	if (addrlen >= 0) {
++		memcpy(wire->addr, &address, msg.msg_namelen);
++		wire->addrlen = msg.msg_namelen;
++	}
++	wire->copied = copied;
++	wire->flags = msg.msg_flags;
++	wire->control_len = used;
++	return ret;
++}
++
++static long native_messages(struct native_task *n, struct ukn_request *req,
++			    struct ukn_slot *slot, int nr)
++{
++	struct ukn_msg *wire = &slot->msg;
++	bool send = nr == __NR_sendmsg || nr == __NR_sendmmsg;
++	bool batch = nr == __NR_sendmmsg || nr == __NR_recvmmsg;
++	bool timed = nr == __NR_recvmmsg && wire->timeout.timed;
++	unsigned int count = batch ? (u32)READ_ONCE(slot->args[2]) : 1;
++	unsigned int flags = READ_ONCE(slot->args[batch ? 3 : 2]);
++	unsigned int done = 0;
++	struct timespec64 end;
++	struct socket *sock;
++	long err = 0;
++
++	/* Bit 31 requests the compat layout on kernels built with COMPAT.
++	 * This interface always carries native LP64 control messages.
++	 */
++	if (flags & BIT(31))
++		return -EINVAL;
++	/* MSG_WAITFORONE shares the send-only MSG_SENDPAGE_NOPOLICY bit. */
++	if (flags & (MSG_ZEROCOPY | MSG_SOCK_DEVMEM))
++		return -EOPNOTSUPP;
++	if ((send ? flags : flags & ~MSG_WAITFORONE) & MSG_INTERNAL_SENDMSG_FLAGS)
++		return -EOPNOTSUPP;
++	if (timed && poll_select_set_timeout(&end, wire->timeout.sec, wire->timeout.nsec))
++		return -EINVAL;
++	if (nr == __NR_sendmmsg)
++		count = min_t(unsigned int, count, UIO_MAXIOV);
++
++	/* Keep the same socket across every user copy, even if a sibling
++	 * closes or reuses the application fd while the batch sleeps.
++	 */
++	CLASS(fd, ref)((u32)READ_ONCE(slot->args[0]));
++	if (fd_empty(ref))
++		return -EBADF;
++	sock = sock_from_file(fd_file(ref));
++	if (!sock)
++		return -ENOTSOCK;
++	if (!native_message_socket(sock))
++		return -EOPNOTSUPP;
++	if (nr == __NR_recvmmsg && !(flags & MSG_ERRQUEUE)) {
++		err = sock_error(sock->sk);
++		if (err)
++			return err;
++	}
++
++	while (done < count) {
++		unsigned int call_flags = flags;
++		bool stop;
++		long bytes;
++
++		if (READ_ONCE(n->cancelled) || READ_ONCE(n->exit_status) >= 0) {
++			err = -EINTR;
++			break;
++		}
++		err = native_continue(n, req, UKN_MSG_IN, done);
++		if (err)
++			break;
++		if (req->result < 0) {
++			err = req->result;
++			break;
++		}
++		if (READ_ONCE(n->cancelled) || READ_ONCE(n->exit_status) >= 0) {
++			err = -EINTR;
++			break;
++		}
++		if (nr == __NR_sendmmsg) {
++			if (done + 1 < count)
++				call_flags |= MSG_BATCH;
++			call_flags |= wire->flags & MSG_EOR;
++		} else if (nr == __NR_recvmmsg) {
++			call_flags &= ~MSG_WAITFORONE;
++		}
++		bytes = native_message_one(sock, slot, send, call_flags, req->result);
++		wire->result = bytes;
++		if (bytes < 0) {
++			err = bytes;
++			break;
++		}
++		stop = send ? bytes < wire->size : wire->flags & MSG_OOB;
++		/* An accepted message needs its writeback even if a signal
++		 * arrived after progress. Count only acknowledged entries.
++		 */
++		err = native_continue(n, req, UKN_MSG_OUT, done);
++		if (err)
++			break;
++		if (req->result) {
++			err = req->result < 0 ? req->result : -EPROTO;
++			break;
++		}
++		if (!batch)
++			return bytes;
++		done++;
++		if (timed) {
++			struct timespec64 now, left;
++
++			ktime_get_ts64(&now);
++			left = timespec64_sub(end, now);
++			if (left.tv_sec < 0)
++				left = (struct timespec64){};
++			wire->timeout.sec = left.tv_sec;
++			wire->timeout.nsec = left.tv_nsec;
++			if (!left.tv_sec && !left.tv_nsec)
++				break;
++		}
++		if (stop || READ_ONCE(n->cancelled))
++			break;
++		if (!send && (flags & MSG_WAITFORONE))
++			flags |= MSG_DONTWAIT;
++		cond_resched();
++	}
++
++	/* Linux records a later receive error for the next recvmmsg or
++	 * SO_ERROR. A nonblocking empty queue terminates the batch normally.
++	 */
++	if (done && !send && err < 0 && err != -EAGAIN)
++		WRITE_ONCE(sock->sk->sk_err, -err);
++	return done ? done : err;
++}
++#endif
+diff --git a/arch/wasm/kernel/native_socket.h b/arch/wasm/kernel/native_socket.h
+--- a/arch/wasm/kernel/native_socket.h
++++ b/arch/wasm/kernel/native_socket.h
+@@ -5,11 +5,13 @@
+ 
+ #include <linux/in.h>
+ #include <linux/in6.h>
++#include <linux/netlink.h>
+ #include <linux/socket.h>
+ #include <linux/tcp.h>
+ #include <linux/udp.h>
+ #include <net/sock.h>
+ #include "../../../net/kwsock.h"
++#include "native_msg.h"
+ 
+ /* Keep the address and its length in the thread's private metadata page.
+  * The host applies the caller's capacity only after the operation succeeds.
+@@ -88,12 +90,21 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
+ 	if (!accept) {
+ 		int kind = type & SOCK_TYPE_MASK;
+ 
+-		if (first != AF_INET && first != AF_INET6)
+-			return -EAFNOSUPPORT;
+-		if (kind != SOCK_STREAM && kind != SOCK_DGRAM)
+-			return -ESOCKTNOSUPPORT;
+-		if (protocol && protocol != (kind == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
+-			return -EPROTONOSUPPORT;
++		if (first == AF_NETLINK) {
++			if (kind != SOCK_RAW && kind != SOCK_DGRAM)
++				return -ESOCKTNOSUPPORT;
++			if (protocol != NETLINK_ROUTE)
++				return -EPROTONOSUPPORT;
++		} else {
++			int expected = kind == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
++
++			if (first != AF_INET && first != AF_INET6)
++				return -EAFNOSUPPORT;
++			if (kind != SOCK_STREAM && kind != SOCK_DGRAM)
++				return -ESOCKTNOSUPPORT;
++			if (protocol && protocol != expected)
++				return -EPROTONOSUPPORT;
++		}
+ 		flags = type & ~SOCK_TYPE_MASK;
+ 	}
+ 	if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
+@@ -171,6 +182,9 @@ static bool native_socket_option_allowed(struct socket *sock, int level, int nam
+ 		return name <= TCP_TX_DELAY && name != TCP_ZEROCOPY_RECEIVE && name != TCP_ULP;
+ 	case SOL_UDP:
+ 		return name <= UDP_GRO;
++	case SOL_NETLINK:
++		return (name >= NETLINK_ADD_MEMBERSHIP && name <= NETLINK_NO_ENOBUFS) ||
++		       (name >= NETLINK_LISTEN_ALL_NSID && name <= NETLINK_GET_STRICT_CHK);
+ 	case SOL_IP:
+ 		return name <= IP_UNICAST_IF;
+ 	case SOL_IPV6:
+@@ -285,6 +299,8 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
+ 		/* Never queue a partial datagram or retain a reusable buffer. */
+ 		if (flags & MSG_ZEROCOPY)
+ 			return -EOPNOTSUPP;
++		if (!stream && READ_ONCE(slot->args[2]) > UKN_DATA_SIZE)
++			return -EMSGSIZE;
+ 		if (req->result < 0 || (!stream && req->result != len))
+ 			return -EFAULT;
+ 		len = req->result;
+@@ -349,6 +365,12 @@ static long native_socket_call(struct native_task *n, struct ukn_request *req,
+ 	case __NR_setsockopt:
+ 		ret = native_socket_option(n, slot, resp, nr);
+ 		break;
++	case __NR_sendmsg:
++	case __NR_recvmsg:
++	case __NR_sendmmsg:
++	case __NR_recvmmsg:
++		ret = native_messages(n, req, slot, nr);
++		break;
+ 	case __NR_sendto:
+ 	case __NR_recvfrom:
+ 		ret = native_socket_io(n, req, slot, resp, nr);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -10,6 +10,7 @@
+ #include <linux/fcntl.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
++#include <linux/if.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq-entry-common.h>
+@@ -26,6 +27,7 @@
+ #include <linux/security.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/sockios.h>
+ #include <linux/stat.h>
+ #include <linux/task_work.h>
+ #include <linux/uio.h>
+@@ -259,6 +261,8 @@ static int native_socket_nr(const struct ukn_request *req)
+ 		case 43: return __NR_accept;
+ 		case 44: return __NR_sendto;
+ 		case 45: return __NR_recvfrom;
++		case 46: return __NR_sendmsg;
++		case 47: return __NR_recvmsg;
+ 		case 48: return __NR_shutdown;
+ 		case 49: return __NR_bind;
+ 		case 50: return __NR_listen;
+@@ -267,12 +271,15 @@ static int native_socket_nr(const struct ukn_request *req)
+ 		case 54: return __NR_setsockopt;
+ 		case 55: return __NR_getsockopt;
+ 		case 288: return __NR_accept4;
++		case 299: return __NR_recvmmsg;
++		case 307: return __NR_sendmmsg;
+ 		case 308: return __NR_setns;
+ 		}
+ 	}
+ 	if (req->arch == UKN_AARCH64 &&
+ 	    (nr == __NR_socket || nr == __NR_accept4 || nr == __NR_setns ||
+-	     (nr >= __NR_bind && nr <= __NR_shutdown)))
++	     nr == __NR_sendmmsg || nr == __NR_recvmmsg ||
++	     (nr >= __NR_bind && nr <= __NR_recvmsg)))
+ 		return nr;
+ 	return -1;
+ }
+@@ -311,6 +318,9 @@ static bool native_cancellable(const struct ukn_request *req)
+ 
+ 	if (nr == __NR_accept || nr == __NR_accept4)
+ 		return req->type == UKN_HOST_RESULT;
++	if (nr == __NR_sendmsg || nr == __NR_recvmsg ||
++	    nr == __NR_sendmmsg || nr == __NR_recvmmsg)
++		return req->type == UKN_SYSCALL || req->type == UKN_HOST_RESULT;
+ 	if (req->type == UKN_SYSCALL) {
+ 		if (nr == __NR_connect)
+ 			return true;
+@@ -1077,7 +1087,7 @@ static bool native_datagram(unsigned int fd)
+ 	if (fd_empty(ref))
+ 		return false;
+ 	sock = sock_from_file(fd_file(ref));
+-	return sock && sock->type == SOCK_DGRAM;
++	return sock && (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW);
+ #else
+ 	return false;
+ #endif
+@@ -1111,6 +1121,8 @@ static long native_io(struct native_task *n, struct ukn_request *req,
+ 		return -EOPNOTSUPP;
+ 	if (nr == __NR_getdents64)
+ 		count = (u32)count;
++	if (write && count > UKN_DATA_SIZE && native_datagram(fd))
++		return -EMSGSIZE;
+ 	len = min_t(u64, count, UKN_DATA_SIZE);
+ 	available = len;
+ 	if (len) {
+@@ -1248,8 +1260,8 @@ static long native_stat(struct native_task *n, struct ukn_response *resp,
+ 	return native_stat_output(n, resp, slot, nr == __NR_fstat ? 1 : 2);
+ }
+ 
+-/* These output-only queries use identical Linux UAPI layouts on both ABIs.
+- * On failure, including ENOTTY, the host must not touch the destination.
++/* These queries use identical Linux UAPI layouts on both ABIs. Only
++ * fixed-size ifreq commands without nested pointers may take input.
+  */
+ static long native_ioctl(struct native_task *n, struct ukn_response *resp,
+ 			 struct ukn_slot *slot, unsigned int fd)
+@@ -1274,11 +1286,29 @@ static long native_ioctl(struct native_task *n, struct ukn_response *resp,
+ 	case FIONREAD:
+ 		len = sizeof(int);
+ 		break;
++#ifdef CONFIG_NET
++	case SIOCGIFINDEX:
++	case SIOCGIFNAME:
++	case SIOCGIFFLAGS:
++	case SIOCSIFFLAGS:
++	case SIOCGIFADDR:
++	case SIOCGIFNETMASK: {
++		CLASS(fd, ref)(fd);
++
++		BUILD_BUG_ON(sizeof(struct ifreq) != 40);
++		if (!n->runtime || fd_empty(ref) || !sock_from_file(fd_file(ref)))
++			return -ENOTTY;
++		len = sizeof(struct ifreq);
++		if (copy_to_user(n->buffer, slot->data, len))
++			return -EFAULT;
++		break;
++	}
++#endif
+ 	default:
+ 		return -ENOTTY;
+ 	}
+ 	ret = native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
+-	if (ret)
++	if (ret || cmd == SIOCSIFFLAGS)
+ 		return ret;
+ 	if (copy_from_user(slot->data, n->buffer, len))
+ 		return -EFAULT;
+diff --git a/net/kwsock.c b/net/kwsock.c
+--- a/net/kwsock.c
++++ b/net/kwsock.c
+@@ -895,6 +895,11 @@ int kwsock_getsockopt(struct socket *sock, int level, int optname,
+ 	};
+ 	int len, value = 0;
+ 
++	/* A partial recvmmsg can leave a guest-side error before the
++	 * provider gets another request. Consume that error exactly once.
++	 */
++	if (level == SOL_SOCKET && optname == SO_ERROR && READ_ONCE(sock->sk->sk_err))
++		return sk_getsockopt(sock->sk, level, optname, optval, optlen);
+ 	if (kwsock_timeout(level, optname) ||
+ 	    (level == SOL_SOCKET && (optname == SO_TYPE || optname == SO_DOMAIN ||
+ 				     optname == SO_ACCEPTCONN || optname == SO_RCVLOWAT)))

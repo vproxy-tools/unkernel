@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 16:10:55 +0800
+Subject: [PATCH] wasm: forward kill to active native processes
+
+Route positive PID kill requests from emulation and the native wait
+helper through the guest permission check. Select a live thread by
+guest group and use its stable host task ID outside guest locks.
+
+Drain outstanding sends before changing to emulation. Wake competing
+senders on every transition and recheck the pinned PID even if the
+slot has already been reused. Keep kernel cleanup signals local.
+---
+ arch/wasm/include/asm/native.h   |   4 +
+ arch/wasm/kernel/native_reexec.h |  14 ++-
+ arch/wasm/kernel/native_user.c   | 147 +++++++++++++++++++++++++++++--
+ kernel/signal.c                  |  24 +++++
+ 4 files changed, 180 insertions(+), 9 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -26,6 +26,7 @@ void uk_native_install_fd(unsigned int fd, struct file *file);
+ struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+ struct open_how;
++bool uk_native_proxy_enabled(void);
+ bool uk_native_mount_enabled(void);
+ bool uk_native_exec_blocked(const struct linux_binprm *bprm);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+@@ -39,6 +40,9 @@ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		     const struct open_how *args, bool strict);
+ 
+ struct task_struct;
++struct pid;
++int uk_native_kill_permission(struct task_struct *target, int sig);
++int uk_native_kill_pid(struct pid *pid, int sig);
+ void uk_native_reparent(struct task_struct *child);
+ struct uk_yield_req;
+ struct uk_host_socket_req;
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -185,7 +185,11 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
+ 	n = native_current();
+ 	if (!n || !n->exec)
+ 		return -EOPNOTSUPP;
+-	if (n->initial || n->exec->committed)
++	if (n->exec->committed)
++		return 0;
++	if (!native_signal_pause(n))
++		return -EINTR;
++	if (n->initial)
+ 		return 0;
+ 	req = n->exec->request;
+ 	scoped_guard(spinlock, &native_lock) {
+@@ -284,7 +288,7 @@ static long native_waiter_kill(struct native_task *sender, struct ukn_request *r
+ 	}
+ 	if (!pid)
+ 		return -ESRCH;
+-	ret = kill_pid(pid, sig, 0);
++	ret = uk_native_kill_pid(pid, sig);
+ 	put_pid(pid);
+ 	return ret;
+ }
+@@ -299,8 +303,6 @@ static void native_resume_emulation(struct native_task *n, struct native_reexec
+ 	unsigned int sig;
+ 
+ 	native_exec_close(n);
+-	clear_thread_flag(TIF_KW_NATIVE);
+-	native_detach(n, &final);
+ 
+ 	for (sig = 1; sig <= _NSIG; sig++) {
+ 		struct k_sigaction act = {};
+@@ -313,6 +315,8 @@ static void native_resume_emulation(struct native_task *n, struct native_reexec
+ 	}
+ 	siginitset(&mask, ctx->blocked);
+ 	set_current_blocked(&mask);
++	clear_thread_flag(TIF_KW_NATIVE);
++	native_detach(n, &final);
+ }
+ 
+ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+@@ -361,6 +365,8 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 		return 0;
+ 	}
+ 	n->exec = NULL;
++	if (READ_ONCE(n->changing))
++		native_signal_ready(n);
+ out:
+ 	if (ctx.map)
+ 		native_buffer_unmap(ctx.map, ctx.length);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -129,7 +129,9 @@ struct native_task {
+ 	int start_error, exit_status;
+ 	wait_queue_head_t wait;
+ 	struct ukn_request request;
+-	bool initial;
++	bool initial, changing, host_killed;
++	unsigned int signallers;
++	u64 signal_epoch;
+ 	bool pending, in_call, group_exit, cancelled, fork_locked;
+ 	void __user *buffer, *guard;
+ };
+@@ -171,6 +173,11 @@ void __init uk_native_reserve_pool(bool mounted)
+ 	mount_exec = mounted;
+ }
+ 
++bool uk_native_proxy_enabled(void)
++{
++	return pool_gpa != 0;
++}
++
+ bool uk_native_mount_enabled(void)
+ {
+ 	return mount_exec;
+@@ -185,10 +192,12 @@ static struct native_task *native_claim(struct native_task *creator)
+ 	if (offline)
+ 		return ERR_PTR(-EIO);
+ 	for (n = tasks; n < tasks + slots; n++) {
+-		if (n->owner || n->task || n->waiter.tgid)
++		if (n->owner || n->task || n->waiter.tgid || n->signallers)
+ 			continue;
+ 		n->owner = current;
+ 		n->initial = !creator;
++		n->changing = !creator;
++		n->host_killed = false;
+ 		n->creator = creator;
+ 		n->group_exit = false;
+ 		n->cancelled = false;
+@@ -213,6 +222,132 @@ static struct native_task *native_current(void)
+ 	return NULL;
+ }
+ 
++/* Signals must not follow a host task into the wait helper. Drain sends
++ * to the old image before requesting the switch, then let waiting callers
++ * resolve the pinned guest PID again on commit or rollback.
++ */
++static bool native_signal_pause(struct native_task *n)
++{
++	scoped_guard(spinlock, &native_lock)
++		WRITE_ONCE(n->changing, true);
++	wait_event(n->wait, !READ_ONCE(n->signallers));
++
++	/* SIGKILL can have succeeded before the host reports group exit.
++	 * Never let that exec escape into a live emulated image.
++	 */
++	guard(spinlock)(&native_lock);
++	return !n->host_killed && n->exit_status < 0;
++}
++
++static void native_signal_ready_locked(struct native_task *n)
++{
++	lockdep_assert_held(&native_lock);
++	WRITE_ONCE(n->changing, false);
++	/* A new owner may already be switching by the time a sender wakes. */
++	WRITE_ONCE(n->signal_epoch, n->signal_epoch + 1);
++	wake_up_all(&n->wait);
++}
++
++static void native_signal_ready(struct native_task *n)
++{
++	guard(spinlock)(&native_lock);
++	native_signal_ready_locked(n);
++}
++
++/* The group leader can be a zombie while a sibling still owns a runnable
++ * host task. Prefer any live binding and never use a detached waiter.
++ */
++static struct native_task *native_signal_target(struct task_struct *target,
++					       unsigned long tried,
++					       u64 *task, u64 *epoch)
++{
++	struct native_task *n;
++	bool native = false;
++
++	BUILD_BUG_ON(UKN_SLOTS > BITS_PER_LONG);
++	guard(spinlock)(&native_lock);
++	for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++		if (!n->owner || n->creator || !same_thread_group(n->owner, target))
++			continue;
++		if (n->changing) {
++			*epoch = n->signal_epoch;
++			return n;
++		}
++		if (!test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
++			continue;
++		native = true;
++		if (!n->task || (tried & BIT(n - tasks)))
++			continue;
++		n->signallers++;
++		*task = n->task;
++		return n;
++	}
++	return native ? ERR_PTR(-ESRCH) : NULL;
++}
++
++/* Only userspace kill(positive_pid, sig) and native waiter forwarding
++ * enter here. Do not route internal cleanup signals back to the host.
++ */
++int uk_native_kill_pid(struct pid *pid, int sig)
++{
++	unsigned long tried = 0;
++	struct task_struct *p;
++	struct native_task *n;
++	int ret;
++
++	for (;;) {
++		u64 task = 0, epoch = 0;
++
++		rcu_read_lock();
++		p = pid_task(pid, PIDTYPE_PID);
++		if (!p) {
++			ret = -ESRCH;
++			break;
++		}
++		ret = uk_native_kill_permission(p, sig);
++		if (ret)
++			break;
++		n = native_signal_target(p, tried, &task, &epoch);
++		if (IS_ERR(n)) {
++			ret = PTR_ERR(n);
++			break;
++		}
++		if (!n) {
++			ret = sig ? do_send_sig_info(sig, SEND_SIG_NOINFO, p, PIDTYPE_TGID) : 0;
++			/* A concurrent de_thread can replace a leader. */
++			if (ret != -ESRCH || p == pid_task(pid, PIDTYPE_PID))
++				break;
++			rcu_read_unlock();
++			continue;
++		}
++		rcu_read_unlock();
++		if (!task) {
++			ret = wait_event_interruptible(n->wait,
++						       READ_ONCE(n->signal_epoch) != epoch);
++			if (ret)
++				return -EINTR;
++			tried = 0;
++			continue;
++		}
++
++		ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, task, sig, 0);
++		scoped_guard(spinlock, &native_lock) {
++			if (!ret && sig == SIGKILL)
++				n->host_killed = true;
++			if (!--n->signallers)
++				wake_up_all(&n->wait);
++		}
++		if (ret != -ESRCH)
++			return ret;
++		/* A host thread can vanish before its EXIT reaches us.
++		 * Try each slot at most once on this side of an exec.
++		 */
++		tried |= BIT(n - tasks);
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
+ static void native_detach(struct native_task *n, struct ukn_response *final)
+ {
+ 	struct native_runtime *rt = n->runtime;
+@@ -220,6 +355,7 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
+ 
+ 	spin_lock(&native_lock);
+ 	n->owner = NULL;
++	native_signal_ready_locked(n);
+ 	n->runtime = NULL;
+ 	n->exec = NULL;
+ 	n->stage_id = 0;
+@@ -643,7 +779,7 @@ static void native_exec_signals(struct ukn_exec *exec)
+ 			exec->ignored |= sigmask(sig);
+ }
+ 
+-static void native_activate(void)
++static void native_activate(struct native_task *n)
+ {
+ 	sigset_t mask;
+ 
+@@ -651,6 +787,7 @@ static void native_activate(void)
+ 	sigfillset(&mask);
+ 	set_current_blocked(&mask);
+ 	set_thread_flag(TIF_KW_NATIVE);
++	native_signal_ready(n);
+ }
+ 
+ /* The host opens PT_INTERP itself. Reject aliases and ambiguous strings
+@@ -857,7 +994,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		goto fail;
+ 	finalize_exec(bprm);
+ 	start_thread(current_pt_regs(), 0, bprm->p);
+-	native_activate();
++	native_activate(n);
+ 	return 0;
+ fail:
+ 	if (copy)
+@@ -903,7 +1040,7 @@ static ssize_t native_start(struct file *file, const char __user *buf,
+ 		native_unmap(n);
+ 		goto fail;
+ 	}
+-	native_activate();
++	native_activate(n);
+ 	return count;
+ fail:
+ 	native_release(n);
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -59,6 +59,10 @@
+ #include <asm/cacheflush.h>
+ #include <asm/syscall.h>	/* for syscall_get_* */
+ 
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
++
+ #include "time/posix-timers.h"
+ 
+ /*
+@@ -838,6 +842,16 @@ static int check_kill_permission(int sig, struct kernel_siginfo *info,
+ 	return security_task_kill(t, info, sig, NULL);
+ }
+ 
++#ifdef CONFIG_KW_NATIVE
++/* Process-directed kill from userspace, including an emulated child
++ * identified by a native wait helper. Caller holds rcu_read_lock().
++ */
++int uk_native_kill_permission(struct task_struct *target, int sig)
++{
++	return check_kill_permission(sig, SEND_SIG_NOINFO, target);
++}
++#endif
++
+ /**
+  * ptrace_trap_notify - schedule trap to notify ptracer
+  * @t: tracee wanting to notify tracer
+@@ -4031,6 +4045,16 @@ static bool si_code_reserved_to_kernel(int si_code)
+  */
+ SYSCALL_DEFINE2(kill, pid_t, pid, int, sig)
+ {
++#ifdef CONFIG_KW_NATIVE
++	/* Keep internal kill_pid(), group signals and pidfd paths local. */
++	if (pid > 0 && uk_native_proxy_enabled()) {
++		struct pid *target = find_get_pid(pid);
++		int ret = uk_native_kill_pid(target, sig);
++
++		put_pid(target);
++		return ret;
++	}
++#endif
+ 	return kill_something_info(sig, SEND_SIG_NOINFO, pid);
+ }
+ 

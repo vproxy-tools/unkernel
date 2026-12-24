@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 12:55:12 +0800
+Subject: [PATCH] wasm: pair native clone requests with guest threads
+
+Reserve an argument slot and a real task with shared guest resources
+before continuing a host thread clone. Activate it from CREATE_TASK
+without waiting for the parent result. Keep the host TID on the
+creator so an early exit cannot race slot reuse. Release a failed
+reservation by letting the unbound guest task exit.
+
+Protect stream lookup against a concurrent close and unmap per-thread
+buffers before exit_mm. Honor host thread and group statuses, and
+expose live task, slot, buffer and request counts for teardown checks.
+---
+ arch/wasm/kernel/native_user.c | 235 +++++++++++++++++++++++++++++----
+ arch/wasm/kernel/native_user.h |   2 +-
+ kernel/exit.c                  |   6 +-
+ 3 files changed, 210 insertions(+), 33 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -16,6 +16,8 @@
+ #include <linux/proc_fs.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+@@ -27,18 +29,20 @@
+ #include "native_user.h"
+ 
+ /*
+- * One binding per single-threaded application. The two sides can exit in
++ * One binding per native thread. The two sides can exit in
+  * either order. Do not recycle the slot until both have released it.
+  */
+ struct native_task {
+ 	struct task_struct *owner;
++	struct native_task *creator;	/* until CREATE_TASK or failure */
++	int created_tid;
+ 	u64 task;
+ 	u32 arch, streams;
+ 	struct completion started;
+ 	int start_error, exit_status;
+ 	wait_queue_head_t wait;
+ 	struct ukn_request request;
+-	bool pending;
++	bool pending, in_call, group_exit;
+ 	void __user *buffer, *guard;
+ };
+ 
+@@ -67,19 +71,22 @@ bool uk_native_mount_enabled(void)
+ 	return mount_exec;
+ }
+ 
+-static struct native_task *native_claim(void)
++static struct native_task *native_claim(struct native_task *creator)
+ {
++	unsigned int slots = mount_exec || creator ? UKN_SLOTS : 1;
+ 	struct native_task *n;
+ 
+ 	guard(spinlock)(&native_lock);
+ 	if (offline)
+ 		return ERR_PTR(-EIO);
+-	for (n = tasks; n < tasks + (mount_exec ? UKN_SLOTS : 1); n++) {
++	for (n = tasks; n < tasks + slots; n++) {
+ 		if (n->owner || n->task)
+ 			continue;
+ 		n->owner = current;
++		n->creator = creator;
++		n->group_exit = false;
+ 		n->exit_status = -1;
+-		n->start_error = -EINPROGRESS;
++		n->start_error = creator ? 0 : -EINPROGRESS;
+ 		n->pending = false;
+ 		reinit_completion(&n->started);
+ 		return n;
+@@ -93,7 +100,7 @@ static struct native_task *native_current(void)
+ 
+ 	guard(spinlock)(&native_lock);
+ 	for (n = tasks; n < tasks + UKN_SLOTS; n++)
+-		if (n->owner == current)
++		if (n->owner == current && !n->creator)
+ 			return n;
+ 	return NULL;
+ }
+@@ -104,12 +111,22 @@ static void native_release(struct native_task *n)
+ 
+ 	spin_lock(&native_lock);
+ 	n->owner = NULL;
++	n->creator = NULL;
++	n->pending = false;
++	n->in_call = false;
++	n->buffer = NULL;
+ 	kill = n->task;
+ 	spin_unlock(&native_lock);
+ 	if (kill)
+ 		uk_native_host(UK_YIELD_NATIVE_KILL, kill, 0, 0);
+ }
+ 
++static void native_unmap(struct native_task *n)
++{
++	vm_munmap((unsigned long)n->guard, PAGE_SIZE);
++	vm_munmap((unsigned long)n->buffer, UKN_DATA_SIZE);
++}
++
+ /* Also runs on a fatal guest signal during syscall entry/exit. */
+ void uk_native_exit(void)
+ {
+@@ -118,14 +135,19 @@ void uk_native_exit(void)
+ 	if (!test_thread_flag(TIF_KW_NATIVE))
+ 		return;
+ 	n = native_current();
+-	if (!WARN_ON_ONCE(!n))
+-		native_release(n);
++	if (WARN_ON_ONCE(!n))
++		return;
++	/* A surviving sibling still owns this address space. */
++	if (current->mm && atomic_read(&current->mm->mm_users) > 1)
++		native_unmap(n);
++	native_release(n);
+ }
+ 
+ static void native_finish(struct native_task *n, int status)
+ {
+ 	n->task = 0;
+-	WRITE_ONCE(n->exit_status, status);
++	/* Publish group_exit with the status read by native_check_exit(). */
++	smp_store_release(&n->exit_status, status);
+ 	if (!n->owner)
+ 		return;
+ 	if (n->start_error == -EINPROGRESS) {
+@@ -134,7 +156,33 @@ static void native_finish(struct native_task *n, int status)
+ 	}
+ 	if (test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
+ 		set_notify_signal(n->owner);
+-	wake_up_interruptible(&n->wait);
++	wake_up_all(&n->wait);
++}
++
++/*
++ * A child may run, exit and even give up its slot before the creator
++ * receives HOST_RESULT. Record the TID on the creator, then let the new
++ * guest task run immediately on its own stack.
++ */
++static int native_created(struct native_task *n, const struct ukn_request *req)
++{
++	struct task_struct *child;
++
++	spin_lock(&native_lock);
++	child = n->owner;
++	if (!child || !n->creator || n->creator == n || child == n->creator->owner ||
++	    !req->task || req->arch != n->creator->arch ||
++	    req->result <= 0 || req->result > INT_MAX) {
++		spin_unlock(&native_lock);
++		return -EIO;
++	}
++	n->creator->created_tid = req->result;
++	n->creator = NULL;
++	n->task = req->task;
++	n->arch = req->arch;
++	spin_unlock(&native_lock);
++	wake_up_new_task(child);
++	return 0;
+ }
+ 
+ static int native_deliver(const struct ukn_request *req)
+@@ -144,6 +192,8 @@ static int native_deliver(const struct ukn_request *req)
+ 	if (req->reserved || req->offset >= UKN_POOL_SIZE || req->offset % UKN_SLOT_SIZE)
+ 		return -EIO;
+ 	n = &tasks[req->offset / UKN_SLOT_SIZE];
++	if (req->type == UKN_CREATE_TASK)
++		return native_created(n, req);
+ 	guard(spinlock)(&native_lock);
+ 	if (req->type == UKN_EXEC || req->type == UKN_LAUNCH_FAILED) {
+ 		if (!n->owner || n->start_error != -EINPROGRESS)
+@@ -164,6 +214,7 @@ static int native_deliver(const struct ukn_request *req)
+ 	if (!req->task || req->task != n->task || req->arch != n->arch)
+ 		return -EIO;
+ 	if (req->type == UKN_EXIT) {
++		n->group_exit = req->nr & UKN_EXIT_GROUP;
+ 		native_finish(n, req->result & 0xffff);
+ 	} else if (n->owner) {
+ 		/* A host thread blocks until its one outstanding RPC completes. */
+@@ -171,7 +222,7 @@ static int native_deliver(const struct ukn_request *req)
+ 			return -EIO;
+ 		n->request = *req;
+ 		WRITE_ONCE(n->pending, true);
+-		wake_up_interruptible(&n->wait);
++		wake_up_all(&n->wait);
+ 	}
+ 	return 0;
+ }
+@@ -220,7 +271,7 @@ static int native_buffers(struct native_task *n)
+ 		vm_munmap(addr, UKN_DATA_SIZE);
+ 		return guard;
+ 	}
+-	n->buffer = (void __user *)addr;
++	WRITE_ONCE(n->buffer, (void __user *)addr);
+ 	n->guard = (void __user *)guard;
+ 	return 0;
+ }
+@@ -324,12 +375,12 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		arg_bytes = end - args + 1;
+ 	}
+ 
+-	n = native_claim();
++	n = native_claim(NULL);
+ 	if (IS_ERR(n))
+ 		return PTR_ERR(n);
+ 	n->streams = native_streams(NULL);
+ 	exec.slot = n - tasks;
+-	exec.policy = UKN_DIRECT_ANON | n->streams;
++	exec.policy = UKN_DIRECT_ANON | UKN_DIRECT_THREAD | n->streams;
+ 	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
+ 	exec.bytes = bytes;
+ 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+@@ -388,7 +439,7 @@ static ssize_t native_start(struct file *file, const char __user *buf,
+ 	    atomic_read(&current->mm->mm_users) != 1 ||
+ 	    atomic_read(&current->files->count) != 1)
+ 		return -EBUSY;
+-	n = native_claim();
++	n = native_claim(NULL);
+ 	if (IS_ERR(n))
+ 		return PTR_ERR(n);
+ 	ret = native_buffers(n);
+@@ -396,14 +447,13 @@ static ssize_t native_start(struct file *file, const char __user *buf,
+ 		goto fail;
+ 	n->streams = native_streams(file);
+ 	ret = uk_native_host(UK_YIELD_NATIVE_READY, pool_gpa, UKN_POOL_SIZE,
+-			     UKN_DIRECT_ANON | n->streams);
++			     UKN_DIRECT_ANON | UKN_DIRECT_THREAD | n->streams);
+ 	if (!ret) {
+ 		wait_for_completion(&n->started);
+ 		ret = n->start_error;
+ 	}
+ 	if (ret) {
+-		vm_munmap((unsigned long)n->guard, PAGE_SIZE);
+-		vm_munmap((unsigned long)n->buffer, UKN_DATA_SIZE);
++		native_unmap(n);
+ 		goto fail;
+ 	}
+ 	native_activate();
+@@ -417,6 +467,24 @@ static const struct proc_ops native_ops = {
+ 	.proc_write = native_start,
+ };
+ 
++static int native_stats_show(struct seq_file *seq, void *unused)
++{
++	unsigned int active = 0, slots = 0, buffers = 0, pending = 0;
++	struct native_task *n;
++
++	spin_lock(&native_lock);
++	for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++		active += n->owner && (!n->creator || n->owner != n->creator->owner);
++		slots += n->owner || n->task;
++		buffers += !!READ_ONCE(n->buffer);
++		pending += n->pending || n->in_call;
++	}
++	spin_unlock(&native_lock);
++	seq_printf(seq, "tasks %u\nslots %u\nbuffers %u\npending %u\n",
++		   active, slots, buffers, pending);
++	return 0;
++}
++
+ static int __init native_user_init(void)
+ {
+ 	struct native_task *n;
+@@ -433,7 +501,13 @@ static int __init native_user_init(void)
+ 		offline = true;
+ 		return ret;
+ 	}
++	if (!proc_create_single("kw_native_stats", 0444, NULL, native_stats_show)) {
++		offline = true;
++		free_irq(UKN_IRQ, NULL);
++		return -ENOMEM;
++	}
+ 	if (!mount_exec && !proc_create("kw_native", 0200, NULL, &native_ops)) {
++		remove_proc_entry("kw_native_stats", NULL);
+ 		free_irq(UKN_IRQ, NULL);
+ 		return -ENOMEM;
+ 	}
+@@ -443,10 +517,14 @@ device_initcall(native_user_init);
+ 
+ static void native_check_exit(struct native_task *n)
+ {
+-	int status = READ_ONCE(n->exit_status);
++	/* Pair with native_finish() before checking the exit scope. */
++	int status = smp_load_acquire(&n->exit_status);
+ 
+-	if (status >= 0)
+-		do_exit(status);
++	if (status < 0)
++		return;
++	if (n->group_exit)
++		do_group_exit(status);
++	do_exit(status);
+ }
+ 
+ static void native_recv(struct native_task *n, struct ukn_request *req)
+@@ -461,6 +539,7 @@ static void native_recv(struct native_task *n, struct ukn_request *req)
+ 	guard(spinlock)(&native_lock);
+ 	*req = n->request;
+ 	n->pending = false;
++	n->in_call = true;
+ }
+ 
+ static void native_send(struct native_task *n, const struct ukn_response *resp)
+@@ -486,19 +565,118 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 0: return __NR_read;
+ 		case 1: return __NR_write;
+ 		case 3: return __NR_close;
++		case 56: return __NR_clone;
++		case 435: return __NR_clone3;
+ 		}
+ 	}
+ 	if (arch == UKN_AARCH64 &&
+-	    (nr == __NR_read || nr == __NR_write || nr == __NR_close))
++	    (nr == __NR_read || nr == __NR_write || nr == __NR_close ||
++	     nr == __NR_clone || nr == __NR_clone3))
+ 		return nr;
+ 	return -ENOSYS;
+ }
+ 
++/*
++ * Only thread creation is supported. TLS, child stack and TID pointers
++ * refer to host memory and must never be passed to guest copy_process().
++ * Both clone ABIs supply their checked flags in request.result.
++ */
++static long native_clone(struct native_task *n, struct ukn_request *req)
++{
++	const u64 required = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
++	const u64 allowed = required | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
++			    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED;
++	struct kernel_clone_args args = {
++		.flags = required | CLONE_UNTRACED | (req->result & CLONE_SYSVSEM),
++	};
++	struct ukn_response resp = { .id = req->id, .action = UKN_CONTINUE_REPORT };
++	struct native_task *child;
++	struct task_struct *p;
++	int tid;
++	long ret;
++
++	if (req->result < 0)
++		return req->result;
++	if ((req->result & required) != required || (req->result & ~allowed))
++		return -EOPNOTSUPP;
++
++	child = native_claim(n);
++	if (IS_ERR(child))
++		return PTR_ERR(child);
++	ret = native_buffers(child);
++	if (ret)
++		goto release;
++	p = copy_process(NULL, 0, NUMA_NO_NODE, &args);
++	if (IS_ERR(p)) {
++		native_unmap(child);
++		ret = PTR_ERR(p);
++		if (ret == -ERESTARTNOINTR)
++			ret = -EINTR;
++		goto release;
++	}
++
++	/* Leave the task in TASK_NEW until CREATE_TASK publishes the binding. */
++	set_tsk_thread_flag(p, TIF_KW_NATIVE);
++	spin_lock(&native_lock);
++	child->owner = p;
++	child->streams = n->streams;
++	n->created_tid = 0;
++	spin_unlock(&native_lock);
++
++	/*
++	 * Even a fatal signal cannot abandon a TASK_NEW child. Resolve the
++	 * handoff on HOST_RESULT, parent EXIT or session failure. The receive
++	 * worker wakes the child independently of this wait.
++	 */
++	resp.arg = child - tasks;
++	ret = uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
++	if (!ret || ret == -ENOENT)
++		wait_event(n->wait, READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
++
++	spin_lock(&native_lock);
++	tid = n->created_tid;
++	if (!tid) {
++		/* No host child. Run the guest's ordinary release path once. */
++		child->creator = NULL;
++		child->exit_status = 0;
++	}
++	if (n->pending) {
++		*req = n->request;
++		n->pending = false;
++	}
++	spin_unlock(&native_lock);
++	if (!tid)
++		wake_up_new_task(p);
++	native_check_exit(n);
++	if (ret || req->type != UKN_HOST_RESULT ||
++	    (tid ? req->result != tid : req->result >= 0))
++		do_exit(125 << 8);
++	return req->result;
++
++release:
++	native_release(child);
++	return ret;
++}
++
++static bool native_stream_valid(unsigned int fd, int nr)
++{
++	struct files_struct *files = current->files;
++	struct file *file;
++
++	/* A sibling can close this slot. The syscall takes its own reference. */
++	guard(spinlock)(&files->file_lock);
++	file = files_lookup_fd_raw(files, fd);
++	if (!file || (nr != __NR_close && (file->f_mode & FMODE_PATH)) ||
++	    (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
++	    (nr == __NR_write && !(file->f_mode & FMODE_WRITE)))
++		return false;
++	return true;
++}
++
+ static long native_call(struct native_task *n, struct pt_regs *regs,
+ 			struct ukn_request *req, int nr)
+ {
+ 	struct ukn_slot *slot;
+-	struct file *file;
+ 	void __user *buf = n->buffer;
+ 	unsigned long pc = regs->user.pc;
+ 	unsigned int fd, len;
+@@ -506,6 +684,8 @@ static long native_call(struct native_task *n, struct pt_regs *regs,
+ 
+ 	if (nr < 0)
+ 		return nr;
++	if (nr == __NR_clone || nr == __NR_clone3)
++		return native_clone(n, req);
+ 	if (req->offset > UKN_POOL_SIZE - UKN_SLOT_SIZE ||
+ 	    req->offset % UKN_SLOT_SIZE)
+ 		return -EINVAL;
+@@ -513,12 +693,7 @@ static long native_call(struct native_task *n, struct pt_regs *regs,
+ 
+ 	/* These are the only inherited guest objects bound to host FDs. */
+ 	fd = READ_ONCE(slot->args[0]);
+-	if (fd > 2 || !(n->streams & UKN_STREAM(fd)))
+-		return -EBADF;
+-	file = files_lookup_fd_raw(current->files, fd);
+-	if (!file || (nr != __NR_close && (file->f_mode & FMODE_PATH)) ||
+-	    (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
+-	    (nr == __NR_write && !(file->f_mode & FMODE_WRITE)))
++	if (fd > 2 || !(n->streams & UKN_STREAM(fd)) || !native_stream_valid(fd, nr))
+ 		return -EBADF;
+ 
+ 	/*
+@@ -614,5 +789,7 @@ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+ 			resp.len = resp.result;
+ 		}
+ 		native_send(n, &resp);
++		scoped_guard(spinlock, &native_lock)
++			n->in_call = false;
+ 	}
+ }
+diff --git a/arch/wasm/kernel/native_user.h b/arch/wasm/kernel/native_user.h
+--- a/arch/wasm/kernel/native_user.h
++++ b/arch/wasm/kernel/native_user.h
+@@ -7,7 +7,7 @@ struct pt_regs;
+ void do_syscall(struct pt_regs *regs);
+ 
+ #ifdef CONFIG_KW_NATIVE
+-/* Private arch flag following TIF_SINGLESTEP. No clone after takeover. */
++/* Private arch flag following TIF_SINGLESTEP. Inherited by native threads. */
+ #define TIF_KW_NATIVE	19
+ 
+ void __init uk_native_reserve(void);
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -974,6 +974,9 @@ void __noreturn do_exit(long code)
+ 	 */
+ 	unwind_deferred_task_exit(tsk);
+ 
++#ifdef CONFIG_KW_NATIVE
++	uk_native_exit();
++#endif
+ 	exit_mm();
+ 
+ 	if (group_dead)
+@@ -988,9 +991,6 @@ void __noreturn do_exit(long code)
+ 	exit_fs(tsk);
+ 	exit_nsproxy_namespaces(tsk);
+ 	exit_task_work(tsk);
+-#ifdef CONFIG_KW_NATIVE
+-	uk_native_exit();
+-#endif
+ 	exit_thread(tsk);
+ 
+ 	sched_autogroup_exit_task(tsk);

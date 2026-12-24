@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 17:03:18 +0800
+Subject: [PATCH] wasm: deliver pidfd signals to native processes
+
+Use the PID pinned by the guest pidfd for process and group delivery.
+Preserve the original namespace, permission and siginfo checks and
+resolve image changes before choosing local or host delivery.
+
+Reject thread-directed requests and user-supplied siginfo for native
+targets. The host interface only carries a process and signal number.
+Pass the full signal metadata to emulated recipients.
+---
+ arch/wasm/include/asm/native.h   |  7 ++++-
+ arch/wasm/kernel/native_reexec.h |  2 +-
+ arch/wasm/kernel/native_user.c   | 51 +++++++++++++++++++++++---------
+ kernel/signal.c                  | 17 +++++++----
+ 4 files changed, 56 insertions(+), 21 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -4,6 +4,7 @@
+ #define _ASM_WASM_NATIVE_H
+ 
+ #include <linux/bug.h>
++#include <linux/pid_types.h>
+ #include <asm/page.h>
+ 
+ #define WASM_IRQ_SOCK	15	/* Native host socket completions */
+@@ -40,7 +41,11 @@ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		     const struct open_how *args, bool strict);
+ 
+ struct task_struct;
+-int uk_native_kill_permission(struct task_struct *target, int sig);
++struct pid;
++struct kernel_siginfo;
++int uk_native_kill_permission(struct task_struct *target, int sig, struct kernel_siginfo *info);
++int uk_native_pidfd_send_signal(struct pid *pid, enum pid_type type, struct kernel_siginfo *info,
++				bool supplied);
+ int uk_native_kill(pid_t pid, int sig);
+ void uk_native_reparent(struct task_struct *child);
+ struct uk_yield_req;
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -348,7 +348,7 @@ static long native_waiter_kill(struct native_task *sender, struct ukn_request *r
+ 	}
+ 	if (!pid)
+ 		return -ESRCH;
+-	ret = native_kill_pid(pid, sig, PIDTYPE_TGID);
++	ret = native_kill_pid(pid, sig, PIDTYPE_TGID, SEND_SIG_NOINFO, false);
+ 	put_pid(pid);
+ 	return ret;
+ }
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -288,7 +288,7 @@ static void native_signal_ready(struct native_task *n)
+  * host task. Prefer any live binding and never use a detached waiter.
+  */
+ static struct native_task *native_signal_target(struct task_struct *target,
+-					       unsigned long tried,
++					       unsigned long tried, bool supported,
+ 					       u64 *task, u64 *epoch)
+ {
+ 	struct native_task *n, *live = NULL;
+@@ -312,16 +312,24 @@ static struct native_task *native_signal_target(struct task_struct *target,
+ 	}
+ 	if (!live)
+ 		return native ? ERR_PTR(-ESRCH) : NULL;
++	/* The host RPC can address a process but cannot target a specific
++	 * thread or carry user-supplied siginfo. Decide only after resolving
++	 * any image change, so local recipients retain the full Linux ABI.
++	 */
++	if (!supported)
++		return ERR_PTR(-EOPNOTSUPP);
+ 	live->signallers++;
+ 	*task = live->task;
+ 	return live;
+ }
+ 
+-/* Only userspace kill and native waiter forwarding enter here. Keep
+- * the original delivery scope if an exec has resumed emulation.
++/* Keep the original delivery scope and siginfo if an exec has resumed
++ * emulation while the caller held a reference to this PID.
+  */
+-static int native_kill_pid(struct pid *pid, int sig, enum pid_type type)
++static int native_kill_pid(struct pid *pid, int sig, enum pid_type type,
++			   struct kernel_siginfo *info, bool supplied)
+ {
++	bool supported = !supplied && type != PIDTYPE_PID;
+ 	unsigned long tried = 0;
+ 	struct task_struct *p;
+ 	struct native_task *n;
+@@ -336,16 +344,16 @@ static int native_kill_pid(struct pid *pid, int sig, enum pid_type type)
+ 			ret = -ESRCH;
+ 			break;
+ 		}
+-		ret = uk_native_kill_permission(p, sig);
++		ret = uk_native_kill_permission(p, sig, info);
+ 		if (ret)
+ 			break;
+-		n = native_signal_target(p, tried, &task, &epoch);
++		n = native_signal_target(p, tried, supported, &task, &epoch);
+ 		if (IS_ERR(n)) {
+ 			ret = PTR_ERR(n);
+ 			break;
+ 		}
+ 		if (!n) {
+-			ret = sig ? do_send_sig_info(sig, SEND_SIG_NOINFO, p, type) : 0;
++			ret = sig ? do_send_sig_info(sig, info, p, type) : 0;
+ 			/* A concurrent de_thread can replace a leader. */
+ 			if (ret != -ESRCH || p == pid_task(pid, PIDTYPE_PID))
+ 				break;
+@@ -407,6 +415,7 @@ struct native_group_signal {
+ 		struct pid *tgid;
+ 		unsigned int order;
+ 	} targets[UKN_SLOTS];
++	struct kernel_siginfo *info;
+ 	enum pid_type type;
+ 	unsigned int slots, count, last;
+ 	int result;
+@@ -447,13 +456,15 @@ static void native_group_member(struct native_group_signal *group, struct task_s
+ 		return;
+ 	}
+ 	/* Preserve Linux's ordering against concurrent fork for local tasks. */
+-	err = group_send_sig_info(sig, SEND_SIG_NOINFO, p, group->type);
++	err = group_send_sig_info(sig, group->info, p, group->type);
+ 	native_group_result(group, group->count, err);
+ }
+ 
+-static int native_kill_group(pid_t pid, int sig)
++static int native_kill_group(pid_t pid, struct pid *pgid, int sig,
++			     struct kernel_siginfo *info, bool supplied)
+ {
+ 	struct native_group_signal group = {
++		.info = info,
+ 		.type = pid == -1 ? PIDTYPE_MAX : PIDTYPE_PGID,
+ 	};
+ 	struct task_struct *p;
+@@ -480,8 +491,12 @@ static int native_kill_group(pid_t pid, int sig)
+ 			if (task_pid_vnr(p) > 1 && !same_thread_group(p, current))
+ 				native_group_member(&group, p, sig);
+ 	} else {
+-		struct pid *pgid = pid ? find_vpid(-pid) : task_pgrp(current);
+-
++		/* PIDFD_SIGNAL_PROCESS_GROUP uses the pinned PID itself.
++		 * A group can outlive its leader, and a stale pidfd must
++		 * never find another group by numeric PID.
++		 */
++		if (!pgid)
++			pgid = pid ? find_vpid(-pid) : task_pgrp(current);
+ 		do_each_pid_task(pgid, PIDTYPE_PGID, p) {
+ 			native_group_member(&group, p, sig);
+ 		} while_each_pid_task(pgid, PIDTYPE_PGID, p);
+@@ -495,22 +510,30 @@ static int native_kill_group(pid_t pid, int sig)
+ 		if (!group.targets[i].order)
+ 			continue;
+ 		target = group.targets[i].tgid;
+-		err = native_kill_pid(target, sig, group.type);
++		err = native_kill_pid(target, sig, group.type, info, supplied);
+ 		put_pid(target);
+ 		native_group_result(&group, group.targets[i].order, err);
+ 	}
+ 	return group.count ? group.result : -ESRCH;
+ }
+ 
++int uk_native_pidfd_send_signal(struct pid *pid, enum pid_type type, struct kernel_siginfo *info,
++				bool supplied)
++{
++	if (type == PIDTYPE_PGID)
++		return native_kill_group(0, pid, info->si_signo, info, supplied);
++	return native_kill_pid(pid, info->si_signo, type, info, supplied);
++}
++
+ int uk_native_kill(pid_t pid, int sig)
+ {
+ 	struct pid *target;
+ 	int ret;
+ 
+ 	if (pid <= 0)
+-		return native_kill_group(pid, sig);
++		return native_kill_group(pid, NULL, sig, SEND_SIG_NOINFO, false);
+ 	target = find_get_pid(pid);
+-	ret = native_kill_pid(target, sig, PIDTYPE_TGID);
++	ret = native_kill_pid(target, sig, PIDTYPE_TGID, SEND_SIG_NOINFO, false);
+ 	put_pid(target);
+ 	return ret;
+ }
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -843,12 +843,12 @@ static int check_kill_permission(int sig, struct kernel_siginfo *info,
+ }
+ 
+ #ifdef CONFIG_KW_NATIVE
+-/* Process-directed kill from userspace, including an emulated child
+- * identified by a native wait helper. Caller holds rcu_read_lock().
++/* Preserve the original userspace signal metadata for security hooks.
++ * Caller holds rcu_read_lock().
+  */
+-int uk_native_kill_permission(struct task_struct *target, int sig)
++int uk_native_kill_permission(struct task_struct *target, int sig, struct kernel_siginfo *info)
+ {
+-	return check_kill_permission(sig, SEND_SIG_NOINFO, target);
++	return check_kill_permission(sig, info, target);
+ }
+ #endif
+ 
+@@ -4046,7 +4046,7 @@ static bool si_code_reserved_to_kernel(int si_code)
+ SYSCALL_DEFINE2(kill, pid_t, pid, int, sig)
+ {
+ #ifdef CONFIG_KW_NATIVE
+-	/* Keep kernel-generated signals and pidfd paths local. */
++	/* Keep kernel-generated signals local. */
+ 	if (uk_native_proxy_enabled())
+ 		return uk_native_kill(pid, sig);
+ #endif
+@@ -4140,6 +4140,13 @@ static int do_pidfd_send_signal(struct pid *pid, int sig, enum pid_type type,
+ 		prepare_kill_siginfo(sig, &kinfo, type);
+ 	}
+ 
++#ifdef CONFIG_KW_NATIVE
++	/* The caller pins this PID through the pidfd or an explicit reference.
++	 * Keep its identity and the scope selected above across an exec.
++	 */
++	if (uk_native_proxy_enabled())
++		return uk_native_pidfd_send_signal(pid, type, &kinfo, !!info);
++#endif
+ 	if (type == PIDTYPE_PGID)
+ 		return kill_pgrp_info(sig, &kinfo, pid);
+ 

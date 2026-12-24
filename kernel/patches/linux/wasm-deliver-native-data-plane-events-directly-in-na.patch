@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel <unkernel@localhost>
+Date: Thu, 24 Dec 2026 05:08:22 +0800
+Subject: [PATCH] wasm: deliver native data-plane events directly in native_irq
+
+---
+ arch/wasm/kernel/native_user.c | 209 +++++++++++++++++++++++++--------
+ 1 file changed, 159 insertions(+), 50 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -253,7 +253,7 @@ static struct native_task *native_claim(struct native_task *creator)
+ 	n->exit_status = -1;
+ 	n->start_error = creator ? 0 : 1; /* 1 = launch in progress */
+ 
+-	guard(spinlock)(&native_lock);
++	guard(spinlock_irqsave)(&native_lock);
+ 	if (offline)
+ 		return ERR_PTR(-EIO);
+ 	if (binding_count >= task_limit || last_generation == U32_MAX)
+@@ -285,7 +285,7 @@ static void native_signal_ready_locked(struct signal_struct *sig)
+ 
+ static void native_signal_ready(struct signal_struct *sig)
+ {
+-	guard(spinlock)(&native_lock);
++	guard(spinlock_irqsave)(&native_lock);
+ 	native_signal_ready_locked(sig);
+ }
+ 
+@@ -298,7 +298,7 @@ static bool native_signal_pause(struct signal_struct *sig, struct native_task *n
+ 	struct native_task *peer;
+ 	unsigned long index;
+ 
+-	scoped_guard(spinlock, &native_lock) {
++	scoped_guard(spinlock_irqsave, &native_lock) {
+ 		/* Pair with native_claim(). Reject if a child clone is in flight. */
+ 		xa_for_each(&native_tasks, index, peer)
+ 			if (peer->creator && peer->creator->owner &&
+@@ -307,7 +307,7 @@ static bool native_signal_pause(struct signal_struct *sig, struct native_task *n
+ 		WRITE_ONCE(sig->native_changing, true);
+ 	}
+ 	wait_event(sig->native_signal_wait, !READ_ONCE(sig->native_signallers));
+-	guard(spinlock)(&native_lock);
++	guard(spinlock_irqsave)(&native_lock);
+ 	if (sig->native_host_killed || (n && n->exit_status >= 0)) {
+ 		native_signal_ready_locked(sig);
+ 		return false;
+@@ -338,7 +338,7 @@ static int native_kill_pid(struct pid *pid, int sig, enum pid_type type,
+ 		ret = uk_native_kill_permission(p, sig, info);
+ 		if (ret)
+ 			break;
+-		scoped_guard(spinlock, &native_lock) {
++		scoped_guard(spinlock_irqsave, &native_lock) {
+ 			sig_st = p->signal;
+ 			if (sig_st->native_changing) {
+ 				epoch = sig_st->native_signal_epoch;
+@@ -385,7 +385,7 @@ static int native_kill_pid(struct pid *pid, int sig, enum pid_type type,
+ 		}
+ 
+ 		ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, proc_id, sig, 0);
+-		scoped_guard(spinlock, &native_lock) {
++		scoped_guard(spinlock_irqsave, &native_lock) {
+ 			if (!ret && sig == SIGKILL)
+ 				sig_st->native_host_killed = true;
+ 			if (!--sig_st->native_signallers)
+@@ -472,16 +472,18 @@ static int native_kill_group(pid_t pid, struct pid *pgid, int sig,
+ 	/* Grow outside both locks. Only bindings, not all guest processes,
+ 	 * can need a deferred reference.
+ 	 */
++	unsigned long irq_flags;
++
+ 	for (;;) {
+ 		capacity = READ_ONCE(binding_count);
+ 		targets = kvcalloc(capacity, sizeof(*targets), GFP_KERNEL);
+ 		if (!targets)
+ 			return -ENOMEM;
+ 		read_lock(&tasklist_lock);
+-		spin_lock(&native_lock);
++		spin_lock_irqsave(&native_lock, irq_flags);
+ 		if (binding_count <= capacity)
+ 			break;
+-		spin_unlock(&native_lock);
++		spin_unlock_irqrestore(&native_lock, irq_flags);
+ 		read_unlock(&tasklist_lock);
+ 		kvfree(no_free_ptr(targets));
+ 	}
+@@ -495,7 +497,7 @@ static int native_kill_group(pid_t pid, struct pid *pgid, int sig,
+ 		if (sig_st->native_changing || sig_st->native_process_id)
+ 			group.targets[group.slots++].tgid = task_tgid(n->owner);
+ 	}
+-	spin_unlock(&native_lock);
++	spin_unlock_irqrestore(&native_lock, irq_flags);
+ 	if (pid == -1) {
+ 		for_each_process(p)
+ 			if (task_pid_vnr(p) > 1 && !same_thread_group(p, current))
+@@ -549,9 +551,10 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
+ 	struct native_runtime *rt = n->runtime;
+ 	struct ukn_slot *frame = n->frame;
+ 	struct task_struct *owner;
++	unsigned long flags;
+ 	u64 kill;
+ 
+-	spin_lock(&native_lock);
++	spin_lock_irqsave(&native_lock, flags);
+ 	owner = n->owner;
+ 	if (owner) {
+ 		struct signal_struct *sig = owner->signal;
+@@ -580,7 +583,7 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
+ 	/* A waiter receives its reply at group exit, not on image change. */
+ 	kill = n->waiter.id ? 0 : n->task;
+ 	native_retire_locked(n);
+-	spin_unlock(&native_lock);
++	spin_unlock_irqrestore(&native_lock, flags);
+ 	native_relay_on_exit(n, n->exit_status >= 0 ? n->exit_status : (current->exit_code & 0xffff),
+ 			     n->group_exit);
+ 	native_free_frame(frame, sizeof(*frame));
+@@ -658,11 +661,12 @@ static int native_created(const struct ukn_request *req)
+ {
+ 	struct native_task *n, *creator;
+ 	struct task_struct *child;
++	unsigned long flags;
+ 
+-	spin_lock(&native_lock);
++	spin_lock_irqsave(&native_lock, flags);
+ 	n = xa_load(&native_tasks, req->slot);
+ 	if (!n || n->generation != req->generation || !n->creator) {
+-		spin_unlock(&native_lock);
++		spin_unlock_irqrestore(&native_lock, flags);
+ 		return 0;
+ 	}
+ 	creator = n->creator;
+@@ -670,7 +674,7 @@ static int native_created(const struct ukn_request *req)
+ 	if (!child || creator == n || child == creator->owner ||
+ 	    !req->task || req->arch != NATIVE_APP_ARCH ||
+ 	    req->result <= 0 || req->result > INT_MAX) {
+-		spin_unlock(&native_lock);
++		spin_unlock_irqrestore(&native_lock, flags);
+ 		return -EIO;
+ 	}
+ 	if (thread_group_leader(child)) {
+@@ -688,7 +692,7 @@ static int native_created(const struct ukn_request *req)
+ 	{
+ 		struct relay_binding *crb = n->relay;
+ 
+-		spin_unlock(&native_lock);
++		spin_unlock_irqrestore(&native_lock, flags);
+ 		if (crb)
+ 			native_relay_on_created(crb, req->result);
+ 	}
+@@ -994,7 +998,7 @@ static int native_deliver(const struct ukn_request *req)
+ 	}
+ 	if (req->type == UKN_CREATE_TASK)
+ 		return native_created(req);
+-	guard(spinlock)(&native_lock);
++	guard(spinlock_irqsave)(&native_lock);
+ 	n = xa_load(&native_tasks, req->slot);
+ 	/* A late event can race both retirement and immediate index reuse. */
+ 	if (!n || n->generation != req->generation)
+@@ -1088,7 +1092,7 @@ static void native_waiter_lost(u32 slot, u32 generation)
+ {
+ 	struct pid *pid;
+ 
+-	scoped_guard(spinlock, &native_lock) {
++	scoped_guard(spinlock_irqsave, &native_lock) {
+ 		struct native_task *n = xa_load(&native_tasks, slot);
+ 
+ 		if (!n || n->task || !n->waiter.tgid || (generation && n->generation != generation))
+@@ -1099,25 +1103,41 @@ static void native_waiter_lost(u32 slot, u32 generation)
+ 	put_pid(pid);
+ }
+ 
+-/* Drain every slot, including EXIT while its owner sleeps in read(2). */
+-static void native_receive(struct work_struct *work)
++static DEFINE_SPINLOCK(recv_lock);
++static bool recv_work_active;
++static bool recv_irq_seen;
++static bool recv_has_deferred;
++static struct ukn_request recv_deferred_req;
++static long recv_deferred_err;
++
++/* Data-plane events only touch native_lock and wake_up_all() so they are
++ * safe to deliver directly inside hardirq without hopping through kworker.
++ * Control events (CREATE_TASK, DROP_MAP, EXIT, CANCEL_SYSCALL) defer to
++ * receive_work while preserving strict FIFO causal ordering.
++ */
++static bool native_is_fast_event(const struct ukn_request *req)
++{
++	switch (req->type) {
++	case UKN_SYSCALL:
++	case UKN_COPIED:
++	case UKN_HOST_RESULT:
++	case UKN_FAULT:
++	case UKN_EMU_WAIT:
++	case UKN_STAGED:
++	case UKN_EXEC:
++	case UKN_LAUNCH_FAILED:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void native_go_offline(void)
+ {
+-	struct ukn_request req = { };
+-	u64 gpa = uk_ptr_to_gpa(&req, sizeof(req));
+ 	struct native_task *n;
+ 	unsigned long index;
+ 
+-	for (;;) {
+-		long ret = uk_native_host(UK_YIELD_NATIVE_RECV, gpa, 0, 0);
+-
+-		if (ret == -EAGAIN)
+-			return;
+-		if (ret || native_deliver(&req))
+-			break;
+-		if (req.type == UKN_EXIT && req.generation)
+-			native_waiter_lost(req.slot, req.generation);
+-	}
+-	scoped_guard(spinlock, &native_lock) {
++	scoped_guard(spinlock_irqsave, &native_lock) {
+ 		offline = true;
+ 		xa_for_each(&native_tasks, index, n) {
+ 			if (n->task || (n->owner && n->start_error > 0))
+@@ -1128,7 +1148,7 @@ static void native_receive(struct work_struct *work)
+ 	for (index = 0;;) {
+ 		struct pid *pid = NULL;
+ 
+-		scoped_guard(spinlock, &native_lock) {
++		scoped_guard(spinlock_irqsave, &native_lock) {
+ 			xa_for_each_start(&native_tasks, index, n, index) {
+ 				if (!n->task && n->waiter.tgid) {
+ 					pid = get_pid(n->waiter.tgid);
+@@ -1144,12 +1164,101 @@ static void native_receive(struct work_struct *work)
+ 	}
+ }
+ 
++/* Drain deferred control events and any queued follow-ups in FIFO order. */
++static void native_receive(struct work_struct *work)
++{
++	struct ukn_request req = { };
++	u64 gpa = uk_ptr_to_gpa(&req, sizeof(req));
++	unsigned long flags;
++	bool have_first = false;
++	long first_err = 0;
++
++	spin_lock_irqsave(&recv_lock, flags);
++	first_err = recv_deferred_err;
++	recv_deferred_err = 0;
++	if (recv_has_deferred) {
++		req = recv_deferred_req;
++		recv_has_deferred = false;
++		have_first = true;
++	}
++	spin_unlock_irqrestore(&recv_lock, flags);
++
++	if (first_err)
++		goto offline_out;
++
++	for (;;) {
++		if (!have_first) {
++			long ret = uk_native_host(UK_YIELD_NATIVE_RECV, gpa, 0, 0);
++
++			if (ret == -EAGAIN) {
++				spin_lock_irqsave(&recv_lock, flags);
++				if (recv_irq_seen) {
++					recv_irq_seen = false;
++					spin_unlock_irqrestore(&recv_lock, flags);
++					continue;
++				}
++				recv_work_active = false;
++				spin_unlock_irqrestore(&recv_lock, flags);
++				return;
++			}
++			if (ret)
++				goto offline_out;
++		}
++		have_first = false;
++		if (native_deliver(&req))
++			goto offline_out;
++		if (req.type == UKN_EXIT && req.generation)
++			native_waiter_lost(req.slot, req.generation);
++	}
++
++offline_out:
++	native_go_offline();
++	spin_lock_irqsave(&recv_lock, flags);
++	recv_work_active = false;
++	recv_irq_seen = false;
++	spin_unlock_irqrestore(&recv_lock, flags);
++}
++
+ static DECLARE_WORK(receive_work, native_receive);
+ 
+ static irqreturn_t native_irq(int irq, void *dev_id)
+ {
+-	queue_work(system_dfl_wq, &receive_work);
+-	return IRQ_HANDLED;
++	struct ukn_request req = { };
++	u64 gpa = uk_ptr_to_gpa(&req, sizeof(req));
++	unsigned long flags;
++
++	spin_lock_irqsave(&recv_lock, flags);
++	if (recv_work_active) {
++		recv_irq_seen = true;
++		spin_unlock_irqrestore(&recv_lock, flags);
++		return IRQ_HANDLED;
++	}
++	spin_unlock_irqrestore(&recv_lock, flags);
++
++	for (;;) {
++		long ret = uk_native_host(UK_YIELD_NATIVE_RECV, gpa, 0, 0);
++
++		if (ret == -EAGAIN)
++			return IRQ_HANDLED;
++		if (!ret && native_is_fast_event(&req)) {
++			int err = native_deliver(&req);
++
++			if (!err)
++				continue;
++			ret = err;
++		}
++		spin_lock_irqsave(&recv_lock, flags);
++		if (ret) {
++			recv_deferred_err = ret;
++		} else {
++			recv_deferred_req = req;
++			recv_has_deferred = true;
++		}
++		recv_work_active = true;
++		spin_unlock_irqrestore(&recv_lock, flags);
++		queue_work(system_dfl_wq, &receive_work);
++		return IRQ_HANDLED;
++	}
+ }
+ 
+ /* A private mm must not accumulate the parent's scratch mappings on
+@@ -1410,7 +1519,7 @@ static void native_collect_stats(struct native_proc_counts *out)
+ 	unsigned long index;
+ 
+ 	memset(out, 0, sizeof(*out));
+-	guard(spinlock)(&native_lock);
++	guard(spinlock_irqsave)(&native_lock);
+ 	xa_for_each(&native_tasks, index, n) {
+ 		out->active += n->owner && (!n->creator || n->owner != n->creator->owner);
+ 		out->slots += n->owner || n->task || n->waiter.tgid;
+@@ -1563,7 +1672,7 @@ static int native_wait_request(struct native_task *n, struct ukn_request *req, b
+ 		} else {
+ 			ret = wait_event_interruptible(n->wait, native_request_ready(n));
+ 		}
+-		scoped_guard(spinlock, &native_lock) {
++		scoped_guard(spinlock_irqsave, &native_lock) {
+ 			if (ret || !n->pending)
+ 				return ret ?: -EIO;
+ 			*req = n->request;
+@@ -1587,7 +1696,7 @@ static int native_wait_request(struct native_task *n, struct ukn_request *req, b
+ 			      native_relay_fault(n, req) : native_fault(n, req);
+ 		ret = uk_native_host(UK_YIELD_NATIVE_SEND,
+ 				     uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
+-		scoped_guard(spinlock, &native_lock)
++		scoped_guard(spinlock_irqsave, &native_lock)
+ 			n->in_call = nested;
+ 		if (ret == -ENOENT)
+ 			wait_event(n->wait, READ_ONCE(n->exit_status) >= 0);
+@@ -1739,10 +1848,10 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	/* Leave the task in TASK_NEW until CREATE_TASK publishes the binding. */
+ 	set_tsk_thread_flag(p, TIF_KW_NATIVE);
+ 	p->thread.native = child;
+-	spin_lock(&native_lock);
+-	child->owner = p;
+-	n->created_tid = 0;
+-	spin_unlock(&native_lock);
++	scoped_guard(spinlock_irqsave, &native_lock) {
++		child->owner = p;
++		n->created_tid = 0;
++	}
+ 
+ 	ret = native_continue_gen(n, req, UKN_CONTINUE_REPORT, child->slot, child->generation);
+ 	if (n->fork_locked) {
+@@ -1750,14 +1859,14 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 		mutex_unlock(&n->runtime->lock);
+ 	}
+ 
+-	spin_lock(&native_lock);
+-	tid = n->created_tid;
+-	if (!tid) {
+-		/* No host child. Run the guest's ordinary release path once. */
+-		child->creator = NULL;
+-		child->exit_status = 0;
++	scoped_guard(spinlock_irqsave, &native_lock) {
++		tid = n->created_tid;
++		if (!tid) {
++			/* No host child. Run the guest's ordinary release path once. */
++			child->creator = NULL;
++			child->exit_status = 0;
++		}
+ 	}
+-	spin_unlock(&native_lock);
+ 	if (!tid)
+ 		wake_up_new_task(p);
+ 	native_check_exit(n);
+@@ -2660,7 +2769,7 @@ void uk_native_user_loop(struct pt_regs *regs)
+ 		/* Once the host reads this reply it can immediately submit and
+ 		 * cancel a new connect. Retire only the completed request.
+ 		 */
+-		scoped_guard(spinlock, &native_lock) {
++		scoped_guard(spinlock_irqsave, &native_lock) {
+ 			n->in_call = false;
+ 			if (n->cancelled) {
+ 				WRITE_ONCE(n->cancelled, false);

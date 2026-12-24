@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 16:25:49 +0800
+Subject: [PATCH] wasm: split shared native file tables on exec
+
+Prepare private copies of the guest file table and runtime descriptor
+index before the host exec. Serialize with other file operations until
+the host reports success, then publish the pair before begin_new_exec.
+Discard the provisional copies on failure to preserve CLONE_FILES.
+
+Pin the private registry for a child's emulation waiter. Recheck
+runtime inheritance under the table lock and count shared users when
+deciding whether the initial binding can retire.
+---
+ arch/wasm/kernel/native_reexec.h | 111 ++++++++++++++++++++++---------
+ arch/wasm/kernel/native_user.c   |  74 ++++++++++++++-------
+ 2 files changed, 130 insertions(+), 55 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -3,6 +3,8 @@
+ #ifndef WASM_NATIVE_REEXEC_H
+ #define WASM_NATIVE_REEXEC_H
+ 
++static long native_exec_files(struct native_task *n, bool emulate);
++
+ /* The host still owns the old image while its launcher stages a pinned
+  * executable and the final arguments selected by the guest binfmt chain.
+  * The guest keeps the same binding and updates the outstanding request
+@@ -39,13 +41,11 @@ static long native_stage_exec(struct native_task *n, struct ukn_exec *exec)
+ 	if (event.result)
+ 		return event.result;
+ 
+-	ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
++	ret = native_exec_files(n, false);
+ 	if (ret)
+ 		return ret;
+-	if (req->result)
+-		return req->result < 0 ? req->result : -EPROTO;
+ 	n->exec->committed = true;
+-	n->streams = streams;
++	n->streams = native_streams(current->files, NULL);
+ 	return 0;
+ }
+ 
+@@ -149,8 +149,10 @@ static bool native_can_emulate(struct native_task *n)
+ 	unsigned long fd;
+ 	void *entry;
+ 
++	lockdep_assert_held(&rt->lock);
+ 	if (n->initial) {
+-		if (refcount_read(&rt->family->refs) != 1)
++		/* A family counts tables. CLONE_FILES adds a table user. */
++		if (refcount_read(&rt->family->refs) != 1 || refcount_read(&rt->refs) != 1)
+ 			return false;
+ 	} else {
+ 		guard(read_lock)(&tasklist_lock);
+@@ -169,46 +171,28 @@ static void native_waiter_put(struct native_waiter *waiter)
+ 	native_runtime_put(waiter->runtime);
+ }
+ 
+-/* Called with credentials checked and before begin_new_exec commits.
+- * Executing the host waiter wakes a vfork parent, which can immediately
++/* Executing the host waiter wakes a vfork parent, which can immediately
+  * signal the child. Publish the signal target before requesting that exec.
++ * Pin the child's private registry so the waiter never owns the parent's.
+  */
+-int uk_native_prepare_emulation(struct linux_binprm *bprm)
++static long native_exec_waiter(struct native_task *n, struct native_runtime *rt)
+ {
+-	struct native_task *n;
++	struct ukn_request *req = n->exec->request;
+ 	struct native_waiter saved;
+-	struct ukn_request *req;
+ 	long ret;
+ 
+-	if (!test_thread_flag(TIF_KW_NATIVE))
+-		return 0;
+-	n = native_current();
+-	if (!n || !n->exec)
+-		return -EOPNOTSUPP;
+-	if (n->exec->committed)
+-		return 0;
+-	if (!native_signal_pause(n))
+-		return -EINTR;
+-	if (n->initial)
+-		return 0;
+-	req = n->exec->request;
+ 	scoped_guard(spinlock, &native_lock) {
+ 		if (!n->task || n->waiter.tgid)
+ 			return -EIO;
+ 		n->waiter.tgid = get_pid(task_tgid(current));
+-		n->waiter.runtime = n->runtime;
+-		refcount_inc(&n->runtime->refs);
++		n->waiter.runtime = rt;
++		refcount_inc(&rt->refs);
+ 	}
+ 
+ 	ret = native_continue(n, req, UKN_EXEC_WAITER, 0);
+ 	if (!ret && req->type == UKN_EMU_WAIT && req->id && !req->result) {
+-		bprm->point_of_no_return = true;
+ 		scoped_guard(spinlock, &native_lock)
+ 			n->waiter.id = req->id;
+-		/* A vfork parent may keep using this mm after exec_mmap. */
+-		native_unmap(n);
+-		n->buffer = NULL;
+-		n->guard = NULL;
+ 		return 0;
+ 	}
+ 
+@@ -225,6 +209,69 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
+ 	return req->type == UKN_HOST_RESULT && req->result < 0 ? req->result : -EPROTO;
+ }
+ 
++/* Take the snapshot after staging. The host rejects pending installs
++ * and reports the outcome of the actual exec while we exclude any other
++ * changes. Only a successful exec can break CLONE_FILES sharing.
++ */
++static long native_exec_files(struct native_task *n, bool emulate)
++{
++	struct ukn_request *req = n->exec->request;
++	struct native_runtime *rt = n->runtime;
++	struct native_split split = {};
++	long ret;
++
++	mutex_lock(&rt->lock);
++	/* A peer may have cleared FD_CLOEXEC since the initial check. */
++	if (emulate && !native_can_emulate(n)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	ret = native_split_prepare(rt, &split);
++	if (ret)
++		goto out;
++	if (emulate) {
++		if (!n->initial)
++			ret = native_exec_waiter(n, split.runtime ?: rt);
++	} else {
++		ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
++		if (!ret)
++			ret = req->result > 0 ? -EPROTO : req->result;
++	}
++	if (!ret)
++		native_split_commit(n, &split);
++out:
++	mutex_unlock(&rt->lock);
++	native_split_put(&split);
++	return ret;
++}
++
++/* Called with credentials checked and before begin_new_exec commits. */
++int uk_native_prepare_emulation(struct linux_binprm *bprm)
++{
++	struct native_task *n;
++	long ret;
++
++	if (!test_thread_flag(TIF_KW_NATIVE))
++		return 0;
++	n = native_current();
++	if (!n || !n->exec)
++		return -EOPNOTSUPP;
++	if (n->exec->committed)
++		return 0;
++	if (!native_signal_pause(n))
++		return -EINTR;
++	ret = native_exec_files(n, true);
++	if (ret || n->initial)
++		return ret;
++
++	bprm->point_of_no_return = true;
++	/* A vfork parent may keep using this mm after exec_mmap. */
++	native_unmap(n);
++	n->buffer = NULL;
++	n->guard = NULL;
++	return 0;
++}
++
+ /* A new native binding can take over the same guest task after an
+  * intervening emulated image. Only the final group exit completes the
+  * original parent's wait. Retire the request before the host can exit.
+@@ -331,8 +378,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 
+ 	if (req->result < 0)
+ 		return req->result;
+-	if (!n->runtime || !thread_group_leader(current) || !thread_group_empty(current) ||
+-	    refcount_read(&n->runtime->refs) != 1 || atomic_read(&current->files->count) != 1)
++	if (!n->runtime || !thread_group_leader(current) || !thread_group_empty(current))
+ 		return -EOPNOTSUPP;
+ 	if (size < sizeof(*input) || size > sizeof(*input) + PATH_MAX + UKN_ARG_MAX)
+ 		return -E2BIG;
+@@ -351,7 +397,8 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 	flags = input->flags;
+ 	ctx.blocked = input->blocked;
+ 	ctx.ignored = input->ignored;
+-	ctx.allow_emu = native_can_emulate(n);
++	scoped_guard(mutex, &n->runtime->lock)
++		ctx.allow_emu = native_can_emulate(n);
+ 	kvfree(no_free_ptr(input));
+ 	n->exec = &ctx;
+ 	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -847,8 +847,8 @@ static int native_validate(struct linux_binprm *bprm)
+ static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
+ static void native_exec_close(struct native_task *n);
+ 
+-/* Only the original guest process can resume emulation. Native images
+- * still require a successful host commit before begin_new_exec.
++/* The final guest ELF needs a safe transition to emulation. Native
++ * images require a successful host commit before begin_new_exec.
+  */
+ bool uk_native_exec_blocked(const struct linux_binprm *bprm)
+ {
+@@ -2075,11 +2075,54 @@ static void native_apply_range(struct native_runtime *rt, unsigned int first,
+ 	}
+ }
+ 
++/* Both exec and CLOSE_RANGE_UNSHARE must copy reservations as well as
++ * real files. Keep the original table locked through the host decision.
++ * Drop the unselected pair after unlocking, even on allocation failure.
++ */
++struct native_split {
++	struct files_struct *files;
++	struct native_runtime *runtime;
++};
++
++static int native_split_prepare(struct native_runtime *rt, struct native_split *split)
++{
++	struct files_struct *files;
++	int ret;
++
++	lockdep_assert_held(&rt->lock);
++	if (refcount_read(&rt->refs) == 1 && atomic_read(&current->files->count) == 1)
++		return 0;
++	ret = native_copy_runtime(&split->runtime, rt);
++	if (ret)
++		return ret;
++	files = dup_fd(current->files, NULL);
++	if (IS_ERR(files))
++		return PTR_ERR(files);
++	split->files = files;
++	return uk_native_restore_fds(files, &split->runtime->flags);
++}
++
++static void native_split_commit(struct native_task *n, struct native_split *split)
++{
++	lockdep_assert_held(&n->runtime->lock);
++	if (split->files) {
++		native_swap_files(&split->files);
++		swap(n->runtime, split->runtime);
++	}
++}
++
++static void native_split_put(struct native_split *split)
++{
++	if (split->files)
++		put_files_struct(split->files);
++	native_runtime_put(split->runtime);
++}
++
+ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 			       struct ukn_slot *slot)
+ {
+-	struct native_runtime *rt = n->runtime, *copy = NULL;
+-	struct files_struct *files = NULL;
++	struct native_runtime *rt = n->runtime;
++	struct native_split split = {};
+ 	unsigned int first = READ_ONCE(slot->args[0]);
+ 	unsigned int last = READ_ONCE(slot->args[1]);
+ 	unsigned int flags = READ_ONCE(slot->args[2]);
+@@ -2098,18 +2141,8 @@ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 	 * allocation before the host can commit its unshare.
+ 	 */
+ 	mutex_lock(&rt->lock);
+-	if ((flags & CLOSE_RANGE_UNSHARE) &&
+-	    (refcount_read(&rt->refs) > 1 || atomic_read(&current->files->count) > 1)) {
+-		ret = native_copy_runtime(&copy, rt);
+-		if (ret)
+-			goto out;
+-		files = dup_fd(current->files, NULL);
+-		if (IS_ERR(files)) {
+-			ret = PTR_ERR(files);
+-			files = NULL;
+-			goto out;
+-		}
+-		ret = uk_native_restore_fds(files, &copy->flags);
++	if (flags & CLOSE_RANGE_UNSHARE) {
++		ret = native_split_prepare(rt, &split);
+ 		if (ret)
+ 			goto out;
+ 	}
+@@ -2117,10 +2150,7 @@ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 	err = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
+ 	ret = req->result;
+ 	if (!err && !ret) {
+-		if (files) {
+-			native_swap_files(&files);
+-			swap(n->runtime, copy);
+-		}
++		native_split_commit(n, &split);
+ 		native_apply_range(n->runtime, first, last, flags & CLOSE_RANGE_CLOEXEC);
+ 	}
+ out:
+@@ -2128,9 +2158,7 @@ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 	/* Drop the old pair on success, the provisional pair on failure.
+ 	 * An interrupted transport also needs this cleanup before do_exit.
+ 	 */
+-	if (files)
+-		put_files_struct(files);
+-	native_runtime_put(copy);
++	native_split_put(&split);
+ 	if (err) {
+ 		native_check_exit(n);
+ 		do_exit(125 << 8);

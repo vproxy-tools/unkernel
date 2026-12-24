@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 13:48:15 +0800
+Subject: [PATCH] wasm: fault private native file mappings on demand
+
+Pin readable regular guest files with unique tokens shared by native
+threads. Handle page requests while waiting for syscalls, argument
+copies or host continuations. Keep file data separate from the active
+syscall payload and zero the tail of the last partial page.
+
+Drop tokens on host VMA release and clean up remaining records on
+group exit. Expose the active count through /proc/kw_native_maps.
+---
+ arch/wasm/kernel/native_maps.h | 199 +++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_user.c | 110 +++++++++++++-----
+ 2 files changed, 281 insertions(+), 28 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_maps.h
+
+diff --git a/arch/wasm/kernel/native_maps.h b/arch/wasm/kernel/native_maps.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_maps.h
+@@ -0,0 +1,199 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_MAPS_H
++#define WASM_NATIVE_MAPS_H
++
++/*
++ * The host VMA carries a VM-wide token, never a guest fd. Threads share
++ * ownership through native_runtime. The last VMA can disappear after all
++ * those threads have exited, so DROP_MAP must never find a reused token.
++ */
++struct native_mapping {
++	struct native_runtime *owner;
++	struct list_head link;
++	struct file *file;
++	unsigned long token;
++	loff_t start;
++};
++
++/* Separate from the fd mutex: an access during a host continuation can
++ * fault while its guest thread is holding that mutex.
++ */
++static DEFINE_MUTEX(native_map_lock);
++static DEFINE_XARRAY(native_maps);
++static unsigned long last_map_token;
++static unsigned long native_map_count;
++
++static int native_maps_show(struct seq_file *seq, void *unused)
++{
++	guard(mutex)(&native_map_lock);
++	seq_printf(seq, "%lu\n", native_map_count);
++	return 0;
++}
++
++static void native_drop_map(unsigned long token)
++{
++	struct native_mapping *map;
++
++	scoped_guard(mutex, &native_map_lock) {
++		map = xa_erase(&native_maps, token);
++		if (!map)
++			return;
++		list_del(&map->link);
++		native_map_count--;
++	}
++	fput(map->file);
++	kfree(map);
++}
++
++/* Session loss, fatal signals and failed host installations may race
++ * the final close notifications. Detach everything before releasing files.
++ */
++static void native_maps_exit(struct native_runtime *rt)
++{
++	struct native_mapping *map, *next;
++	LIST_HEAD(dead);
++
++	scoped_guard(mutex, &native_map_lock) {
++		list_splice_init(&rt->maps, &dead);
++		list_for_each_entry(map, &dead, link) {
++			xa_erase(&native_maps, map->token);
++			native_map_count--;
++		}
++	}
++	list_for_each_entry_safe(map, next, &dead, link) {
++		list_del(&map->link);
++		fput(map->file);
++		kfree(map);
++	}
++}
++
++static long native_register_map(struct native_runtime *rt, struct file *file, loff_t start)
++{
++	struct native_mapping *map;
++	long ret;
++
++	map = kmalloc_obj(*map);
++	if (!map)
++		return -ENOMEM;
++	guard(mutex)(&native_map_lock);
++	ret = -EOVERFLOW;
++	if (last_map_token < LONG_MAX) {
++		map->token = ++last_map_token;
++		ret = xa_insert(&native_maps, map->token, map, GFP_KERNEL);
++	}
++	if (ret) {
++		kfree(map);
++		return ret;
++	}
++	map->owner = rt;
++	map->file = get_file(file);
++	map->start = start;
++	list_add(&map->link, &rt->maps);
++	native_map_count++;
++	return map->token;
++}
++
++static bool native_is_mmap(const struct ukn_request *req)
++{
++	return (req->arch == UKN_X86_64 && req->nr == 9) ||
++	       (req->arch == UKN_AARCH64 && req->nr == __NR_mmap);
++}
++
++static long native_mmap(struct native_task *n, struct ukn_request *req,
++			 struct ukn_response *resp, struct ukn_slot *slot)
++{
++	unsigned long len = READ_ONCE(slot->args[1]);
++	unsigned long prot = READ_ONCE(slot->args[2]);
++	unsigned long flags = READ_ONCE(slot->args[3]);
++	unsigned int fd = READ_ONCE(slot->args[4]);
++	u64 offset = READ_ONCE(slot->args[5]);
++	struct file *file;
++	bool noexec;
++	long ret;
++
++	if (req->result < 0)
++		return req->result;
++	if (!len || !PAGE_ALIGNED(offset) || (flags & MAP_ANONYMOUS))
++		return -EINVAL;
++	len = PAGE_ALIGN(len);
++	if (!len)
++		return -ENOMEM;
++	if (offset > MAX_LFS_FILESIZE || len > MAX_LFS_FILESIZE - offset)
++		return -EOVERFLOW;
++	switch (flags & MAP_TYPE) {
++	case MAP_PRIVATE:
++		break;
++	case MAP_SHARED:
++	case MAP_SHARED_VALIDATE:
++		return -ENODEV;
++	default:
++		return -EINVAL;
++	}
++	if (flags & (MAP_GROWSDOWN | MAP_HUGETLB))
++		return -EINVAL;
++
++	CLASS(fd, ref)(fd);
++	if (fd_empty(ref))
++		return -EBADF;
++	file = fd_file(ref);
++	if (!(file->f_mode & FMODE_READ))
++		return -EACCES;
++	if (!S_ISREG(file_inode(file)->i_mode) || !can_mmap_file(file) ||
++	    !(file->f_mode & FMODE_CAN_READ) || !file->f_op->read_iter || file->f_op->read)
++		return -ENODEV;
++	noexec = path_noexec(&file->f_path);
++	if (noexec && (prot & PROT_EXEC))
++		return -EPERM;
++	ret = security_mmap_file(file, prot, flags);
++	if (ret)
++		return ret;
++	ret = native_register_map(n->runtime, file, offset);
++	if (ret > 0)
++		resp->arg = noexec;
++	return ret;
++}
++
++static long native_fault(struct native_task *n, const struct ukn_request *req)
++{
++	struct native_mapping *map;
++	struct ukn_slot *slot;
++	struct file *file;
++	loff_t pos = req->result;
++	unsigned long token;
++	size_t done = 0;
++	ssize_t ret = 0;
++
++	if (!n->runtime || !native_is_mmap(req) ||
++	    req->offset != (n - tasks) * UKN_SLOT_SIZE ||
++	    pos < 0 || !PAGE_ALIGNED(pos) || pos > MAX_LFS_FILESIZE - PAGE_SIZE)
++		return -EINVAL;
++	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++	token = READ_ONCE(slot->map_id);
++	scoped_guard(mutex, &native_map_lock) {
++		/* The host VMA bounds the access, including after mremap. */
++		map = xa_load(&native_maps, token);
++		if (!map || map->owner != n->runtime || pos < map->start)
++			return -EBADF;
++		file = get_file(map->file);
++	}
++
++	/* kernel_read uses an independent position and works with kwfilefs.
++	 * Leave the original syscall's vectors, arguments and payload intact.
++	 */
++	while (done < PAGE_SIZE) {
++		ret = kernel_read(file, slot->fault + done, PAGE_SIZE - done, &pos);
++		if (ret <= 0)
++			break;
++		done += ret;
++	}
++	fput(file);
++	if (ret < 0)
++		return ret;
++	if (!done)
++		return -EIO;
++	if (done < PAGE_SIZE)
++		memset(slot->fault + done, 0, PAGE_SIZE - done);
++	return 0;
++}
++#endif
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -22,6 +22,7 @@
+ #include <linux/refcount.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
++#include <linux/security.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/stat.h>
+@@ -51,6 +52,7 @@ struct native_runtime {
+ 	refcount_t refs;
+ 	struct mutex lock;
+ 	struct xarray flags;
++	struct list_head maps;
+ 	unsigned int count;
+ };
+ 
+@@ -64,19 +66,11 @@ static struct native_runtime *native_runtime_alloc(void)
+ 		refcount_set(&rt->refs, 1);
+ 		mutex_init(&rt->lock);
+ 		xa_init(&rt->flags);
++		INIT_LIST_HEAD(&rt->maps);
+ 	}
+ 	return rt;
+ }
+ 
+-static void native_runtime_put(struct native_runtime *rt)
+-{
+-	if (rt && refcount_dec_and_test(&rt->refs)) {
+-		atomic_sub(rt->count, &runtime_fds);
+-		xa_destroy(&rt->flags);
+-		kfree(rt);
+-	}
+-}
+-
+ /*
+  * One binding per native thread. The two sides can exit in
+  * either order. Do not recycle the slot until both have released it.
+@@ -102,10 +96,24 @@ static unsigned long pool_gpa __ro_after_init;
+ static bool mount_exec __ro_after_init;
+ static bool offline;
+ 
++#include "native_maps.h"
++
++static void native_runtime_put(struct native_runtime *rt)
++{
++	if (rt && refcount_dec_and_test(&rt->refs)) {
++		native_maps_exit(rt);
++		atomic_sub(rt->count, &runtime_fds);
++		xa_destroy(&rt->flags);
++		kfree(rt);
++	}
++}
++
+ void __init uk_native_reserve_pool(bool mounted)
+ {
+ 	unsigned long base = memory_end - UKN_POOL_SIZE;
+ 
++	BUILD_BUG_ON(PAGE_SIZE != UKN_PAGE_SIZE);
++	BUILD_BUG_ON(sizeof_field(struct ukn_slot, fault) != PAGE_SIZE);
+ 	BUILD_BUG_ON(sizeof(struct ukn_slot) != UKN_SLOT_SIZE);
+ 	BUILD_BUG_ON(UKN_POOL_SIZE % PAGE_SIZE);
+ 	if (memory_end <= UKN_POOL_SIZE || base < memory_start ||
+@@ -245,6 +253,12 @@ static int native_deliver(const struct ukn_request *req)
+ 
+ 	if (req->reserved || req->offset >= UKN_POOL_SIZE || req->offset % UKN_SLOT_SIZE)
+ 		return -EIO;
++	if (req->type == UKN_DROP_MAP) {
++		if (req->task || req->offset || req->result <= 0)
++			return -EIO;
++		native_drop_map(req->result);
++		return 0;
++	}
+ 	n = &tasks[req->offset / UKN_SLOT_SIZE];
+ 	if (req->type == UKN_CREATE_TASK)
+ 		return native_created(n, req);
+@@ -665,7 +679,8 @@ static int __init native_user_init(void)
+ 		free_irq(UKN_IRQ, NULL);
+ 		return -ENOMEM;
+ 	}
+-	if (!mount_exec && !proc_create("kw_native", 0200, NULL, &native_ops)) {
++	if ((mount_exec && !proc_create_single("kw_native_maps", 0444, NULL, native_maps_show)) ||
++	    (!mount_exec && !proc_create("kw_native", 0200, NULL, &native_ops))) {
+ 		remove_proc_entry("kw_native_stats", NULL);
+ 		free_irq(UKN_IRQ, NULL);
+ 		return -ENOMEM;
+@@ -686,19 +701,58 @@ static void native_check_exit(struct native_task *n)
+ 	do_exit(status);
+ }
+ 
++static bool native_request_ready(struct native_task *n)
++{
++	return READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending);
++}
++
++/* Accessing a syscall argument on the host can fault during COPY_IN,
++ * CHECK_OUT or even clone's TID stores. Reply before resuming the wait.
++ * A continuation may hold a mutex or own an unborn child, so leave all
++ * exit handling to its caller until the reservation has been resolved.
++ */
++static int native_wait_request(struct native_task *n, struct ukn_request *req, bool continuing)
++{
++	for (;;) {
++		struct ukn_response resp = { .action = UKN_RETURN };
++		bool nested;
++		int ret = 0;
++
++		if (continuing)
++			wait_event(n->wait, native_request_ready(n));
++		else
++			ret = wait_event_interruptible(n->wait, native_request_ready(n));
++		scoped_guard(spinlock, &native_lock) {
++			if (ret || !n->pending)
++				return ret ?: -EIO;
++			*req = n->request;
++			n->pending = false;
++			nested = n->in_call;
++			n->in_call = true;
++		}
++		if (req->type != UKN_FAULT)
++			return 0;
++
++		resp.id = req->id;
++		resp.result = native_fault(n, req);
++		ret = uk_native_host(UK_YIELD_NATIVE_SEND,
++				     uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
++		scoped_guard(spinlock, &native_lock)
++			n->in_call = nested;
++		if (ret == -ENOENT)
++			wait_event(n->wait, READ_ONCE(n->exit_status) >= 0);
++		if (ret)
++			return ret;
++	}
++}
++
+ static void native_recv(struct native_task *n, struct ukn_request *req)
+ {
+-	int err;
++	int ret = native_wait_request(n, req, false);
+ 
+-	err = wait_event_interruptible(n->wait,
+-			READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
+ 	native_check_exit(n);
+-	if (err)
++	if (ret)
+ 		do_exit(125 << 8);
+-	guard(spinlock)(&native_lock);
+-	*req = n->request;
+-	n->pending = false;
+-	n->in_call = true;
+ }
+ 
+ static void native_send(struct native_task *n, const struct ukn_response *resp)
+@@ -779,20 +833,18 @@ static int native_nr(u32 arch, u32 nr)
+ static long native_continue(struct native_task *n, struct ukn_request *req, u32 action, u32 arg)
+ {
+ 	struct ukn_response resp = { .id = req->id, .action = action, .arg = arg };
++	u32 nr = req->nr;
+ 	long ret;
+ 
+ 	ret = uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
+-	if (!ret || ret == -ENOENT)
+-		wait_event(n->wait, READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
+-
+-	guard(spinlock)(&native_lock);
+-	if (!n->pending)
+-		return ret ?: -EIO;
+-	if (n->request.type != UKN_HOST_RESULT || n->request.nr != req->nr)
++	if (ret && ret != -ENOENT)
++		return ret;
++	ret = native_wait_request(n, req, true);
++	if (ret)
++		return ret;
++	if (req->type != UKN_HOST_RESULT || req->nr != nr)
+ 		return -EPROTO;
+-	*req = n->request;
+-	n->pending = false;
+-	return ret;
++	return 0;
+ }
+ 
+ /*
+@@ -1458,6 +1510,8 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 	if (req->offset != (n - tasks) * UKN_SLOT_SIZE)
+ 		return -EINVAL;
+ 	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++	if (n->runtime && native_is_mmap(req))
++		return native_mmap(n, req, resp, slot);
+ 	if (n->runtime && (nr < 0 || nr == __NR_newfstatat) &&
+ 	    native_path_call(n, req, resp, slot, &result))
+ 		return result;

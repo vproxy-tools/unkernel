@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:50:49 +0800
+Subject: [PATCH] wasm: mirror native fork and vfork in the guest
+
+Build a guest process before asking the host to clone. Keep shared
+resources shared according to the checked flags, omit private I/O
+buffers from forked address spaces and retain mapping ownership across
+the process family.
+
+Serialize file publication, descriptor flags and the runtime registry
+with copy_process. Restore the reserved runtime numbers that dup_fd
+would normally drop. Release the snapshot lock when the host child
+exists, even if its parent is still waiting in vfork.
+
+Let the native parent wait on the host. Reap its guest children
+automatically while preserving normal guest adoption and wait rules.
+---
+ arch/wasm/include/asm/native.h   |   5 +
+ arch/wasm/kernel/native_maps.h   |  18 +--
+ arch/wasm/kernel/native_rights.h |   8 +-
+ arch/wasm/kernel/native_socket.h |   2 +-
+ arch/wasm/kernel/native_user.c   | 222 ++++++++++++++++++++++++++-----
+ arch/wasm/kernel/native_user.h   |   1 +
+ fs/file.c                        |  19 +++
+ fs/open.c                        |   2 +-
+ kernel/exit.c                    |   3 +
+ 9 files changed, 232 insertions(+), 48 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -19,6 +19,10 @@ struct msghdr;
+ struct scm_cookie;
+ bool uk_native_scm_capture(struct msghdr *msg, struct scm_cookie *scm);
+ struct file;
++struct files_struct;
++struct xarray;
++int uk_native_restore_fds(struct files_struct *files, struct xarray *flags);
++void uk_native_install_fd(unsigned int fd, struct file *file);
+ struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+ struct open_how;
+@@ -32,6 +36,7 @@ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		     const struct open_how *args, bool strict);
+ 
+ struct task_struct;
++void uk_native_reparent(struct task_struct *child);
+ struct uk_yield_req;
+ struct uk_host_socket_req;
+ bool uk_host_socket_enabled(void);
+diff --git a/arch/wasm/kernel/native_maps.h b/arch/wasm/kernel/native_maps.h
+--- a/arch/wasm/kernel/native_maps.h
++++ b/arch/wasm/kernel/native_maps.h
+@@ -5,11 +5,11 @@
+ 
+ /*
+  * The host VMA carries a VM-wide token, never a guest fd. Threads share
+- * ownership through native_runtime. The last VMA can disappear after all
++ * ownership with forked children. The last VMA can disappear after all
+  * those threads have exited, so DROP_MAP must never find a reused token.
+  */
+ struct native_mapping {
+-	struct native_runtime *owner;
++	struct native_family *owner;
+ 	struct list_head link;
+ 	struct file *file;
+ 	unsigned long token;
+@@ -49,13 +49,13 @@ static void native_drop_map(unsigned long token)
+ /* Session loss, fatal signals and failed host installations may race
+  * the final close notifications. Detach everything before releasing files.
+  */
+-static void native_maps_exit(struct native_runtime *rt)
++static void native_maps_exit(struct native_family *family)
+ {
+ 	struct native_mapping *map, *next;
+ 	LIST_HEAD(dead);
+ 
+ 	scoped_guard(mutex, &native_map_lock) {
+-		list_splice_init(&rt->maps, &dead);
++		list_splice_init(&family->maps, &dead);
+ 		list_for_each_entry(map, &dead, link) {
+ 			xa_erase(&native_maps, map->token);
+ 			native_map_count--;
+@@ -68,7 +68,7 @@ static void native_maps_exit(struct native_runtime *rt)
+ 	}
+ }
+ 
+-static long native_register_map(struct native_runtime *rt, struct file *file, loff_t start)
++static long native_register_map(struct native_family *family, struct file *file, loff_t start)
+ {
+ 	struct native_mapping *map;
+ 	long ret;
+@@ -86,10 +86,10 @@ static long native_register_map(struct native_runtime *rt, struct file *file, lo
+ 		kfree(map);
+ 		return ret;
+ 	}
+-	map->owner = rt;
++	map->owner = family;
+ 	map->file = get_file(file);
+ 	map->start = start;
+-	list_add(&map->link, &rt->maps);
++	list_add(&map->link, &family->maps);
+ 	native_map_count++;
+ 	return map->token;
+ }
+@@ -148,7 +148,7 @@ static long native_mmap(struct native_task *n, struct ukn_request *req,
+ 	ret = security_mmap_file(file, prot, flags);
+ 	if (ret)
+ 		return ret;
+-	ret = native_register_map(n->runtime, file, offset);
++	ret = native_register_map(n->runtime->family, file, offset);
+ 	if (ret > 0)
+ 		resp->arg = noexec;
+ 	return ret;
+@@ -173,7 +173,7 @@ static long native_fault(struct native_task *n, const struct ukn_request *req)
+ 	scoped_guard(mutex, &native_map_lock) {
+ 		/* The host VMA bounds the access, including after mremap. */
+ 		map = xa_load(&native_maps, token);
+-		if (!map || map->owner != n->runtime || pos < map->start)
++		if (!map || map->owner != n->runtime->family || pos < map->start)
+ 			return -EBADF;
+ 		file = get_file(map->file);
+ 	}
+diff --git a/arch/wasm/kernel/native_rights.h b/arch/wasm/kernel/native_rights.h
+--- a/arch/wasm/kernel/native_rights.h
++++ b/arch/wasm/kernel/native_rights.h
+@@ -99,8 +99,10 @@ static long native_pair(struct native_task *n, struct ukn_request *req,
+ 		goto release;
+ 	}
+ 	audit_fd_pair(fds[0], fds[1]);
+-	fd_install(fds[0], files[0]);
+-	fd_install(fds[1], files[1]);
++	scoped_guard(mutex, &n->runtime->lock) {
++		fd_install(fds[0], files[0]);
++		fd_install(fds[1], files[1]);
++	}
+ 	return 0;
+ release:
+ 	while (reserved)
+@@ -144,7 +146,7 @@ static void native_rights_finish(struct native_rights *rx, bool commit)
+ 			struct file *file = rx->scm.fp->fp[i];
+ 
+ 			__receive_sock(file);
+-			fd_install(rx->fds[i], get_file(file));
++			uk_native_install_fd(rx->fds[i], get_file(file));
+ 		} else {
+ 			put_unused_fd(rx->fds[i]);
+ 		}
+diff --git a/arch/wasm/kernel/native_socket.h b/arch/wasm/kernel/native_socket.h
+--- a/arch/wasm/kernel/native_socket.h
++++ b/arch/wasm/kernel/native_socket.h
+@@ -158,7 +158,7 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
+ 			goto release;
+ 		}
+ 	}
+-	fd_install(fd, file);
++	uk_native_install_fd(fd, file);
+ 	return fd;
+ release:
+ 	put_unused_fd(fd);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -46,6 +46,12 @@
+ #define NATIVE_MAP_SIZE (UKN_DATA_SIZE + PAGE_SIZE)
+ #define NATIVE_POLICY (UKN_DIRECT_ANON | UKN_DIRECT_THREAD | UKN_DIRECT_LIBC)
+ 
++/* Maps survive a fork even when the file tables diverge. */
++struct native_family {
++	refcount_t refs;
++	struct list_head maps;
++};
++
+ /*
+  * One record per open host runtime file, keyed by the application's fd.
+  * Each number stays reserved in the guest fdtable without a guest file.
+@@ -56,13 +62,13 @@ struct native_runtime {
+ 	refcount_t refs;
+ 	struct mutex lock;
+ 	struct xarray flags;
+-	struct list_head maps;
++	struct native_family *family;
+ 	unsigned int count;
+ };
+ 
+ static atomic_t runtime_fds = ATOMIC_INIT(0);
+ 
+-static struct native_runtime *native_runtime_alloc(void)
++static struct native_runtime *native_runtime_alloc(struct native_family *family)
+ {
+ 	struct native_runtime *rt = kzalloc_obj(*rt);
+ 
+@@ -70,7 +76,18 @@ static struct native_runtime *native_runtime_alloc(void)
+ 		refcount_set(&rt->refs, 1);
+ 		mutex_init(&rt->lock);
+ 		xa_init(&rt->flags);
+-		INIT_LIST_HEAD(&rt->maps);
++		if (family) {
++			refcount_inc(&family->refs);
++		} else {
++			family = kzalloc_obj(*family);
++			if (!family) {
++				kfree(rt);
++				return NULL;
++			}
++			refcount_set(&family->refs, 1);
++			INIT_LIST_HEAD(&family->maps);
++		}
++		rt->family = family;
+ 	}
+ 	return rt;
+ }
+@@ -91,7 +108,7 @@ struct native_task {
+ 	int start_error, exit_status;
+ 	wait_queue_head_t wait;
+ 	struct ukn_request request;
+-	bool pending, in_call, group_exit, cancelled;
++	bool pending, in_call, group_exit, cancelled, fork_locked;
+ 	void __user *buffer, *guard;
+ };
+ 
+@@ -106,7 +123,10 @@ static bool offline;
+ static void native_runtime_put(struct native_runtime *rt)
+ {
+ 	if (rt && refcount_dec_and_test(&rt->refs)) {
+-		native_maps_exit(rt);
++		if (refcount_dec_and_test(&rt->family->refs)) {
++			native_maps_exit(rt->family);
++			kfree(rt->family);
++		}
+ 		atomic_sub(rt->count, &runtime_fds);
+ 		xa_destroy(&rt->flags);
+ 		kfree(rt);
+@@ -149,6 +169,7 @@ static struct native_task *native_claim(struct native_task *creator)
+ 		n->creator = creator;
+ 		n->group_exit = false;
+ 		n->cancelled = false;
++		n->fork_locked = false;
+ 		n->exit_status = -1;
+ 		n->start_error = creator ? 0 : -EINPROGRESS;
+ 		n->pending = false;
+@@ -205,7 +226,7 @@ void uk_native_exit(void)
+ 	if (WARN_ON_ONCE(!n))
+ 		return;
+ 	/* A surviving sibling still owns this address space. */
+-	if (current->mm && atomic_read(&current->mm->mm_users) > 1)
++	if (n->buffer && current->mm && atomic_read(&current->mm->mm_users) > 1)
+ 		native_unmap(n);
+ 	native_release(n);
+ }
+@@ -243,7 +264,10 @@ static int native_created(struct native_task *n, const struct ukn_request *req)
+ 		spin_unlock(&native_lock);
+ 		return -EIO;
+ 	}
+-	n->creator->created_tid = req->result;
++	if (thread_group_leader(child))
++		set_tsk_thread_flag(child, TIF_KW_CHILD);
++	WRITE_ONCE(n->creator->created_tid, req->result);
++	wake_up_all(&n->creator->wait);
+ 	n->creator = NULL;
+ 	n->task = req->task;
+ 	n->arch = req->arch;
+@@ -422,16 +446,34 @@ static irqreturn_t native_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++/* A private mm must not accumulate the parent's scratch mappings on
++ * every fork. Set DONTCOPY at creation, before another thread can fork.
++ */
++static unsigned long native_buffer_map(unsigned long size, unsigned long prot)
++{
++	unsigned long flags = MAP_PRIVATE | MAP_ANONYMOUS;
++	unsigned long populate, addr;
++	int ret;
++
++	ret = security_mmap_file(NULL, prot, flags);
++	if (ret)
++		return ret;
++	if (mmap_write_lock_killable(current->mm))
++		return -EINTR;
++	addr = do_mmap(NULL, 0, size, prot, flags, mk_vma_flags(VMA_DONTCOPY_BIT),
++		       0, &populate, NULL);
++	mmap_write_unlock(current->mm);
++	return addr;
++}
++
+ static int native_buffers(struct native_task *n)
+ {
+ 	unsigned long addr, guard;
+ 
+-	addr = vm_mmap(NULL, 0, NATIVE_MAP_SIZE, PROT_READ | PROT_WRITE,
+-		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	addr = native_buffer_map(NATIVE_MAP_SIZE, PROT_READ | PROT_WRITE);
+ 	if (IS_ERR_VALUE(addr))
+ 		return addr;
+-	guard = vm_mmap(NULL, 0, PAGE_SIZE, PROT_NONE,
+-			MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	guard = native_buffer_map(PAGE_SIZE, PROT_NONE);
+ 	if (IS_ERR_VALUE(guard)) {
+ 		vm_munmap(addr, NATIVE_MAP_SIZE);
+ 		return guard;
+@@ -605,7 +647,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 	n = native_claim(NULL);
+ 	if (IS_ERR(n))
+ 		return PTR_ERR(n);
+-	n->runtime = native_runtime_alloc();
++	n->runtime = native_runtime_alloc(NULL);
+ 	if (!n->runtime) {
+ 		rc = -ENOMEM;
+ 		goto fail;
+@@ -806,10 +848,21 @@ static int native_wait_request(struct native_task *n, struct ukn_request *req, b
+ 		bool nested;
+ 		int ret = 0;
+ 
+-		if (continuing)
+-			wait_event(n->wait, native_request_ready(n));
+-		else
++		if (continuing) {
++			wait_event(n->wait, native_request_ready(n) ||
++				   (n->fork_locked && READ_ONCE(n->created_tid)));
++			/* A host vfork parent may still be waiting for the child
++			 * long after the child inherited its descriptor table.
++			 */
++			if (n->fork_locked && READ_ONCE(n->created_tid)) {
++				n->fork_locked = false;
++				mutex_unlock(&n->runtime->lock);
++				if (!native_request_ready(n))
++					continue;
++			}
++		} else {
+ 			ret = wait_event_interruptible(n->wait, native_request_ready(n));
++		}
+ 		scoped_guard(spinlock, &native_lock) {
+ 			if (ret || !n->pending)
+ 				return ret ?: -EIO;
+@@ -877,6 +930,8 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 32: return __NR_dup;
+ 		case 33: return __NR_dup3;	/* dup2 */
+ 		case 56: return __NR_clone;
++		case 57: return __NR_clone; /* fork */
++		case 58: return __NR_clone; /* vfork */
+ 		case 72: return __NR_fcntl;
+ 		case 74: return __NR_fsync;
+ 		case 75: return __NR_fdatasync;
+@@ -936,18 +991,62 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32
+ 	return 0;
+ }
+ 
+-/*
+- * Only thread creation is supported. TLS, child stack and TID pointers
+- * refer to host memory and must never be passed to guest copy_process().
+- * Both clone ABIs supply their checked flags in request.result.
++/* A native parent waits for its host child. On adoption by a different
++ * process, restore normal guest wait and SIGCHLD semantics. Failed clones
++ * never get TIF_KW_CHILD and remain private rollback tasks.
++ */
++void uk_native_reparent(struct task_struct *child)
++{
++	if (test_and_clear_tsk_thread_flag(child, TIF_KW_CHILD))
++		child->signal->autoreap = 0;
++}
++
++/* FIFO opens, accepts and SCM_RIGHTS can sleep outside the fd lock.
++ * Serialize their final publication with the two-kernel fork snapshot.
++ */
++void uk_native_install_fd(unsigned int fd, struct file *file)
++{
++	struct native_task *n = native_current();
++
++	guard(mutex)(&n->runtime->lock);
++	fd_install(fd, file);
++}
++
++static int native_copy_runtime(struct native_task *child, struct native_runtime *src)
++{
++	struct native_runtime *rt;
++	unsigned long fd;
++	void *entry;
++	int ret;
++
++	lockdep_assert_held(&src->lock);
++	rt = native_runtime_alloc(src->family);
++	if (!rt)
++		return -ENOMEM;
++	child->runtime = rt;
++	xa_for_each(&src->flags, fd, entry) {
++		ret = xa_insert(&rt->flags, fd, entry, GFP_KERNEL);
++		if (ret)
++			return ret;
++		rt->count++;
++		atomic_inc(&runtime_fds);
++	}
++	return 0;
++}
++
++/* The host has validated the original clone ABI and included the exit
++ * signal in the low byte. Stack, TLS and TID pointers stay on the host.
+  */
+ static long native_clone(struct native_task *n, struct ukn_request *req)
+ {
+-	const u64 required = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+-	const u64 allowed = required | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
+-			    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED;
++	const u64 share = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND;
++	const u64 common = share | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
++			   CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
++	const u64 flags = req->result;
++	bool thread = flags & CLONE_THREAD;
++	bool snapshot = !(flags & CLONE_FILES);
+ 	struct kernel_clone_args args = {
+-		.flags = required | CLONE_UNTRACED | (req->result & CLONE_SYSVSEM),
++		.flags = CLONE_UNTRACED | (flags & (share | CLONE_THREAD | CLONE_SYSVSEM)),
+ 	};
+ 	struct native_task *child;
+ 	struct task_struct *p;
+@@ -956,37 +1055,62 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 
+ 	if (req->result < 0)
+ 		return req->result;
+-	if ((req->result & required) != required || (req->result & ~allowed))
+-		return -EOPNOTSUPP;
++	if (thread) {
++		if ((flags & share) != share || flags & ~(common | CLONE_THREAD | CLONE_DETACHED))
++			return -EOPNOTSUPP;
++	} else {
++		if (!n->runtime || (flags & CSIGNAL) != SIGCHLD ||
++		    flags & ~(common | CSIGNAL | CLONE_VFORK | CLONE_UNTRACED))
++			return -EOPNOTSUPP;
++		if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM))
++			return -EINVAL;
++		/* Host vfork owns the only parent wait. */
++		args.flags |= CLONE_AUTOREAP;
++	}
+ 
+ 	child = native_claim(n);
+ 	if (IS_ERR(child))
+ 		return PTR_ERR(child);
+-	ret = native_buffers(child);
+-	if (ret)
+-		goto release;
++	if (flags & CLONE_VM) {
++		ret = native_buffers(child);
++		if (ret)
++			goto release;
++	}
++	if (snapshot) {
++		mutex_lock(&n->runtime->lock);
++		n->fork_locked = true;
++		ret = native_copy_runtime(child, n->runtime);
++		if (ret)
++			goto unwind;
++	} else if (n->runtime) {
++		refcount_inc(&n->runtime->refs);
++		child->runtime = n->runtime;
++	}
+ 	p = copy_process(NULL, 0, NUMA_NO_NODE, &args);
+ 	if (IS_ERR(p)) {
+-		native_unmap(child);
+ 		ret = PTR_ERR(p);
+ 		if (ret == -ERESTARTNOINTR)
+ 			ret = -EINTR;
+-		goto release;
++		goto unwind;
+ 	}
+ 
+ 	/* Leave the task in TASK_NEW until CREATE_TASK publishes the binding. */
+ 	set_tsk_thread_flag(p, TIF_KW_NATIVE);
++	clear_tsk_thread_flag(p, TIF_KW_CHILD);
+ 	spin_lock(&native_lock);
+ 	child->owner = p;
+ 	child->streams = n->streams;
+-	child->runtime = n->runtime;
+-	if (child->runtime)
+-		refcount_inc(&child->runtime->refs);
+ 	n->created_tid = 0;
+ 	spin_unlock(&native_lock);
+ 
+-	/* The receive worker wakes the child independently of this wait. */
++	ret = snapshot ? uk_native_restore_fds(p->files, &child->runtime->flags) : 0;
++	if (ret)
++		goto rollback;
+ 	ret = native_continue(n, req, UKN_CONTINUE_REPORT, child - tasks);
++	if (n->fork_locked) {
++		n->fork_locked = false;
++		mutex_unlock(&n->runtime->lock);
++	}
+ 
+ 	spin_lock(&native_lock);
+ 	tid = n->created_tid;
+@@ -1003,6 +1127,22 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 		do_exit(125 << 8);
+ 	return req->result;
+ 
++rollback:
++	n->fork_locked = false;
++	mutex_unlock(&n->runtime->lock);
++	spin_lock(&native_lock);
++	child->creator = NULL;
++	child->exit_status = 0;
++	spin_unlock(&native_lock);
++	wake_up_new_task(p);
++	return ret;
++unwind:
++	if (n->fork_locked) {
++		n->fork_locked = false;
++		mutex_unlock(&n->runtime->lock);
++	}
++	if (child->buffer)
++		native_unmap(child);
+ release:
+ 	native_release(child);
+ 	return ret;
+@@ -1743,6 +1883,17 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 	    (nr == __NR_fcntl && ((u32)READ_ONCE(slot->args[1]) == F_DUPFD ||
+ 				  (u32)READ_ONCE(slot->args[1]) == F_DUPFD_CLOEXEC)))
+ 		return native_dup(n, req, slot, nr, fd);
++	if (n->runtime && nr == __NR_fcntl && (u32)READ_ONCE(slot->args[1]) == F_SETFD) {
++		bool cloexec = READ_ONCE(slot->args[2]) & FD_CLOEXEC;
++
++		guard(mutex)(&n->runtime->lock);
++		if (!native_fd_valid(fd, nr))
++			return -EBADF;
++		result = native_fd_report(n, req, UKN_CONTINUE_REPORT);
++		if (!result)
++			set_close_on_exec(fd, cloexec);
++		return result;
++	}
+ 	if (!native_fd_valid(fd, nr))
+ 		return -EBADF;
+ 	switch (nr) {
+@@ -1798,6 +1949,9 @@ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+ 	n = native_current();
+ 	if (WARN_ON_ONCE(!n))
+ 		do_exit(125 << 8);
++	native_check_exit(n);
++	if (!n->buffer && native_buffers(n))
++		do_exit(125 << 8);
+ 
+ 	for (;;) {
+ 		struct ukn_response resp = { .action = UKN_RETURN };
+diff --git a/arch/wasm/kernel/native_user.h b/arch/wasm/kernel/native_user.h
+--- a/arch/wasm/kernel/native_user.h
++++ b/arch/wasm/kernel/native_user.h
+@@ -9,6 +9,7 @@ void do_syscall(struct pt_regs *regs);
+ #ifdef CONFIG_KW_NATIVE
+ /* Private arch flag following TIF_SINGLESTEP. Inherited by native threads. */
+ #define TIF_KW_NATIVE	19
++#define TIF_KW_CHILD	20	/* Waited by a native parent on the host */
+ 
+ void __init uk_native_reserve(void);
+ void __init uk_native_reserve_pool(bool mounted);
+diff --git a/fs/file.c b/fs/file.c
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -623,6 +623,25 @@ int uk_native_reserve_fd(unsigned int fd, unsigned int flags)
+ 	return alloc_fd(fd, fd + 1, flags);
+ }
+ 
++/* dup_fd sizes the new table from the open bitmap, but clears every
++ * reservation with no file. Restore only committed runtime descriptors.
++ */
++int uk_native_restore_fds(struct files_struct *files, struct xarray *flags)
++{
++	struct fdtable *fdt;
++	unsigned long fd;
++	void *entry;
++
++	guard(spinlock)(&files->file_lock);
++	fdt = files_fdtable(files);
++	xa_for_each(flags, fd, entry) {
++		if (fd >= fdt->max_fds || fd_is_open(fd, fdt))
++			return -EBUSY;
++		__set_open_fd(fd, fdt, xa_to_value(entry) & O_CLOEXEC);
++	}
++	return 0;
++}
++
+ /* Convert an installed guest file into a reservation for a host file.
+  * Keep open_fds set throughout, including while the old file is closed.
+  * Like do_dup2(), never steal the number of a pending fd_install().
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -1549,7 +1549,7 @@ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		put_unused_fd(fd);
+ 		return PTR_ERR(file);
+ 	}
+-	fd_install(fd, file);
++	uk_native_install_fd(fd, file);
+ 	return fd;
+ }
+ #endif
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -691,6 +691,9 @@ static void reparent_leader(struct task_struct *father, struct task_struct *p,
+ 	if (unlikely(p->exit_state == EXIT_DEAD))
+ 		return;
+ 
++#ifdef CONFIG_KW_NATIVE
++	uk_native_reparent(p);
++#endif
+ 	/* We don't want people slaying init. */
+ 	p->exit_signal = SIGCHLD;
+ 

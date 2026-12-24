@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 13:30:17 +0800
+Subject: [PATCH] wasm: route native pathname operations through the guest VFS
+
+Normalize legacy x86-64 entry points, replace names and timespecs
+with guest buffers and use the existing arm64 syscall path. Return
+only initialized output bytes and translate stat for the calling ABI.
+Preserve the stream-only policy of the explicit launcher.
+---
+ arch/wasm/kernel/native_paths.h | 230 ++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_user.c  |  12 +-
+ 2 files changed, 239 insertions(+), 3 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_paths.h
+
+diff --git a/arch/wasm/kernel/native_paths.h b/arch/wasm/kernel/native_paths.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_paths.h
+@@ -0,0 +1,230 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_PATHS_H
++#define WASM_NATIVE_PATHS_H
++
++#include <linux/statfs.h>
++
++/* Normalize legacy x86-64 calls before replacing pointer arguments.
++ * The two pathnames, if present, keep their original relative order.
++ */
++static int native_x86_path(u32 nr, unsigned long *a, unsigned int *out)
++{
++	switch (nr) {
++	case 4:		/* stat */
++	case 6:		/* lstat */
++		*out = 1;
++		a[3] = nr == 6 ? AT_SYMLINK_NOFOLLOW : 0;
++		a[2] = a[1];
++		a[1] = a[0];
++		a[0] = AT_FDCWD;
++		return __NR_newfstatat;
++	case 21:	/* access */
++	case 83:	/* mkdir */
++	case 90:	/* chmod */
++		a[2] = a[1];
++		a[1] = a[0];
++		a[0] = AT_FDCWD;
++		return nr == 21 ? __NR_faccessat :
++		       nr == 83 ? __NR_mkdirat : __NR_fchmodat;
++	case 82:	/* rename */
++	case 86:	/* link */
++		a[4] = 0;
++		a[3] = a[1];
++		a[1] = a[0];
++		a[0] = a[2] = AT_FDCWD;
++		return nr == 82 ? __NR_renameat2 : __NR_linkat;
++	case 84:	/* rmdir */
++	case 87:	/* unlink */
++		a[2] = nr == 84 ? AT_REMOVEDIR : 0;
++		a[1] = a[0];
++		a[0] = AT_FDCWD;
++		return __NR_unlinkat;
++	case 88:	/* symlink */
++		a[2] = a[1];
++		a[1] = AT_FDCWD;
++		return __NR_symlinkat;
++	case 89:	/* readlink */
++		*out = 1;
++		a[3] = a[2];
++		a[2] = a[1];
++		a[1] = a[0];
++		a[0] = AT_FDCWD;
++		return __NR_readlinkat;
++	case 92:	/* chown */
++	case 94:	/* lchown */
++	case 133:	/* mknod */
++		a[4] = nr == 94 ? AT_SYMLINK_NOFOLLOW : 0;
++		a[3] = a[2];
++		a[2] = a[1];
++		a[1] = a[0];
++		a[0] = AT_FDCWD;
++		return nr == 133 ? __NR_mknodat : __NR_fchownat;
++	case 76: return __NR_truncate;
++	case 79: return __NR_getcwd;
++	case 80: return __NR_chdir;
++	case 81: return __NR_fchdir;
++	case 91: return __NR_fchmod;
++	case 93: return __NR_fchown;
++	case 95: return __NR_umask;
++	case 137: return __NR_statfs;
++	case 138: return __NR_fstatfs;
++	case 258: return __NR_mkdirat;
++	case 259: return __NR_mknodat;
++	case 260: return __NR_fchownat;
++	case 262: return __NR_newfstatat;
++	case 263: return __NR_unlinkat;
++	case 264: return __NR_renameat;
++	case 265: return __NR_linkat;
++	case 266: return __NR_symlinkat;
++	case 267: return __NR_readlinkat;
++	case 268: return __NR_fchmodat;
++	case 269: return __NR_faccessat;
++	case 280: return __NR_utimensat;
++	case 316: return __NR_renameat2;
++	case 332: return __NR_statx;
++	case 439: return __NR_faccessat2;
++	case 452: return __NR_fchmodat2;
++	default: return -1;
++	}
++}
++
++/* Reserve the first PATH_MAX bytes for output, then the two name
++ * buffers and the optional pair of timespecs. NULL stays NULL.
++ */
++static int native_name(struct native_task *n, struct ukn_slot *slot,
++		       unsigned long *arg, int index)
++{
++	char *name = (char *)slot->data + index * PATH_MAX;
++	void __user *dst = n->buffer + (index + 1) * PATH_MAX;
++	size_t len;
++
++	if (!*arg)
++		return 0;
++	len = strnlen(name, PATH_MAX);
++	if (len == PATH_MAX)
++		return -ENAMETOOLONG;
++	if (copy_to_user(dst, name, len + 1))
++		return -EFAULT;
++	*arg = (unsigned long)dst;
++	return 0;
++}
++
++static bool native_path_call(struct native_task *n, struct ukn_request *req,
++			     struct ukn_response *resp, struct ukn_slot *slot,
++			     long *result)
++{
++	unsigned long a[6], buf = (unsigned long)n->buffer;
++	int first = -1, second = -1, nr = req->nr;
++	unsigned int out = 2, len = 0;
++	long ret = 0;
++
++	BUILD_BUG_ON(sizeof(struct statfs) != 120);
++	BUILD_BUG_ON(sizeof(struct statx) != 256);
++	BUILD_BUG_ON(4 * PATH_MAX > UKN_DATA_SIZE);
++	memcpy(a, slot->args, sizeof(a));
++	if (req->arch == UKN_X86_64)
++		nr = native_x86_path(req->nr, a, &out);
++	switch (nr) {
++	case __NR_newfstatat:
++		first = 1;
++		a[2] = buf;
++		break;
++	case __NR_statx:
++		first = 1;
++		a[4] = buf;
++		out = 4;
++		len = sizeof(struct statx);
++		break;
++	case __NR_statfs:
++	case __NR_fstatfs:
++		if (nr == __NR_statfs)
++			first = 0;
++		a[1] = buf;
++		out = 1;
++		len = sizeof(struct statfs);
++		break;
++	case __NR_getcwd:
++		a[0] = buf;
++		a[1] = min_t(u32, a[1], PATH_MAX);
++		out = 0;
++		break;
++	case __NR_readlinkat:
++		first = 1;
++		a[2] = buf;
++		if ((int)a[3] > PATH_MAX)
++			a[3] = PATH_MAX;
++		break;
++	case __NR_chdir:
++	case __NR_truncate:
++		first = 0;
++		break;
++	case __NR_symlinkat:
++		first = 0;
++		second = 2;
++		break;
++	case __NR_linkat:
++	case __NR_renameat:
++	case __NR_renameat2:
++		first = 1;
++		second = 3;
++		break;
++	case __NR_faccessat:
++	case __NR_faccessat2:
++	case __NR_fchmodat:
++	case __NR_fchmodat2:
++	case __NR_fchownat:
++	case __NR_mkdirat:
++	case __NR_mknodat:
++	case __NR_unlinkat:
++	case __NR_utimensat:
++		first = 1;
++		break;
++	case __NR_fchdir:
++	case __NR_fchmod:
++	case __NR_fchown:
++	case __NR_umask:
++		break;
++	default:
++		return false;
++	}
++
++	if (first >= 0)
++		ret = native_name(n, slot, &a[first], 0);
++	if (!ret && second >= 0)
++		ret = native_name(n, slot, &a[second], 1);
++	if (!ret && nr == __NR_utimensat && a[2]) {
++		a[2] = buf + 3 * PATH_MAX;
++		if (copy_to_user((void __user *)a[2], slot->data + 2 * PATH_MAX,
++				 2 * sizeof(struct __kernel_timespec)))
++			ret = -EFAULT;
++	}
++	if (!ret)
++		ret = native_syscall6(n, nr, a[0], a[1], a[2], a[3], a[4], a[5]);
++	if (ret < 0)
++		goto done;
++	if (nr == __NR_newfstatat) {
++		ret = native_stat_output(n, resp, slot, out);
++		goto done;
++	}
++	if (nr == __NR_getcwd || nr == __NR_readlinkat) {
++		if (ret > PATH_MAX) {
++			ret = -EOVERFLOW;
++			goto done;
++		}
++		len = ret;
++	}
++	if (len) {
++		if (copy_from_user(slot->data, n->buffer, len)) {
++			ret = -EFAULT;
++			goto done;
++		}
++		resp->len = len;
++		resp->arg = out;
++	}
++done:
++	*result = ret;
++	return true;
++}
++
++#endif
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -1325,20 +1325,26 @@ static long native_close(struct native_task *n, struct ukn_request *req, unsigne
+ 	return ret;
+ }
+ 
++#include "native_paths.h"
++
+ static long native_call(struct native_task *n, struct ukn_request *req,
+ 			struct ukn_response *resp)
+ {
+ 	int nr = native_nr(req->arch, req->nr);
+ 	struct ukn_slot *slot;
+ 	unsigned int fd;
++	long result;
+ 
++	if (req->offset != (n - tasks) * UKN_SLOT_SIZE)
++		return -EINVAL;
++	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++	if (n->runtime && (nr < 0 || nr == __NR_newfstatat) &&
++	    native_path_call(n, req, resp, slot, &result))
++		return result;
+ 	if (nr < 0)
+ 		return nr;
+ 	if (nr == __NR_clone || nr == __NR_clone3)
+ 		return native_clone(n, req);
+-	if (req->offset != (n - tasks) * UKN_SLOT_SIZE)
+-		return -EINVAL;
+-	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
+ 	if (nr == __NR_openat)
+ 		return native_open(n, req, slot);
+ 

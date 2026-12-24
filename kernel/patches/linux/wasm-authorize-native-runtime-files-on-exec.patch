@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 13:13:04 +0800
+Subject: [PATCH] wasm: authorize native runtime files on exec
+
+Check the unique PT_INTERP and allow only known interpreters on the
+native ABI. Apply the same read-only runtime path policy to mounted
+ELF applications with and without an interpreter.
+
+Share a table of host descriptors across native threads. Serialize
+open and close reports, acknowledge only registered descriptors and
+release the table after its last user exits. Count the remaining
+entries in the native teardown statistics.
+---
+ arch/wasm/kernel/native_user.c | 197 +++++++++++++++++++++++++++++----
+ 1 file changed, 176 insertions(+), 21 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -13,8 +13,10 @@
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
++#include <linux/mutex.h>
+ #include <linux/proc_fs.h>
+ #include <linux/ptrace.h>
++#include <linux/refcount.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+@@ -23,6 +25,7 @@
+ #include <linux/uio.h>
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
++#include <linux/xarray.h>
+ #include <asm/irq.h>
+ #include <asm/native.h>
+ #include <asm/termios.h>
+@@ -35,12 +38,48 @@
+ #define NATIVE_MAP_SIZE (UKN_DATA_SIZE + PAGE_SIZE)
+ #define NATIVE_POLICY (UKN_DIRECT_ANON | UKN_DIRECT_THREAD | UKN_DIRECT_LIBC)
+ 
++/*
++ * One record per open host runtime file, keyed by the application's fd.
++ * These are independent of guest fd numbers, including after closing a
++ * standard stream. Every supported thread clone shares CLONE_FILES.
++ */
++struct native_runtime {
++	refcount_t refs;
++	struct mutex lock;
++	struct xarray flags;
++	unsigned int count;
++};
++
++static atomic_t runtime_fds = ATOMIC_INIT(0);
++
++static struct native_runtime *native_runtime_alloc(void)
++{
++	struct native_runtime *rt = kzalloc_obj(*rt);
++
++	if (rt) {
++		refcount_set(&rt->refs, 1);
++		mutex_init(&rt->lock);
++		xa_init(&rt->flags);
++	}
++	return rt;
++}
++
++static void native_runtime_put(struct native_runtime *rt)
++{
++	if (rt && refcount_dec_and_test(&rt->refs)) {
++		atomic_sub(rt->count, &runtime_fds);
++		xa_destroy(&rt->flags);
++		kfree(rt);
++	}
++}
++
+ /*
+  * One binding per native thread. The two sides can exit in
+  * either order. Do not recycle the slot until both have released it.
+  */
+ struct native_task {
+ 	struct task_struct *owner;
++	struct native_runtime *runtime;
+ 	struct native_task *creator;	/* until CREATE_TASK or failure */
+ 	int created_tid;
+ 	u64 task;
+@@ -115,10 +154,12 @@ static struct native_task *native_current(void)
+ 
+ static void native_release(struct native_task *n)
+ {
++	struct native_runtime *rt = n->runtime;
+ 	u64 kill;
+ 
+ 	spin_lock(&native_lock);
+ 	n->owner = NULL;
++	n->runtime = NULL;
+ 	n->creator = NULL;
+ 	n->pending = false;
+ 	n->in_call = false;
+@@ -127,6 +168,7 @@ static void native_release(struct native_task *n)
+ 	spin_unlock(&native_lock);
+ 	if (kill)
+ 		uk_native_host(UK_YIELD_NATIVE_KILL, kill, 0, 0);
++	native_runtime_put(rt);
+ }
+ 
+ static void native_unmap(struct native_task *n)
+@@ -319,10 +361,13 @@ static void native_activate(void)
+ 	set_thread_flag(TIF_KW_NATIVE);
+ }
+ 
+-/* Only static, native-endian ELF64 images have a supported startup ABI. */
++/* The host opens PT_INTERP itself. Reject aliases and ambiguous strings
++ * before asking it to execute the pinned file.
++ */
+ static int native_validate(struct linux_binprm *bprm)
+ {
+ 	struct elf_phdr *ph __free(kfree) = NULL;
++	char *path __free(kfree) = NULL;
+ 	struct elfhdr eh;
+ 	loff_t pos;
+ 	size_t size;
+@@ -349,9 +394,24 @@ static int native_validate(struct linux_binprm *bprm)
+ 	rc = kernel_read(bprm->file, ph, size, &pos);
+ 	if (rc != size)
+ 		return rc < 0 ? rc : -ENOEXEC;
+-	for (i = 0; i < eh.e_phnum; i++)
+-		if (ph[i].p_type == PT_INTERP)
++	for (i = 0; i < eh.e_phnum; i++) {
++		if (ph[i].p_type != PT_INTERP)
++			continue;
++		size = ph[i].p_filesz;
++		if (path || size < 2 || size > PATH_MAX || ph[i].p_offset > S64_MAX - size)
+ 			return -ENOEXEC;
++		path = kmalloc(size, GFP_KERNEL);
++		if (!path)
++			return -ENOMEM;
++		pos = ph[i].p_offset;
++		rc = kernel_read(bprm->file, path, size, &pos);
++		if (rc != size)
++			return rc < 0 ? rc : -ENOEXEC;
++		if (strnlen(path, size) != size - 1)
++			return -ENOEXEC;
++	}
++	if (path && !ukn_interpreter(eh.e_machine == EM_X86_64 ? UKN_X86_64 : UKN_AARCH64, path))
++		return -EACCES;
+ 	return 0;
+ }
+ 
+@@ -395,9 +455,14 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 	n = native_claim(NULL);
+ 	if (IS_ERR(n))
+ 		return PTR_ERR(n);
++	n->runtime = native_runtime_alloc();
++	if (!n->runtime) {
++		rc = -ENOMEM;
++		goto fail;
++	}
+ 	n->streams = native_streams(NULL);
+ 	exec.slot = n - tasks;
+-	exec.policy = NATIVE_POLICY | n->streams;
++	exec.policy = NATIVE_POLICY | UKN_DIRECT_RUNTIME | n->streams;
+ 	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
+ 	exec.bytes = bytes;
+ 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+@@ -499,6 +564,7 @@ static int native_stats_show(struct seq_file *seq, void *unused)
+ 	spin_unlock(&native_lock);
+ 	seq_printf(seq, "tasks %u\nslots %u\nbuffers %u\npending %u\n",
+ 		   active, slots, buffers, pending);
++	seq_printf(seq, "runtime_fds %d\n", atomic_read(&runtime_fds));
+ 	return 0;
+ }
+ 
+@@ -581,6 +647,7 @@ static int native_nr(u32 arch, u32 nr)
+ 		switch (nr) {
+ 		case 0: return __NR_read;
+ 		case 1: return __NR_write;
++		case 2: return __NR_openat;	/* legacy open, no dirfd */
+ 		case 3: return __NR_close;
+ 		case 5: return __NR_fstat;
+ 		case 16: return __NR_ioctl;
+@@ -588,6 +655,7 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 20: return __NR_writev;
+ 		case 56: return __NR_clone;
+ 		case 72: return __NR_fcntl;
++		case 257: return __NR_openat;
+ 		case 262: return __NR_newfstatat;
+ 		case 435: return __NR_clone3;
+ 		}
+@@ -596,12 +664,37 @@ static int native_nr(u32 arch, u32 nr)
+ 	    (nr == __NR_read || nr == __NR_write || nr == __NR_close ||
+ 	     nr == __NR_readv || nr == __NR_writev ||
+ 	     nr == __NR_fstat || nr == __NR_newfstatat ||
+-	     nr == __NR_ioctl || nr == __NR_fcntl ||
++	     nr == __NR_ioctl || nr == __NR_fcntl || nr == __NR_openat ||
+ 	     nr == __NR_clone || nr == __NR_clone3))
+ 		return nr;
+ 	return -ENOSYS;
+ }
+ 
++/*
++ * A successful continuation owns a reservation across the host syscall.
++ * Even a fatal guest signal must not abandon it. Finish on HOST_RESULT,
++ * host task exit or session failure. The caller resolves the reservation
++ * and drops any locks before calling native_check_exit().
++ */
++static long native_continue(struct native_task *n, struct ukn_request *req, u32 arg)
++{
++	struct ukn_response resp = { .id = req->id, .action = UKN_CONTINUE_REPORT, .arg = arg };
++	long ret;
++
++	ret = uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
++	if (!ret || ret == -ENOENT)
++		wait_event(n->wait, READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
++
++	guard(spinlock)(&native_lock);
++	if (!n->pending)
++		return ret ?: -EIO;
++	if (n->request.type != UKN_HOST_RESULT || n->request.nr != req->nr)
++		return -EPROTO;
++	*req = n->request;
++	n->pending = false;
++	return ret;
++}
++
+ /*
+  * Only thread creation is supported. TLS, child stack and TID pointers
+  * refer to host memory and must never be passed to guest copy_process().
+@@ -615,7 +708,6 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	struct kernel_clone_args args = {
+ 		.flags = required | CLONE_UNTRACED | (req->result & CLONE_SYSVSEM),
+ 	};
+-	struct ukn_response resp = { .id = req->id, .action = UKN_CONTINUE_REPORT };
+ 	struct native_task *child;
+ 	struct task_struct *p;
+ 	int tid;
+@@ -646,18 +738,14 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	spin_lock(&native_lock);
+ 	child->owner = p;
+ 	child->streams = n->streams;
++	child->runtime = n->runtime;
++	if (child->runtime)
++		refcount_inc(&child->runtime->refs);
+ 	n->created_tid = 0;
+ 	spin_unlock(&native_lock);
+ 
+-	/*
+-	 * Even a fatal signal cannot abandon a TASK_NEW child. Resolve the
+-	 * handoff on HOST_RESULT, parent EXIT or session failure. The receive
+-	 * worker wakes the child independently of this wait.
+-	 */
+-	resp.arg = child - tasks;
+-	ret = uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
+-	if (!ret || ret == -ENOENT)
+-		wait_event(n->wait, READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
++	/* The receive worker wakes the child independently of this wait. */
++	ret = native_continue(n, req, child - tasks);
+ 
+ 	spin_lock(&native_lock);
+ 	tid = n->created_tid;
+@@ -666,16 +754,11 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 		child->creator = NULL;
+ 		child->exit_status = 0;
+ 	}
+-	if (n->pending) {
+-		*req = n->request;
+-		n->pending = false;
+-	}
+ 	spin_unlock(&native_lock);
+ 	if (!tid)
+ 		wake_up_new_task(p);
+ 	native_check_exit(n);
+-	if (ret || req->type != UKN_HOST_RESULT ||
+-	    (tid ? req->result != tid : req->result >= 0))
++	if (ret || (tid ? req->result != tid : req->result >= 0))
+ 		do_exit(125 << 8);
+ 	return req->result;
+ 
+@@ -944,6 +1027,76 @@ static long native_fcntl(struct native_task *n, struct ukn_slot *slot, unsigned
+ 	return ret;
+ }
+ 
++/*
++ * Host open snapshots exactly one NUL-terminated absolute name. There is
++ * no guest pathname lookup, dirfd translation, mode argument or writable
++ * open in this protocol. Both sides check the same runtime allowlist.
++ */
++static long native_runtime_call(struct native_task *n, struct ukn_request *req,
++				struct ukn_slot *slot, bool close)
++{
++	struct native_runtime *rt = n->runtime;
++	unsigned int fd = READ_ONCE(slot->args[0]);
++	unsigned int flags = 0;
++	long ret;
++
++	if (!rt)
++		return -EOPNOTSUPP;
++	if (req->result < 0)
++		return req->result;
++	if (!close) {
++		const char *path = (const char *)slot->data;
++		bool legacy = n->arch == UKN_X86_64 && req->nr == 2;
++		size_t bytes = req->result;
++
++		if (!bytes || bytes > PATH_MAX || strnlen(path, bytes) != bytes - 1)
++			return -EINVAL;
++		if (!ukn_runtime_path(n->arch, path))
++			return -EACCES;
++		flags = native_file_flags(n->arch, READ_ONCE(slot->args[legacy ? 1 : 2]));
++		if (flags & ~(O_CLOEXEC | O_LARGEFILE | O_NONBLOCK | O_NOFOLLOW))
++			return -EACCES;
++	}
++
++	/*
++	 * Serialize changes to the shared table across CONTINUE_REPORT. The
++	 * host reserves a number before reporting open, then installs the
++	 * file only after RETURN acknowledges the record. For close it pins
++	 * and rechecks the file, so a stale close cannot remove a reused fd.
++	 */
++	mutex_lock(&rt->lock);
++	if (close && !xa_load(&rt->flags, fd)) {
++		mutex_unlock(&rt->lock);
++		return -EBADF;
++	}
++	if (native_continue(n, req, 0)) {
++		mutex_unlock(&rt->lock);
++		native_check_exit(n);
++		do_exit(125 << 8);
++	}
++	ret = req->result;
++	if (close) {
++		if (req->result != -EBADF) {
++			xa_erase(&rt->flags, fd);
++			rt->count--;
++			atomic_dec(&runtime_fds);
++		}
++	} else if (ret > INT_MAX) {
++		ret = -EOVERFLOW;
++	} else if (ret >= 0) {
++		int err = xa_insert(&rt->flags, ret, xa_mk_value(flags), GFP_KERNEL);
++
++		if (err) {
++			ret = err;
++		} else {
++			rt->count++;
++			atomic_inc(&runtime_fds);
++		}
++	}
++	mutex_unlock(&rt->lock);
++	return ret;
++}
++
+ static long native_call(struct native_task *n, struct ukn_request *req,
+ 			struct ukn_response *resp)
+ {
+@@ -958,6 +1111,8 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 	if (req->offset != (n - tasks) * UKN_SLOT_SIZE)
+ 		return -EINVAL;
+ 	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++	if (nr == __NR_openat || (nr == __NR_close && req->result == 1))
++		return native_runtime_call(n, req, slot, nr == __NR_close);
+ 
+ 	/* These are the only inherited guest objects bound to host FDs. */
+ 	fd = READ_ONCE(slot->args[0]);

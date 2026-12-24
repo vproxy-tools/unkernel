@@ -1,0 +1,511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 13:04:38 +0800
+Subject: [PATCH] wasm: proxy native libc streams and cancellation
+
+Gather and scatter the accessible prefix of captured vectors via a
+private guest iovec. Issue descriptor queries and whitelisted terminal
+operations as guest syscalls. Convert stat and file flags between the
+AArch64 and x86-64 user ABIs and return only valid output bytes.
+
+Match cancellation to the outstanding copy request. Interrupt a sleeping
+file operation or skip it before entry, preserving completed transfers
+and leaving signal delivery and restart policy to the host.
+---
+ arch/wasm/kernel/native_user.c | 358 ++++++++++++++++++++++++++-------
+ 1 file changed, 290 insertions(+), 68 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -19,15 +19,22 @@
+ #include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/stat.h>
++#include <linux/uio.h>
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+ #include <asm/native.h>
++#include <asm/termios.h>
+ #include <asm/unistd.h>
+ #include <uk_native.h>
+ #include <uk_runtime_abi.h>
+ #include "native_user.h"
+ 
++/* A private metadata page follows each thread's payload for its guest iovec. */
++#define NATIVE_MAP_SIZE (UKN_DATA_SIZE + PAGE_SIZE)
++#define NATIVE_POLICY (UKN_DIRECT_ANON | UKN_DIRECT_THREAD | UKN_DIRECT_LIBC)
++
+ /*
+  * One binding per native thread. The two sides can exit in
+  * either order. Do not recycle the slot until both have released it.
+@@ -42,7 +49,7 @@ struct native_task {
+ 	int start_error, exit_status;
+ 	wait_queue_head_t wait;
+ 	struct ukn_request request;
+-	bool pending, in_call, group_exit;
++	bool pending, in_call, group_exit, cancelled;
+ 	void __user *buffer, *guard;
+ };
+ 
+@@ -85,6 +92,7 @@ static struct native_task *native_claim(struct native_task *creator)
+ 		n->owner = current;
+ 		n->creator = creator;
+ 		n->group_exit = false;
++		n->cancelled = false;
+ 		n->exit_status = -1;
+ 		n->start_error = creator ? 0 : -EINPROGRESS;
+ 		n->pending = false;
+@@ -124,7 +132,7 @@ static void native_release(struct native_task *n)
+ static void native_unmap(struct native_task *n)
+ {
+ 	vm_munmap((unsigned long)n->guard, PAGE_SIZE);
+-	vm_munmap((unsigned long)n->buffer, UKN_DATA_SIZE);
++	vm_munmap((unsigned long)n->buffer, NATIVE_MAP_SIZE);
+ }
+ 
+ /* Also runs on a fatal guest signal during syscall entry/exit. */
+@@ -216,6 +224,15 @@ static int native_deliver(const struct ukn_request *req)
+ 	if (req->type == UKN_EXIT) {
+ 		n->group_exit = req->nr & UKN_EXIT_GROUP;
+ 		native_finish(n, req->result & 0xffff);
++	} else if (req->type == UKN_CANCEL_SYSCALL) {
++		/* The response can win the race. Never interrupt a later RPC. */
++		if (n->owner && (n->pending || n->in_call) &&
++		    n->request.type == UKN_COPIED && n->request.id == req->result &&
++		    n->request.nr == req->nr) {
++			WRITE_ONCE(n->cancelled, true);
++			if (!n->pending)
++				set_notify_signal(n->owner);
++		}
+ 	} else if (n->owner) {
+ 		/* A host thread blocks until its one outstanding RPC completes. */
+ 		if (n->pending)
+@@ -261,14 +278,14 @@ static int native_buffers(struct native_task *n)
+ {
+ 	unsigned long addr, guard;
+ 
+-	addr = vm_mmap(NULL, 0, UKN_DATA_SIZE, PROT_READ | PROT_WRITE,
++	addr = vm_mmap(NULL, 0, NATIVE_MAP_SIZE, PROT_READ | PROT_WRITE,
+ 		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+ 	if (IS_ERR_VALUE(addr))
+ 		return addr;
+ 	guard = vm_mmap(NULL, 0, PAGE_SIZE, PROT_NONE,
+ 			MAP_PRIVATE | MAP_ANONYMOUS, 0);
+ 	if (IS_ERR_VALUE(guard)) {
+-		vm_munmap(addr, UKN_DATA_SIZE);
++		vm_munmap(addr, NATIVE_MAP_SIZE);
+ 		return guard;
+ 	}
+ 	WRITE_ONCE(n->buffer, (void __user *)addr);
+@@ -380,7 +397,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		return PTR_ERR(n);
+ 	n->streams = native_streams(NULL);
+ 	exec.slot = n - tasks;
+-	exec.policy = UKN_DIRECT_ANON | UKN_DIRECT_THREAD | n->streams;
++	exec.policy = NATIVE_POLICY | n->streams;
+ 	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
+ 	exec.bytes = bytes;
+ 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+@@ -447,7 +464,7 @@ static ssize_t native_start(struct file *file, const char __user *buf,
+ 		goto fail;
+ 	n->streams = native_streams(file);
+ 	ret = uk_native_host(UK_YIELD_NATIVE_READY, pool_gpa, UKN_POOL_SIZE,
+-			     UKN_DIRECT_ANON | UKN_DIRECT_THREAD | n->streams);
++			     NATIVE_POLICY | n->streams);
+ 	if (!ret) {
+ 		wait_for_completion(&n->started);
+ 		ret = n->start_error;
+@@ -565,12 +582,21 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 0: return __NR_read;
+ 		case 1: return __NR_write;
+ 		case 3: return __NR_close;
++		case 5: return __NR_fstat;
++		case 16: return __NR_ioctl;
++		case 19: return __NR_readv;
++		case 20: return __NR_writev;
+ 		case 56: return __NR_clone;
++		case 72: return __NR_fcntl;
++		case 262: return __NR_newfstatat;
+ 		case 435: return __NR_clone3;
+ 		}
+ 	}
+ 	if (arch == UKN_AARCH64 &&
+ 	    (nr == __NR_read || nr == __NR_write || nr == __NR_close ||
++	     nr == __NR_readv || nr == __NR_writev ||
++	     nr == __NR_fstat || nr == __NR_newfstatat ||
++	     nr == __NR_ioctl || nr == __NR_fcntl ||
+ 	     nr == __NR_clone || nr == __NR_clone3))
+ 		return nr;
+ 	return -ENOSYS;
+@@ -666,48 +692,72 @@ static bool native_stream_valid(unsigned int fd, int nr)
+ 	/* A sibling can close this slot. The syscall takes its own reference. */
+ 	guard(spinlock)(&files->file_lock);
+ 	file = files_lookup_fd_raw(files, fd);
+-	if (!file || (nr != __NR_close && (file->f_mode & FMODE_PATH)) ||
+-	    (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
+-	    (nr == __NR_write && !(file->f_mode & FMODE_WRITE)))
++	if (!file)
++		return false;
++	if (file->f_mode & FMODE_PATH)
++		return nr == __NR_close || nr == __NR_fcntl ||
++		       nr == __NR_fstat || nr == __NR_newfstatat;
++	if (((nr == __NR_read || nr == __NR_readv) && !(file->f_mode & FMODE_READ)) ||
++	    ((nr == __NR_write || nr == __NR_writev) && !(file->f_mode & FMODE_WRITE)))
+ 		return false;
+ 	return true;
+ }
+ 
+-static long native_call(struct native_task *n, struct pt_regs *regs,
+-			struct ukn_request *req, int nr)
++static long native_syscall(struct native_task *n, int nr, unsigned int fd,
++			   unsigned long a1, unsigned long a2, unsigned long a3)
+ {
+-	struct ukn_slot *slot;
+-	void __user *buf = n->buffer;
++	struct pt_regs *regs = current_pt_regs();
+ 	unsigned long pc = regs->user.pc;
+-	unsigned int fd, len;
+-	long result;
+ 
+-	if (nr < 0)
+-		return nr;
+-	if (nr == __NR_clone || nr == __NR_clone3)
+-		return native_clone(n, req);
+-	if (req->offset > UKN_POOL_SIZE - UKN_SLOT_SIZE ||
+-	    req->offset % UKN_SLOT_SIZE)
+-		return -EINVAL;
+-	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++	/* Enter as for SVC, with interrupts disabled and real guest pointers. */
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++	/* Exit work can consume the notify flag before do_syscall(). */
++	if (unlikely(READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->cancelled))) {
++		irqentry_enter_from_user_mode(regs);
++		local_irq_enable();
++		native_check_exit(n);
++		return -EINTR;
++	}
++	regs->user.x[8] = nr;
++	regs->user.x[0] = fd;
++	regs->user.x[1] = a1;
++	regs->user.x[2] = a2;
++	regs->user.x[3] = a3;
++	do_syscall(regs);
++	regs->cause = PT_CAUSE_NONE;
++	irqentry_enter_from_user_mode(regs);
++	wasm_poll_irqs(regs);
++	local_irq_enable();
+ 
+-	/* These are the only inherited guest objects bound to host FDs. */
+-	fd = READ_ONCE(slot->args[0]);
+-	if (fd > 2 || !(n->streams & UKN_STREAM(fd)) || !native_stream_valid(fd, nr))
+-		return -EBADF;
++	/* Only the host can restart a syscall after signal delivery. */
++	if (regs->user.pc != pc) {
++		regs->user.pc = pc;
++		return -EINTR;
++	}
++	return regs->user.x[0];
++}
++
++static long native_io(struct native_task *n, struct ukn_request *req,
++		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
++{
++	bool vector = nr == __NR_readv || nr == __NR_writev;
++	bool write = nr == __NR_write || nr == __NR_writev;
++	void __user *buf = n->buffer;
++	unsigned int len;
++	long result;
+ 
+ 	/*
+-	 * Both ABIs take (u32 fd, user pointer, u64 byte count). As in
+-	 * vfs_read/write, check the original range before limiting a transfer.
+-	 * A zero count touches no bytes, including for a null address.
++	 * read/write: validate the original address range before clamping.
++	 * readv/writev: the host has snapshotted the vector and checked its
++	 * count, lengths and address ranges. Never import a host iov_base.
++	 * Both protocols use byte lengths. Zero touches no payload bytes.
+ 	 */
+-	if (req->result)
+-		return -EFAULT;
+-	len = nr == __NR_close ? 0 : min_t(u64, READ_ONCE(slot->args[2]), UKN_DATA_SIZE);
++	len = min_t(u64, vector ? req->result : READ_ONCE(slot->args[2]), UKN_DATA_SIZE);
+ 	if (len) {
+ 		struct ukn_response copy = {
+ 			.id = req->id, .arg = 1, .len = len,
+-			.action = nr == __NR_write ? UKN_COPY_IN : UKN_CHECK_OUT,
++			.action = write ? UKN_COPY_IN : UKN_CHECK_OUT,
+ 		};
+ 		u64 offset = req->offset;
+ 
+@@ -726,40 +776,213 @@ static long native_call(struct native_task *n, struct pt_regs *regs,
+ 			buf = n->guard;
+ 		} else {
+ 			len = req->result;
+-			if (nr == __NR_write && copy_to_user(buf, slot->data, len))
++			if (write && copy_to_user(buf, slot->data, len))
+ 				return -EFAULT;
+ 		}
+ 	}
+ 
+-	/* Enter as for SVC, with interrupts disabled and real user pointers. */
+-	local_irq_disable();
+-	irqentry_exit_to_user_mode(regs);
+-	/* A notify consumed by the exit work still cancels this call. */
+-	if (unlikely(READ_ONCE(n->exit_status) >= 0)) {
+-		irqentry_enter_from_user_mode(regs);
+-		local_irq_enable();
+-		native_check_exit(n);
++	if (vector) {
++		/* A single guest segment covers the accessible prefix. The host
++		 * gathers/scatters the saved segments in their original order.
++		 */
++		struct iovec iov = { .iov_base = buf, .iov_len = len };
++		void __user *vec = n->buffer + UKN_DATA_SIZE;
++
++		if (copy_to_user(vec, &iov, sizeof(iov)))
++			return -EFAULT;
++		result = native_syscall(n, nr, fd, (unsigned long)vec, 1, 0);
++	} else {
++		result = native_syscall(n, nr, fd, (unsigned long)buf, len, 0);
+ 	}
+-	regs->user.x[8] = nr;
+-	regs->user.x[0] = fd;
+-	regs->user.x[1] = (unsigned long)buf;
+-	regs->user.x[2] = len;
+-	do_syscall(regs);
+-	regs->cause = PT_CAUSE_NONE;
+-	irqentry_enter_from_user_mode(regs);
+-	wasm_poll_irqs(regs);
+-	local_irq_enable();
++	if (!write && result > 0) {
++		/* Short reads and interrupted reads write back only completed bytes. */
++		if (result > len || copy_from_user(slot->data, buf, result))
++			return -EFAULT;
++		resp->arg = 1;
++		resp->len = result;
++	}
++	return result;
++}
+ 
+-	/* A backed-up SVC cannot be reissued by the host instruction stream. */
+-	if (regs->user.pc != pc) {
+-		regs->user.pc = pc;
+-		return -EINTR;
++/* arch/x86/include/uapi/asm/stat.h, 64-bit layout. In particular nlink
++ * precedes mode, blksize is 64-bit and padding must not expose stale bytes.
++ */
++struct native_x86_stat {
++	u64 dev, ino, nlink;
++	u32 mode, uid, gid, pad;
++	u64 rdev;
++	s64 size, blksize, blocks;
++	u64 atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec;
++	s64 unused[3];
++};
++
++static int native_stat(struct native_task *n, struct ukn_response *resp,
++		       struct ukn_slot *slot, int nr, unsigned int fd)
++{
++	unsigned long addr = (unsigned long)n->buffer;
++	struct stat st;
++	long ret;
++
++	BUILD_BUG_ON(sizeof(st) != 128);
++	BUILD_BUG_ON(sizeof(struct native_x86_stat) != 144);
++	if (nr == __NR_newfstatat) {
++		unsigned int flags = READ_ONCE(slot->args[3]);
++
++		/* The host accepted only NULL or the empty string. Guest
++		 * getname_maybe_null() accepts NULL with AT_EMPTY_PATH.
++		 */
++		if (!(flags & AT_EMPTY_PATH))
++			return -EOPNOTSUPP;
++		if (flags & ~(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW))
++			return -EINVAL;
++		ret = native_syscall(n, nr, fd, 0, addr, flags);
++	} else {
++		ret = native_syscall(n, nr, fd, addr, 0, 0);
+ 	}
+-	result = regs->user.x[0];
+-	if (nr == __NR_read && result > 0 &&
+-	    (result > len || copy_from_user(slot->data, buf, result)))
++	if (ret)
++		return ret;
++	if (copy_from_user(&st, n->buffer, sizeof(st)))
+ 		return -EFAULT;
+-	return result;
++	if (n->arch == UKN_X86_64) {
++		struct native_x86_stat out = {
++			.dev = st.st_dev, .ino = st.st_ino, .nlink = st.st_nlink,
++			.mode = st.st_mode, .uid = st.st_uid, .gid = st.st_gid,
++			.rdev = st.st_rdev, .size = st.st_size, .blksize = st.st_blksize,
++			.blocks = st.st_blocks,
++			.atime = st.st_atime, .atime_nsec = st.st_atime_nsec,
++			.mtime = st.st_mtime, .mtime_nsec = st.st_mtime_nsec,
++			.ctime = st.st_ctime, .ctime_nsec = st.st_ctime_nsec,
++		};
++
++		memcpy(slot->data, &out, sizeof(out));
++		resp->len = sizeof(out);
++	} else {
++		memcpy(slot->data, &st, sizeof(st));
++		resp->len = sizeof(st);
++	}
++	resp->arg = nr == __NR_fstat ? 1 : 2;
++	return 0;
++}
++
++/* These output-only queries use identical Linux UAPI layouts on both ABIs.
++ * On failure, including ENOTTY, the host must not touch the destination.
++ */
++static long native_ioctl(struct native_task *n, struct ukn_response *resp,
++			 struct ukn_slot *slot, unsigned int fd)
++{
++	unsigned int cmd = READ_ONCE(slot->args[1]);
++	unsigned int len;
++	long ret;
++
++	BUILD_BUG_ON(sizeof(struct termios) != 36);
++	BUILD_BUG_ON(sizeof(struct termios2) != 44);
++	BUILD_BUG_ON(sizeof(struct winsize) != 8);
++	switch (cmd) {
++	case TCGETS2:
++		len = sizeof(struct termios2);
++		break;
++	case TCGETS:
++		len = sizeof(struct termios);
++		break;
++	case TIOCGWINSZ:
++		len = sizeof(struct winsize);
++		break;
++	case FIONREAD:
++		len = sizeof(int);
++		break;
++	default:
++		return -ENOTTY;
++	}
++	ret = native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
++	if (ret)
++		return ret;
++	if (copy_from_user(slot->data, n->buffer, len))
++		return -EFAULT;
++	resp->arg = 2;
++	resp->len = len;
++	return 0;
++}
++
++/* x86-64 interchanges the two pairs of bits at 14..17. The same swap
++ * converts F_GETFL in one direction and F_SETFL in the other.
++ */
++static unsigned int native_file_flags(u32 arch, unsigned int flags)
++{
++	unsigned int low = O_DIRECTORY | O_NOFOLLOW;
++	unsigned int high = O_DIRECT | O_LARGEFILE;
++
++	if (arch != UKN_X86_64)
++		return flags;
++	return (flags & ~(low | high)) | ((flags & low) << 2) | ((flags & high) >> 2);
++}
++
++static long native_fcntl(struct native_task *n, struct ukn_slot *slot, unsigned int fd)
++{
++	unsigned int cmd = READ_ONCE(slot->args[1]);
++	unsigned int arg = 0;
++	long ret;
++
++	/* All four commands are scalar. No pointer or struct flock is accepted. */
++	switch (cmd) {
++	case F_GETFD:
++	case F_GETFL:
++		break;
++	case F_SETFD:
++		arg = READ_ONCE(slot->args[2]) & FD_CLOEXEC;
++		break;
++	case F_SETFL:
++		arg = native_file_flags(n->arch, READ_ONCE(slot->args[2]));
++		if (arg & (FASYNC | O_DIRECT | O_NOATIME))
++			return -EINVAL;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	ret = native_syscall(n, __NR_fcntl, fd, cmd, arg, 0);
++	if (ret >= 0 && cmd == F_GETFL)
++		return native_file_flags(n->arch, ret);
++	return ret;
++}
++
++static long native_call(struct native_task *n, struct ukn_request *req,
++			struct ukn_response *resp)
++{
++	int nr = native_nr(req->arch, req->nr);
++	struct ukn_slot *slot;
++	unsigned int fd;
++
++	if (nr < 0)
++		return nr;
++	if (nr == __NR_clone || nr == __NR_clone3)
++		return native_clone(n, req);
++	if (req->offset != (n - tasks) * UKN_SLOT_SIZE)
++		return -EINVAL;
++	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++
++	/* These are the only inherited guest objects bound to host FDs. */
++	fd = READ_ONCE(slot->args[0]);
++	if (fd > 2 || !(n->streams & UKN_STREAM(fd)) || !native_stream_valid(fd, nr))
++		return -EBADF;
++	if (req->result < 0)
++		return req->result;
++	switch (nr) {
++	case __NR_close:
++		return native_syscall(n, nr, fd, 0, 0, 0);
++	case __NR_read:
++	case __NR_write:
++	case __NR_readv:
++	case __NR_writev:
++		return native_io(n, req, resp, slot, nr, fd);
++	case __NR_fstat:
++	case __NR_newfstatat:
++		return native_stat(n, resp, slot, nr, fd);
++	case __NR_ioctl:
++		return native_ioctl(n, resp, slot, fd);
++	case __NR_fcntl:
++		return native_fcntl(n, slot, fd);
++	default:
++		return -EOPNOTSUPP;
++	}
+ }
+ 
+ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+@@ -776,20 +999,19 @@ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+ 
+ 	for (;;) {
+ 		struct ukn_response resp = { .action = UKN_RETURN };
+-		int nr;
+ 
+ 		native_recv(n, &req);
+ 		if (req.type != UKN_SYSCALL)
+ 			do_exit(125 << 8);
+-		nr = native_nr(req.arch, req.nr);
+-		resp.result = native_call(n, regs, &req, nr);
++		resp.result = native_call(n, &req, &resp);
+ 		resp.id = req.id;
+-		if (nr == __NR_read && resp.result > 0) {
+-			resp.arg = 1;
+-			resp.len = resp.result;
+-		}
+ 		native_send(n, &resp);
+-		scoped_guard(spinlock, &native_lock)
++		scoped_guard(spinlock, &native_lock) {
+ 			n->in_call = false;
++			if (n->cancelled) {
++				WRITE_ONCE(n->cancelled, false);
++				clear_notify_signal();
++			}
++		}
+ 	}
+ }

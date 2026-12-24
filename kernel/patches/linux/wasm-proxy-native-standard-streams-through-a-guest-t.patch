@@ -1,0 +1,509 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 11:21:59 +0800
+Subject: [PATCH] wasm: proxy native standard streams through a guest task
+
+Reserve the negotiated argument pool outside the page allocator and
+let a privileged launcher switch to native requests on return from
+write(2). Keep the guest task's file table, user mappings and syscall
+entry path. Decode x86-64 and arm64 read, write and close, copying
+only the bytes transferred through a private user buffer.
+
+Drain notifications independently of blocking guest I/O. Cancel that
+wait on host exit and pass the raw wait status to the guest parent.
+Restrict activation to a single-threaded launcher, once per boot.
+---
+ arch/wasm/kernel/Makefile      |   3 +-
+ arch/wasm/kernel/native.c      |  14 +-
+ arch/wasm/kernel/native_user.c | 341 +++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_user.h |  19 ++
+ arch/wasm/kernel/setup.c       |   7 +
+ arch/wasm/kernel/traps.c       |   7 +-
+ 6 files changed, 388 insertions(+), 3 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_user.c
+ create mode 100644 arch/wasm/kernel/native_user.h
+
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -4,8 +4,9 @@ extra-y += vmlinux.lds
+ 
+ obj-y += cpu.o
+ ifeq ($(CONFIG_KW_NATIVE),y)
+-obj-y += native.o native_devices.o $(if $(filter aarch64,$(KW_NATIVE)),switch-arm64.o,switch.o)
++obj-y += native.o native_user.o native_devices.o $(if $(filter aarch64,$(KW_NATIVE)),switch-arm64.o,switch.o)
+ CFLAGS_native.o += -I$(KW_INCLUDE)
++CFLAGS_native_user.o += -I$(KW_INCLUDE)
+ CFLAGS_native_devices.o += -I$(KW_INCLUDE)
+ else
+ obj-y += entry.o
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -17,6 +17,7 @@
+ #include <asm/random.h>
+ #include <asm/wasm.h>
+ #include <uk_runtime_abi.h>
++#include "native_user.h"
+ 
+ #ifdef __aarch64__
+ #define UK_BASE_ALIGN SZ_16K
+@@ -39,7 +40,7 @@ static const struct {
+ #else
+ 		UK_ARCH_X86_64,
+ #endif
+-		UK_IMG_FLAG_HOST_FILE |
++		UK_IMG_FLAG_NATIVE | UK_IMG_FLAG_HOST_FILE |
+ 		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
+ 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
+ 		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
+@@ -109,6 +110,11 @@ static s64 host3(u32 kind, u64 a0, u64 a1, u64 a2)
+ 	return ((uk_yield_fn_t)boot.yield_entry)(current_host_vcpu(), &req);
+ }
+ 
++s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy)
++{
++	return host3(kind, gpa, len, policy);
++}
++
+ bool uk_host_file_enabled(void)
+ {
+ 	return boot.flags & UK_BOOT_FLAG_HOST_FILE;
+@@ -345,6 +351,12 @@ void __init wasm_load_initrd(void)
+ 		panic("Cannot reserve native initrd");
+ }
+ 
++void __init uk_native_reserve(void)
++{
++	if (boot.flags & UK_BOOT_FLAG_NATIVE)
++		uk_native_reserve_pool();
++}
++
+ void __init setup_boot_rng(void)
+ {
+ 	u8 seed[32];
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_user.c
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (C) 2026 unkernel contributors
++/*
++ * One native program per boot. Its guest launcher donates its task, including
++ * the address space and open file descriptions, at the return from write(2).
++ * Host addresses are opaque. Only the host can dereference the original args.
++ */
++#include <linux/fdtable.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/irq-entry-common.h>
++#include <linux/kfifo.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/pid_namespace.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/signal.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++#include <asm/irq.h>
++#include <asm/native.h>
++#include <asm/unistd.h>
++#include <uk_native.h>
++#include <uk_runtime_abi.h>
++#include "native_user.h"
++
++static DECLARE_WAIT_QUEUE_HEAD(native_wait);
++static unsigned long pool_gpa __ro_after_init;
++static atomic_t launcher_pid = ATOMIC_INIT(0);
++static int exit_status = -1;
++/* Single producer, single consumer: EXEC plus at most one synchronous RPC. */
++static DEFINE_KFIFO(requests, struct ukn_request, 2);
++static void __user *user_buffer, *inaccessible;
++static u32 streams;
++
++void __init uk_native_reserve_pool(void)
++{
++	unsigned long base = memory_end - UKN_POOL_SIZE;
++
++	BUILD_BUG_ON(sizeof(struct ukn_slot) != UKN_SLOT_SIZE);
++	BUILD_BUG_ON(UKN_POOL_SIZE % PAGE_SIZE);
++	if (memory_end <= UKN_POOL_SIZE || base < memory_start ||
++	    !PAGE_ALIGNED(base) || memblock_is_region_reserved(base, UKN_POOL_SIZE) ||
++	    memblock_reserve(base, UKN_POOL_SIZE))
++		panic("Cannot reserve native argument pool");
++	pool_gpa = base;
++}
++
++/*
++ * IRQs may coalesce. Drain in task context even while the application task
++ * sleeps in read(2). EXIT must be able to break that wait independently.
++ */
++static void native_receive(struct work_struct *work)
++{
++	static u64 task;
++	static u32 arch;
++	struct ukn_request req = { };
++	u32 gpa = uk_ptr_to_gpa(&req, sizeof(req));
++	struct task_struct *p;
++	int status = 125 << 8;
++
++	if (READ_ONCE(exit_status) >= 0)
++		return;
++	for (;;) {
++		long ret = uk_native_host(UK_YIELD_NATIVE_RECV, gpa, 0, 0);
++
++		if (ret == -EAGAIN)
++			return;
++		if (ret || req.reserved || !req.task ||
++		    (task && (req.task != task || req.arch != arch)))
++			break;
++		task = req.task;
++		arch = req.arch;
++		if (req.type == UKN_EXIT) {
++			status = req.result & 0xffff;
++			break;
++		}
++		if (!kfifo_put(&requests, req))
++			break;
++		wake_up_interruptible(&native_wait);
++	}
++
++	WRITE_ONCE(exit_status, status);
++	rcu_read_lock();
++	p = find_task_by_pid_ns(atomic_read(&launcher_pid), &init_pid_ns);
++	if (p && test_tsk_thread_flag(p, TIF_KW_NATIVE))
++		set_notify_signal(p);
++	rcu_read_unlock();
++	wake_up_interruptible(&native_wait);
++}
++
++static DECLARE_WORK(receive_work, native_receive);
++
++static irqreturn_t native_irq(int irq, void *dev_id)
++{
++	queue_work(system_dfl_wq, &receive_work);
++	return IRQ_HANDLED;
++}
++
++static ssize_t native_start(struct file *file, const char __user *buf,
++			    size_t count, loff_t *pos)
++{
++	unsigned long addr, guard;
++	sigset_t mask;
++	char cmd[6];
++	unsigned int fd;
++	long ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (count != 5 && count != 6)
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, count))
++		return -EFAULT;
++	if (memcmp(cmd, "start", 5) || (count == 6 && cmd[5] != '\n'))
++		return -EINVAL;
++	if (!thread_group_empty(current) || !current->mm ||
++	    atomic_read(&current->mm->mm_users) != 1 ||
++	    atomic_read(&current->files->count) != 1)
++		return -EBUSY;
++	if (atomic_cmpxchg(&launcher_pid, 0, task_pid_nr(current)))
++		return -EBUSY;
++
++	addr = vm_mmap(NULL, 0, UKN_DATA_SIZE, PROT_READ | PROT_WRITE,
++		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	if (IS_ERR_VALUE(addr))
++		return addr;
++	guard = vm_mmap(NULL, 0, PAGE_SIZE, PROT_NONE,
++			MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	if (IS_ERR_VALUE(guard)) {
++		vm_munmap(addr, UKN_DATA_SIZE);
++		return guard;
++	}
++	/* The launcher may have opened this proc file in a vacant slot. */
++	for (fd = 0; fd < 3; fd++) {
++		struct file *f = files_lookup_fd_raw(current->files, fd);
++
++		if (f && f != file)
++			streams |= UKN_STREAM(fd);
++	}
++	ret = uk_native_host(UK_YIELD_NATIVE_READY, pool_gpa, UKN_POOL_SIZE,
++			     UKN_DIRECT_ANON | streams);
++	if (ret) {
++		vm_munmap(guard, PAGE_SIZE);
++		vm_munmap(addr, UKN_DATA_SIZE);
++		return ret < 0 ? ret : -EIO;
++	}
++
++	/* No guest signal handlers run once the launcher leaves kwemu. */
++	sigfillset(&mask);
++	set_current_blocked(&mask);
++	user_buffer = (void __user *)addr;
++	inaccessible = (void __user *)guard;
++	set_thread_flag(TIF_KW_NATIVE);
++	return count;
++}
++
++static const struct proc_ops native_ops = {
++	.proc_write = native_start,
++};
++
++static int __init native_user_init(void)
++{
++	int ret;
++
++	if (!pool_gpa)
++		return 0;
++	ret = request_irq(UKN_IRQ, native_irq, 0, "kw_native", NULL);
++	if (ret)
++		return ret;
++	if (!proc_create("kw_native", 0200, NULL, &native_ops)) {
++		free_irq(UKN_IRQ, NULL);
++		return -ENOMEM;
++	}
++	return 0;
++}
++device_initcall(native_user_init);
++
++static void native_check_exit(void)
++{
++	int status = READ_ONCE(exit_status);
++
++	if (status >= 0)
++		do_exit(status);
++}
++
++static void native_recv(struct ukn_request *req)
++{
++	int err;
++
++	err = wait_event_interruptible(native_wait,
++			READ_ONCE(exit_status) >= 0 || !kfifo_is_empty(&requests));
++	native_check_exit();
++	if (err || !kfifo_get(&requests, req))
++		do_exit(125 << 8);
++}
++
++static void native_send(const struct ukn_response *resp)
++{
++	u32 gpa = uk_ptr_to_gpa(resp, sizeof(*resp));
++
++	native_check_exit();
++	if (uk_native_host(UK_YIELD_NATIVE_SEND, gpa, 0, 0))
++		do_exit(125 << 8);
++}
++
++static int native_nr(u32 arch, u32 nr)
++{
++	if (arch == UKN_X86_64) {
++		switch (nr) {
++		case 0: return __NR_read;
++		case 1: return __NR_write;
++		case 3: return __NR_close;
++		}
++	}
++	if (arch == UKN_AARCH64 &&
++	    (nr == __NR_read || nr == __NR_write || nr == __NR_close))
++		return nr;
++	return -ENOSYS;
++}
++
++static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
++{
++	struct ukn_slot *slot;
++	struct file *file;
++	void __user *buf = user_buffer;
++	unsigned long pc = regs->user.pc;
++	unsigned int fd, len;
++	long result;
++
++	if (nr < 0)
++		return nr;
++	if (req->offset > UKN_POOL_SIZE - UKN_SLOT_SIZE ||
++	    req->offset % UKN_SLOT_SIZE)
++		return -EINVAL;
++	slot = uk_gpa_to_ptr(pool_gpa + req->offset, UKN_SLOT_SIZE);
++
++	/* These are the only inherited guest objects bound to host FDs. */
++	fd = READ_ONCE(slot->args[0]);
++	if (fd > 2 || !(streams & UKN_STREAM(fd)))
++		return -EBADF;
++	file = files_lookup_fd_raw(current->files, fd);
++	if (!file || (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
++	    (nr == __NR_write && !(file->f_mode & FMODE_WRITE)))
++		return -EBADF;
++
++	/*
++	 * Both ABIs take (u32 fd, user pointer, u64 byte count). As in
++	 * vfs_read/write, check the original range before limiting a transfer.
++	 * A zero count touches no bytes, including for a null address.
++	 */
++	if (req->result)
++		return -EFAULT;
++	len = nr == __NR_close ? 0 : min_t(u64, READ_ONCE(slot->args[2]), UKN_DATA_SIZE);
++	if (len) {
++		struct ukn_response copy = {
++			.id = req->id, .arg = 1, .len = len,
++			.action = nr == __NR_write ? UKN_COPY_IN : UKN_CHECK_OUT,
++		};
++		u64 offset = req->offset;
++
++		native_send(&copy);
++		native_recv(req);
++		if (req->type != UKN_COPIED || req->offset != offset ||
++		    native_nr(req->arch, req->nr) != nr ||
++		    req->result > len || req->result < -MAX_ERRNO)
++			do_exit(125 << 8);
++		/*
++		 * Let the guest file operation handle a fault on the first
++		 * byte. A pipe at EOF can still return zero. Never consume
++		 * pipe data for a read into an inaccessible destination.
++		 */
++		if (req->result <= 0) {
++			buf = inaccessible;
++		} else {
++			len = req->result;
++			if (nr == __NR_write && copy_to_user(buf, slot->data, len))
++				return -EFAULT;
++		}
++	}
++
++	/* Enter as for SVC, with interrupts disabled and real user pointers. */
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++	/* A notify consumed by the exit work still cancels this call. */
++	if (unlikely(READ_ONCE(exit_status) >= 0)) {
++		irqentry_enter_from_user_mode(regs);
++		local_irq_enable();
++		native_check_exit();
++	}
++	regs->user.x[8] = nr;
++	regs->user.x[0] = fd;
++	regs->user.x[1] = (unsigned long)buf;
++	regs->user.x[2] = len;
++	do_syscall(regs);
++	regs->cause = PT_CAUSE_NONE;
++	irqentry_enter_from_user_mode(regs);
++	wasm_poll_irqs(regs);
++	local_irq_enable();
++
++	/* A backed-up SVC cannot be reissued by the host instruction stream. */
++	if (regs->user.pc != pc) {
++		regs->user.pc = pc;
++		return -EINTR;
++	}
++	result = regs->user.x[0];
++	if (nr == __NR_read && result > 0 &&
++	    (result > len || copy_from_user(slot->data, buf, result)))
++		return -EFAULT;
++	return result;
++}
++
++void __noreturn uk_native_user_loop(struct pt_regs *regs)
++{
++	struct ukn_request req;
++
++	regs->cause = PT_CAUSE_NONE;
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	native_recv(&req);
++	if (req.type != UKN_EXEC)
++		do_exit(125 << 8);
++
++	for (;;) {
++		struct ukn_response resp = { .action = UKN_RETURN };
++		int nr;
++
++		native_recv(&req);
++		if (req.type != UKN_SYSCALL)
++			do_exit(125 << 8);
++		nr = native_nr(req.arch, req.nr);
++		resp.result = native_call(regs, &req, nr);
++		resp.id = req.id;
++		if (nr == __NR_read && resp.result > 0) {
++			resp.arg = 1;
++			resp.len = resp.result;
++		}
++		native_send(&resp);
++	}
++}
+diff --git a/arch/wasm/kernel/native_user.h b/arch/wasm/kernel/native_user.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_user.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef _WASM_KERNEL_NATIVE_USER_H
++#define _WASM_KERNEL_NATIVE_USER_H
++
++struct pt_regs;
++void do_syscall(struct pt_regs *regs);
++
++#ifdef CONFIG_KW_NATIVE
++/* Private arch flag following TIF_SINGLESTEP. No clone after takeover. */
++#define TIF_KW_NATIVE	19
++
++void __init uk_native_reserve(void);
++void __init uk_native_reserve_pool(void);
++s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy);
++void __noreturn uk_native_user_loop(struct pt_regs *regs);
++#endif
++
++#endif
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -11,6 +11,9 @@
+ #include <asm/sections.h>
+ #include <asm/smp.h>
+ #include <asm/wasm.h>
++#ifdef CONFIG_KW_NATIVE
++#include "native_user.h"
++#endif
+ 
+ unsigned long memory_start;
+ EXPORT_SYMBOL(memory_start);
+@@ -59,6 +62,10 @@ void __init setup_arch(char **cmdline_p)
+ 	wasm_load_initrd();
+ #endif
+ 
++#ifdef CONFIG_KW_NATIVE
++	uk_native_reserve();
++#endif
++
+ 	max_pfn = PFN_DOWN(memory_end);
+ 	min_low_pfn = PFN_DOWN(memory_start);
+ 	max_low_pfn = max_pfn;
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -22,6 +22,7 @@
+ #include <asm/syscall.h>
+ #include <asm/tlbflush.h>
+ #include <asm/wasm.h>
++#include "native_user.h"
+ 
+ /*
+  * Instructions per slice; timers, host IRQs and the host yield are checked
+@@ -53,7 +54,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+ 	return sys_ni_syscall();
+ }
+ 
+-static void do_syscall(struct pt_regs *regs)
++void do_syscall(struct pt_regs *regs)
+ {
+ 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
+ 	long nr = (int)regs->user.x[8];
+@@ -232,6 +233,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		switch (ev) {
+ 		case KW_EV_SYSCALL:
+ 			do_syscall(regs);
++#ifdef CONFIG_KW_NATIVE
++			if (unlikely(test_thread_flag(TIF_KW_NATIVE)))
++				uk_native_user_loop(regs);
++#endif
+ 			break;
+ 		case KW_EV_FAULT:
+ 			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);

@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 21:16:40 +0800
+Subject: [PATCH] wasm: allow O_PATH|O_DIRECTORY|O_NOFOLLOW in kwfile_open for
+ nested chdir
+
+---
+ fs/kwfile.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/fs/kwfile.c b/fs/kwfile.c
+--- a/fs/kwfile.c
++++ b/fs/kwfile.c
+@@ -1358,7 +1358,8 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
+ 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
+ 	int flags = how->flags;
+ 
+-	if ((flags & O_PATH) && (!uk_native_proxy_enabled() || (flags & O_NOFOLLOW)))
++	if ((flags & O_PATH) && (!uk_native_proxy_enabled() ||
++				 ((flags & O_NOFOLLOW) && !(flags & O_DIRECTORY))))
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	if (how->resolve || how->flags & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+ 	    O_LARGEFILE | O_PATH | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |

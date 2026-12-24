@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:30:35 +0800
+Subject: [PATCH] wasm: proxy native Unix sockets and file passing
+
+Run Unix sockets, socket pairs and pipes in the guest. Reserve matching
+descriptor numbers in both tables before copying them to the caller,
+then publish the guest files only on successful acknowledgment.
+
+Capture SCM_RIGHTS lists on native Unix receives, after the usual
+credential processing. Defer the exchange with the host until recvmsg
+has dropped its socket locks. Apply guest receive permissions and
+truncate the list to the prefix that fits both tables and the control
+buffer. Drop unused references on every error and suppress untracked
+pidfd installation.
+---
+ arch/wasm/include/asm/native.h   |   3 +
+ arch/wasm/kernel/native_msg.h    |  62 ++++++---
+ arch/wasm/kernel/native_rights.h | 207 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_socket.h |  17 ++-
+ arch/wasm/kernel/native_user.c   |  11 +-
+ net/core/scm.c                   |  14 +++
+ 6 files changed, 293 insertions(+), 21 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_rights.h
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -15,6 +15,9 @@ bool uk_host_file_enabled(void);
+ bool uk_host_wide_ino(void);
+ s64 uk_host_file(struct uk_host_file_req *req);
+ 
++struct msghdr;
++struct scm_cookie;
++bool uk_native_scm_capture(struct msghdr *msg, struct scm_cookie *scm);
+ struct file;
+ struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+diff --git a/arch/wasm/kernel/native_msg.h b/arch/wasm/kernel/native_msg.h
+--- a/arch/wasm/kernel/native_msg.h
++++ b/arch/wasm/kernel/native_msg.h
+@@ -3,15 +3,16 @@
+ #ifndef WASM_NATIVE_MSG_H
+ #define WASM_NATIVE_MSG_H
+ 
+-/* Restrict both new and inherited descriptors. In particular, Unix
+- * sockets could install received files behind the host fd registry.
+- */
++/* Apply the same family checks to sockets inherited across exec. */
+ static bool native_message_socket(struct socket *sock)
+ {
+ 	struct sock *sk = sock->sk;
+ 
+ 	if (!sk)
+ 		return false;
++	if (sk->sk_family == AF_UNIX)
++		return sock->type == SOCK_STREAM || sock->type == SOCK_DGRAM ||
++		       sock->type == SOCK_SEQPACKET;
+ 	if (sk->sk_family == AF_NETLINK)
+ 		return sk->sk_protocol == NETLINK_ROUTE &&
+ 		       (sock->type == SOCK_RAW || sock->type == SOCK_DGRAM);
+@@ -25,10 +26,11 @@ static bool native_message_socket(struct socket *sock)
+ 	       (sock->type == SOCK_DGRAM && sk->sk_protocol == IPPROTO_UDP);
+ }
+ 
+-/* The two LP64 ABIs agree on cmsghdr and its alignment. Only opaque
+- * value data may accompany the payload. Never import descriptor rights.
++/* Only AF_UNIX can transfer files. Linux's scm_fp_copy takes references
++ * to the original guest open descriptions, including duplicate entries.
+  */
+-static int native_message_control(struct msghdr *msg)
++static int native_message_control(struct native_task *n, struct socket *sock,
++				  struct msghdr *msg)
+ {
+ 	struct cmsghdr *cmsg;
+ 
+@@ -40,7 +42,20 @@ static int native_message_control(struct msghdr *msg)
+ 		if (cmsg->cmsg_level != SOL_SOCKET)
+ 			continue;
+ 		switch (cmsg->cmsg_type) {
+-		case SCM_RIGHTS:
++		case SCM_RIGHTS: {
++			int *fds = (int *)CMSG_DATA(cmsg);
++			size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++			size_t i;
++
++			if (sock->sk->sk_family != AF_UNIX)
++				return -EOPNOTSUPP;
++			if (count > SCM_MAX_FD)
++				return -EINVAL;
++			for (i = 0; i < count; i++)
++				if (fds[i] < 0 || xa_load(&n->runtime->flags, fds[i]))
++					return -EBADF;
++			break;
++		}
+ 		case SCM_PIDFD:
+ 		case SCM_DEVMEM_DMABUF:
+ 		case SCM_DEVMEM_LINEAR:
+@@ -54,7 +69,8 @@ static int native_message_control(struct msghdr *msg)
+  * kvec never contains a native process pointer. The protocol may neither
+  * retain its pages nor use the internal sendpage flags.
+  */
+-static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool send,
++static long native_message_one(struct native_task *n, struct native_rights *rx,
++			       struct socket *sock, struct ukn_slot *slot, bool send,
+ 			       unsigned int flags, size_t accessible)
+ {
+ 	struct ukn_msg *wire = &slot->msg;
+@@ -62,6 +78,7 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool
+ 	struct msghdr msg = {};
+ 	struct kvec vec = { .iov_base = slot->data };
+ 	bool stream = sock->type == SOCK_STREAM;
++	bool discard = stream && sock->sk->sk_family != AF_UNIX && (flags & MSG_TRUNC);
+ 	u64 size = READ_ONCE(wire->size);
+ 	int addrlen = READ_ONCE(wire->addrlen);
+ 	unsigned int control = READ_ONCE(wire->control_len);
+@@ -78,7 +95,7 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool
+ 		if (accessible < size)
+ 			return -EFAULT;
+ 	}
+-	if (send || (stream && !(flags & MSG_TRUNC)))
++	if (send || (stream && !discard))
+ 		len = accessible;
+ 	vec.iov_len = len;
+ 	msg.msg_control = wire->control;
+@@ -96,7 +113,7 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool
+ 		if (control && kwsock_is_host(READ_ONCE(sock->ops)))
+ 			return -EOPNOTSUPP;
+ #endif
+-		ret = native_message_control(&msg);
++		ret = native_message_control(n, sock, &msg);
+ 		if (ret)
+ 			return ret;
+ 		msg.msg_flags = flags;
+@@ -110,10 +127,16 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool
+ 	msg.msg_name = &address;
+ 	msg.msg_flags = flags & MSG_CMSG_CLOEXEC;
+ 	memset(wire->control, 0, control);
++	if (sock->sk->sk_family == AF_UNIX) {
++		rx->msg = &msg;
++		n->rights = rx;
++	}
+ 	ret = kernel_recvmsg(sock, &msg, &vec, 1, len, flags);
++	n->rights = NULL;
++	rx->msg = NULL;
+ 	if (ret < 0)
+ 		return ret;
+-	copied = stream && (flags & MSG_TRUNC) ? 0 : min_t(size_t, len, ret);
++	copied = discard ? 0 : min_t(size_t, len, ret);
+ 	if (copied > accessible)
+ 		return -EFAULT;
+ 	used = (u8 *)msg.msg_control - wire->control;
+@@ -129,8 +152,8 @@ static long native_message_one(struct socket *sock, struct ukn_slot *slot, bool
+ 	return ret;
+ }
+ 
+-static long native_messages(struct native_task *n, struct ukn_request *req,
+-			    struct ukn_slot *slot, int nr)
++static noinline_for_stack long native_messages(struct native_task *n, struct ukn_request *req,
++					       struct ukn_slot *slot, int nr)
+ {
+ 	struct ukn_msg *wire = &slot->msg;
+ 	bool send = nr == __NR_sendmsg || nr == __NR_sendmmsg;
+@@ -139,6 +162,7 @@ static long native_messages(struct native_task *n, struct ukn_request *req,
+ 	unsigned int count = batch ? (u32)READ_ONCE(slot->args[2]) : 1;
+ 	unsigned int flags = READ_ONCE(slot->args[batch ? 3 : 2]);
+ 	unsigned int done = 0;
++	struct native_rights rx = {};
+ 	struct timespec64 end;
+ 	struct socket *sock;
+ 	long err = 0;
+@@ -177,6 +201,7 @@ static long native_messages(struct native_task *n, struct ukn_request *req,
+ 
+ 	while (done < count) {
+ 		unsigned int call_flags = flags;
++		u32 capacity;
+ 		bool stop;
+ 		long bytes;
+ 
+@@ -202,13 +227,20 @@ static long native_messages(struct native_task *n, struct ukn_request *req,
+ 		} else if (nr == __NR_recvmmsg) {
+ 			call_flags &= ~MSG_WAITFORONE;
+ 		}
+-		bytes = native_message_one(sock, slot, send, call_flags, req->result);
++		slot->fd_count = 0;
++		capacity = wire->control_len;
++		bytes = native_message_one(n, &rx, sock, slot, send, call_flags, req->result);
+ 		wire->result = bytes;
+ 		if (bytes < 0) {
+ 			err = bytes;
+ 			break;
+ 		}
+ 		stop = send ? bytes < wire->size : wire->flags & MSG_OOB;
++		if (rx.scm.fp) {
++			err = native_rights_prepare(n, req, slot, &rx, capacity);
++			if (err)
++				break;
++		}
+ 		/* An accepted message needs its writeback even if a signal
+ 		 * arrived after progress. Count only acknowledged entries.
+ 		 */
+@@ -219,6 +251,7 @@ static long native_messages(struct native_task *n, struct ukn_request *req,
+ 			err = req->result < 0 ? req->result : -EPROTO;
+ 			break;
+ 		}
++		native_rights_finish(&rx, true);
+ 		if (!batch)
+ 			return bytes;
+ 		done++;
+@@ -241,6 +274,7 @@ static long native_messages(struct native_task *n, struct ukn_request *req,
+ 		cond_resched();
+ 	}
+ 
++	native_rights_finish(&rx, false);
+ 	/* Linux records a later receive error for the next recvmmsg or
+ 	 * SO_ERROR. A nonblocking empty queue terminates the batch normally.
+ 	 */
+diff --git a/arch/wasm/kernel/native_rights.h b/arch/wasm/kernel/native_rights.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_rights.h
+@@ -0,0 +1,207 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_RIGHTS_H
++#define WASM_NATIVE_RIGHTS_H
++
++#include <linux/audit.h>
++#include <linux/pipe_fs_i.h>
++#include <net/scm.h>
++
++/* File objects stay unpublished until the native copyout succeeds.
++ * Keep a private copy of reserved numbers across the second exchange.
++ */
++static int native_reserve_number(struct native_task *n, unsigned int fd, int flags)
++{
++	if (fd > INT_MAX || xa_load(&n->runtime->flags, fd))
++		return -EBUSY;
++	return uk_native_reserve_fd(fd, flags);
++}
++
++static int native_unix_pair(struct file **files, int type, int protocol)
++{
++	struct socket *a, *b;
++	int ret;
++
++	files[0] = __sys_socket_file(AF_UNIX, type, protocol);
++	if (IS_ERR(files[0]))
++		return PTR_ERR(files[0]);
++	files[1] = __sys_socket_file(AF_UNIX, type, protocol);
++	if (IS_ERR(files[1])) {
++		fput(files[0]);
++		return PTR_ERR(files[1]);
++	}
++	a = sock_from_file(files[0]);
++	b = sock_from_file(files[1]);
++	ret = security_socket_socketpair(a, b);
++	if (!ret)
++		ret = READ_ONCE(a->ops)->socketpair(a, b);
++	if (ret) {
++		fput(files[1]);
++		fput(files[0]);
++	}
++	return ret;
++}
++
++static long native_pair(struct native_task *n, struct ukn_request *req,
++			struct ukn_slot *slot, int nr)
++{
++	bool sockets = nr == __NR_socketpair;
++	int type = READ_ONCE(slot->args[1]);
++	int protocol = READ_ONCE(slot->args[2]);
++	struct file *files[2];
++	int flags, fds[2], reserved = 0;
++	long ret;
++
++	if (sockets) {
++		int kind = type & SOCK_TYPE_MASK;
++
++		if ((int)READ_ONCE(slot->args[0]) != AF_UNIX)
++			return -EAFNOSUPPORT;
++		if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
++			return -ESOCKTNOSUPPORT;
++		flags = type & ~SOCK_TYPE_MASK;
++		if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
++			return -EINVAL;
++	} else {
++		bool legacy = req->arch == UKN_X86_64 && req->nr == 22;
++
++		flags = legacy ? 0 : native_file_flags(n->arch, type);
++		if (flags & ~(O_CLOEXEC | O_NONBLOCK | O_DIRECT))
++			return -EINVAL;
++	}
++
++	slot->fd_count = 0;
++	scoped_guard(mutex, &n->runtime->lock) {
++		ret = native_continue(n, req, UKN_RESERVE_FDS, 2);
++		if (ret)
++			return ret;
++		if (req->result != 2)
++			return req->result < 0 ? req->result : -EPROTO;
++		while (reserved < 2) {
++			unsigned int fd = READ_ONCE(slot->fds[reserved]);
++
++			ret = native_reserve_number(n, fd, flags);
++			if (ret < 0)
++				goto release;
++			fds[reserved++] = fd;
++		}
++	}
++	ret = sockets ? native_unix_pair(files, type, protocol) : create_pipe_files(files, flags);
++	if (ret)
++		goto release;
++	slot->fd_count = 2;
++	ret = native_continue(n, req, UKN_PAIR_OUT, 0);
++	if (!ret)
++		ret = req->result > 0 ? -EPROTO : req->result;
++	if (ret) {
++		fput(files[1]);
++		fput(files[0]);
++		goto release;
++	}
++	audit_fd_pair(fds[0], fds[1]);
++	fd_install(fds[0], files[0]);
++	fd_install(fds[1], files[1]);
++	return 0;
++release:
++	while (reserved)
++		put_unused_fd(fds[--reserved]);
++	return ret;
++}
++
++struct native_rights {
++	struct msghdr *msg;
++	struct scm_cookie scm;
++	unsigned int count;
++	int fds[UKN_FD_MAX];
++};
++
++/* Called inside scm_recv_unix, potentially under the socket I/O lock.
++ * Transfer the detached file list without doing an RPC or allocating.
++ * MSG_PEEK supplies a duplicate list through the usual Unix socket path.
++ */
++bool uk_native_scm_capture(struct msghdr *msg, struct scm_cookie *scm)
++{
++	struct native_task *n;
++
++	if (!test_thread_flag(TIF_KW_NATIVE))
++		return false;
++	n = native_current();
++	if (!n || !n->rights || n->rights->msg != msg)
++		return false;
++	if (n->rights->scm.fp)
++		msg->msg_flags |= MSG_CTRUNC;
++	else
++		swap(n->rights->scm.fp, scm->fp);
++	return true;
++}
++
++static void native_rights_finish(struct native_rights *rx, bool commit)
++{
++	unsigned int i;
++
++	for (i = 0; i < rx->count; i++) {
++		if (commit) {
++			struct file *file = rx->scm.fp->fp[i];
++
++			__receive_sock(file);
++			fd_install(rx->fds[i], get_file(file));
++		} else {
++			put_unused_fd(rx->fds[i]);
++		}
++	}
++	rx->count = 0;
++	scm_destroy(&rx->scm);
++}
++
++/* As in scm_detach_fds, return the prefix that fits both fd tables,
++ * security policy and the remaining control space. Insufficient space
++ * for any descriptors is still a successful receive with MSG_CTRUNC.
++ */
++static int native_rights_prepare(struct native_task *n, struct ukn_request *req,
++				 struct ukn_slot *slot, struct native_rights *rx, u32 capacity)
++{
++	struct ukn_msg *wire = &slot->msg;
++	struct scm_fp_list *list = rx->scm.fp;
++	struct msghdr out = {
++		.msg_control = wire->control + wire->control_len,
++		.msg_controllen = capacity - wire->control_len,
++	};
++	int flags = wire->flags & MSG_CMSG_CLOEXEC ? O_CLOEXEC : 0;
++	unsigned int wanted = 0;
++	long ret;
++
++	BUILD_BUG_ON(UKN_FD_MAX != SCM_MAX_FD);
++	if (out.msg_controllen >= CMSG_LEN(sizeof(int)))
++		wanted = min_t(unsigned int, list->count,
++			       (out.msg_controllen - CMSG_LEN(0)) / sizeof(int));
++	if (wanted) {
++		guard(mutex)(&n->runtime->lock);
++
++		ret = native_continue(n, req, UKN_RESERVE_FDS, wanted);
++		if (ret)
++			return ret;
++		if (req->result > wanted)
++			return -EPROTO;
++		while (rx->count < req->result) {
++			unsigned int i = rx->count;
++			unsigned int fd = READ_ONCE(slot->fds[i]);
++
++			if (security_file_receive(list->fp[i]) ||
++			    native_reserve_number(n, fd, flags) < 0)
++				break;
++			rx->fds[rx->count++] = fd;
++		}
++	}
++	if (rx->count < list->count)
++		wire->flags |= MSG_CTRUNC;
++	if (rx->count) {
++		ret = put_cmsg(&out, SOL_SOCKET, SCM_RIGHTS,
++			       rx->count * sizeof(int), rx->fds);
++		if (ret)
++			return ret;
++		wire->control_len = capacity - out.msg_controllen;
++	}
++	slot->fd_count = rx->count;
++	return 0;
++}
++#endif
+diff --git a/arch/wasm/kernel/native_socket.h b/arch/wasm/kernel/native_socket.h
+--- a/arch/wasm/kernel/native_socket.h
++++ b/arch/wasm/kernel/native_socket.h
+@@ -11,6 +11,7 @@
+ #include <linux/udp.h>
+ #include <net/sock.h>
+ #include "../../../net/kwsock.h"
++#include "native_rights.h"
+ #include "native_msg.h"
+ 
+ /* Keep the address and its length in the thread's private metadata page.
+@@ -90,7 +91,10 @@ static long native_socket_install(struct native_task *n, struct ukn_request *req
+ 	if (!accept) {
+ 		int kind = type & SOCK_TYPE_MASK;
+ 
+-		if (first == AF_NETLINK) {
++		if (first == AF_UNIX) {
++			if (kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET)
++				return -ESOCKTNOSUPPORT;
++		} else if (first == AF_NETLINK) {
+ 			if (kind != SOCK_RAW && kind != SOCK_DGRAM)
+ 				return -ESOCKTNOSUPPORT;
+ 			if (protocol != NETLINK_ROUTE)
+@@ -264,7 +268,7 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
+ 	struct msghdr msg = {};
+ 	struct socket *sock;
+ 	u32 original = req->nr;
+-	bool stream;
++	bool stream, discard;
+ 	size_t done;
+ 	long ret;
+ 
+@@ -314,14 +318,15 @@ static long native_socket_io(struct native_task *n, struct ukn_request *req,
+ 	/* TCP MSG_TRUNC discards data. UDP returns the packet length even
+ 	 * when the caller requested only a prefix.
+ 	 */
+-	if (stream && !(flags & MSG_TRUNC) && req->result > 0)
++	discard = stream && sock->sk->sk_family != AF_UNIX && (flags & MSG_TRUNC);
++	if (stream && !discard && req->result > 0)
+ 		len = req->result;
+ 	iov_iter_ubuf(&msg.msg_iter, ITER_DEST,
+ 		      req->result < 0 ? n->guard : n->buffer, len);
+ 	ret = sock_recvmsg(sock, &msg, flags);
+ 	if (ret < 0)
+ 		return ret;
+-	done = stream && (flags & MSG_TRUNC) ? 0 : min_t(size_t, len, ret);
++	done = discard ? 0 : min_t(size_t, len, ret);
+ 	if (done && ((long)done > req->result || copy_from_user(slot->data, n->buffer, done)))
+ 		return -EFAULT;
+ 	if (address) {
+@@ -344,6 +349,10 @@ static long native_socket_call(struct native_task *n, struct ukn_request *req,
+ 	if (req->result < 0)
+ 		return req->result;
+ 	switch (nr) {
++	case __NR_pipe2:
++	case __NR_socketpair:
++		ret = native_pair(n, req, slot, nr);
++		break;
+ 	case __NR_socket:
+ 	case __NR_accept:
+ 	case __NR_accept4:
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -81,6 +81,7 @@ static struct native_runtime *native_runtime_alloc(void)
+ struct native_task {
+ 	struct task_struct *owner;
+ 	struct native_runtime *runtime;
++	struct native_rights *rights;
+ 	struct native_task *creator;	/* until CREATE_TASK or failure */
+ 	int created_tid;
+ 	u64 task;
+@@ -256,6 +257,7 @@ static int native_socket_nr(const struct ukn_request *req)
+ 
+ 	if (req->arch == UKN_X86_64) {
+ 		switch (nr) {
++		case 22: return __NR_pipe2; /* pipe */
+ 		case 41: return __NR_socket;
+ 		case 42: return __NR_connect;
+ 		case 43: return __NR_accept;
+@@ -268,18 +270,20 @@ static int native_socket_nr(const struct ukn_request *req)
+ 		case 50: return __NR_listen;
+ 		case 51: return __NR_getsockname;
+ 		case 52: return __NR_getpeername;
++		case 53: return __NR_socketpair;
+ 		case 54: return __NR_setsockopt;
+ 		case 55: return __NR_getsockopt;
+ 		case 288: return __NR_accept4;
++		case 293: return __NR_pipe2;
+ 		case 299: return __NR_recvmmsg;
+ 		case 307: return __NR_sendmmsg;
+ 		case 308: return __NR_setns;
+ 		}
+ 	}
+ 	if (req->arch == UKN_AARCH64 &&
+-	    (nr == __NR_socket || nr == __NR_accept4 || nr == __NR_setns ||
++	    (nr == __NR_pipe2 || nr == __NR_accept4 || nr == __NR_setns ||
+ 	     nr == __NR_sendmmsg || nr == __NR_recvmmsg ||
+-	     (nr >= __NR_bind && nr <= __NR_recvmsg)))
++	     (nr >= __NR_socket && nr <= __NR_recvmsg)))
+ 		return nr;
+ 	return -1;
+ }
+@@ -1087,7 +1091,8 @@ static bool native_datagram(unsigned int fd)
+ 	if (fd_empty(ref))
+ 		return false;
+ 	sock = sock_from_file(fd_file(ref));
+-	return sock && (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW);
++	return sock && (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW ||
++			sock->type == SOCK_SEQPACKET);
+ #else
+ 	return false;
+ #endif
+diff --git a/net/core/scm.c b/net/core/scm.c
+--- a/net/core/scm.c
++++ b/net/core/scm.c
+@@ -39,6 +39,9 @@
+ #include <net/scm.h>
+ #include <net/cls_cgroup.h>
+ #include <net/af_unix.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ 
+ 
+ /*
+@@ -566,6 +569,17 @@ void scm_recv_unix(struct socket *sock, struct msghdr *msg,
+ 	if (!__scm_recv_common(sock->sk, msg, scm, flags))
+ 		return;
+ 
++#ifdef CONFIG_KW_NATIVE
++	/* A native receive must coordinate fd numbers and copyout with
++	 * the host. Do not install an unregistered pidfd on that path.
++	 */
++	if (!msg->msg_control_is_user && uk_native_scm_capture(msg, scm)) {
++		if (sock->sk->sk_scm_pidfd)
++			msg->msg_flags |= MSG_CTRUNC;
++		scm_destroy(scm);
++		return;
++	}
++#endif
+ 	if (scm->fp) {
+ 		struct unix_sock *u;
+ 

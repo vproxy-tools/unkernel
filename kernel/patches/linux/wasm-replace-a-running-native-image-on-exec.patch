@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 15:27:52 +0800
+Subject: [PATCH] wasm: replace a running native image on exec
+
+Import the immutable execve or execveat snapshot in chunks and
+rebuild its argument vectors in the old guest mm. Use guest execveat
+to check the file, process scripts and select the final native ELF.
+
+Stage the pinned image and rewritten arguments for the existing
+binding. Wait for a matching launcher event and host exec result
+before committing the guest image. Preserve the old program on
+failure and release temporary mappings even for a shared vfork mm.
+
+Close reserved runtime descriptors marked close-on-exec. Restrict
+replacement to single-threaded tasks with private file tables and
+reject transitions to emulation before changing the original image.
+---
+ arch/wasm/include/asm/native.h   |   1 +
+ arch/wasm/kernel/native_reexec.h | 181 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_user.c   |  77 ++++++++++++-
+ fs/exec.c                        |   6 +
+ 4 files changed, 262 insertions(+), 3 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_reexec.h
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -27,6 +27,7 @@ struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+ struct open_how;
+ bool uk_native_mount_enabled(void);
++bool uk_native_exec_blocked(void);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+ void uk_native_exit(void);
+ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -0,0 +1,181 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_REEXEC_H
++#define WASM_NATIVE_REEXEC_H
++
++/* The host still owns the old image while its launcher stages a pinned
++ * executable and the final arguments selected by the guest binfmt chain.
++ * The guest keeps the same binding and updates the outstanding request
++ * after every continuation, including the final host exec result.
++ */
++static long native_stage_exec(struct native_task *n, struct ukn_exec *exec)
++{
++	struct ukn_request *req = n->exec->request;
++	struct ukn_request event;
++	struct ukn_reexec stage = {
++		.exec = *exec,
++		.task = req->task,
++		.id = req->id,
++		.arch = req->arch,
++		.nr = req->nr,
++	};
++	u32 streams = native_streams(current->files, NULL);
++	long ret;
++
++	stage.exec.slot = n - tasks;
++	stage.exec.policy = NATIVE_POLICY | UKN_DIRECT_RUNTIME | streams;
++	scoped_guard(spinlock, &native_lock)
++		n->stage_id = req->id;
++	ret = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&stage, sizeof(stage)),
++			     sizeof(stage), 0);
++	if (!ret)
++		ret = native_wait_request(n, &event, true);
++	scoped_guard(spinlock, &native_lock)
++		n->stage_id = 0;
++	if (ret)
++		return ret;
++	if (event.type != UKN_STAGED || event.nr != req->nr || event.result > 0)
++		return -EPROTO;
++	if (event.result)
++		return event.result;
++
++	ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
++	if (ret)
++		return ret;
++	if (req->result)
++		return req->result < 0 ? req->result : -EPROTO;
++	n->exec->committed = true;
++	n->streams = streams;
++	return 0;
++}
++
++/* do_close_on_exec closed real guest files. It skips reserved numbers
++ * with no struct file, so release the matching runtime entries here.
++ */
++static void native_exec_close(struct native_task *n)
++{
++	struct native_runtime *rt = n->runtime;
++	unsigned long fd;
++	void *entry;
++
++	guard(mutex)(&rt->lock);
++	xa_for_each(&rt->flags, fd, entry)
++		if (xa_to_value(entry) & O_CLOEXEC)
++			native_runtime_remove(rt, fd, true);
++}
++
++/* Copy the immutable snapshot before the host can reuse this slot.
++ * No original user address is interpreted as a guest pointer.
++ */
++static int native_exec_read(struct native_task *n, struct ukn_request *req,
++			    struct ukn_slot *slot, void *input, size_t size)
++{
++	size_t have = min_t(size_t, size, UKN_DATA_SIZE);
++
++	memcpy(input, slot->data, have);
++	while (have < size) {
++		long ret = native_continue(n, req, UKN_EXEC_MORE, have);
++
++		if (ret)
++			return ret;
++		if (req->result < 0)
++			return req->result;
++		if (!req->result || req->result > min_t(size_t, size - have, UKN_DATA_SIZE))
++			return -EPROTO;
++		memcpy(input + have, slot->data, req->result);
++		have += req->result;
++	}
++	return 0;
++}
++
++/* Build an ordinary LP64 argument block in this guest's old mm. Linux
++ * performs the actual exec limits, permission and interpreter checks.
++ */
++static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *input,
++			      size_t size, int nr)
++{
++	const char *path = (const char *)(input + 1);
++	unsigned long __user *vector;
++	size_t bytes, off, strings, i;
++	unsigned long base;
++	int err;
++
++	if (!input->path_bytes || input->path_bytes > PATH_MAX ||
++	    input->bytes > UKN_ARG_MAX || input->argc > input->bytes ||
++	    input->envc > input->bytes - input->argc)
++		return -EINVAL;
++	bytes = input->path_bytes + input->bytes;
++	if (size != sizeof(*input) + bytes ||
++	    strnlen(path, input->path_bytes) != input->path_bytes - 1)
++		return -EINVAL;
++	if (input->flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
++		return -EINVAL;
++	if (nr == __NR_execve && (input->dirfd != AT_FDCWD || input->flags))
++		return -EINVAL;
++
++	strings = input->argc + input->envc;
++	ctx->length = ALIGN(bytes, sizeof(*vector)) + (strings + 2) * sizeof(*vector);
++	base = native_buffer_map(ctx->length, PROT_READ | PROT_WRITE);
++	if (IS_ERR_VALUE(base))
++		return base;
++	ctx->map = base;
++	if (copy_to_user((void __user *)base, path, bytes))
++		return -EFAULT;
++	vector = (unsigned long __user *)(base + ALIGN(bytes, sizeof(*vector)));
++	off = input->path_bytes;
++	/* Anonymous zeroed memory provides both terminating NULL entries. */
++	for (i = 0; i < strings; i++) {
++		const char *end = memchr(path + off, 0, bytes - off);
++		size_t index = i < input->argc ? i : i + 1;
++
++		if (!end)
++			return -EINVAL;
++		err = put_user(base + off, vector + index);
++		if (err)
++			return err;
++		off = end - path + 1;
++		cond_resched();
++	}
++	return off == bytes ? 0 : -EINVAL;
++}
++
++static long native_reexec_call(struct native_task *n, struct ukn_request *req,
++			       struct ukn_slot *slot, int nr)
++{
++	struct native_reexec ctx = { .request = req };
++	struct ukn_exec_input *input __free(kvfree) = NULL;
++	unsigned long argv, envp;
++	int dirfd, flags;
++	size_t size = req->result;
++	long ret;
++
++	if (req->result < 0)
++		return req->result;
++	if (!n->runtime || !thread_group_leader(current) || !thread_group_empty(current) ||
++	    refcount_read(&n->runtime->refs) != 1 || atomic_read(&current->files->count) != 1)
++		return -EOPNOTSUPP;
++	if (size < sizeof(*input) || size > sizeof(*input) + PATH_MAX + UKN_ARG_MAX)
++		return -E2BIG;
++	input = kvmalloc(size, GFP_KERNEL);
++	if (!input)
++		return -ENOMEM;
++	ret = native_exec_read(n, req, slot, input, size);
++	if (ret)
++		return ret;
++	ret = native_exec_vector(&ctx, input, size, nr);
++	if (ret)
++		goto out;
++	argv = ctx.map + ALIGN(size - sizeof(*input), sizeof(unsigned long));
++	envp = argv + (input->argc + 1) * sizeof(unsigned long);
++	dirfd = input->dirfd;
++	flags = input->flags;
++	kvfree(no_free_ptr(input));
++	n->exec = &ctx;
++	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
++	n->exec = NULL;
++out:
++	if (ctx.map)
++		vm_munmap(ctx.map, ctx.length);
++	return ret;
++}
++#endif
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -92,6 +92,13 @@ static struct native_runtime *native_runtime_alloc(struct native_family *family)
+ 	return rt;
+ }
+ 
++struct native_reexec {
++	struct ukn_request *request;
++	unsigned long map;
++	size_t length;
++	bool committed;
++};
++
+ /*
+  * One binding per native thread. The two sides can exit in
+  * either order. Do not recycle the slot until both have released it.
+@@ -100,6 +107,8 @@ struct native_task {
+ 	struct task_struct *owner;
+ 	struct native_runtime *runtime;
+ 	struct native_rights *rights;
++	struct native_reexec *exec;
++	u64 stage_id;
+ 	struct native_task *creator;	/* until CREATE_TASK or failure */
+ 	int created_tid;
+ 	u64 task;
+@@ -198,6 +207,8 @@ static void native_release(struct native_task *n)
+ 	spin_lock(&native_lock);
+ 	n->owner = NULL;
+ 	n->runtime = NULL;
++	n->exec = NULL;
++	n->stage_id = 0;
+ 	n->creator = NULL;
+ 	n->pending = false;
+ 	n->in_call = false;
+@@ -211,6 +222,10 @@ static void native_release(struct native_task *n)
+ 
+ static void native_unmap(struct native_task *n)
+ {
++	if (n->exec && n->exec->map) {
++		vm_munmap(n->exec->map, n->exec->length);
++		n->exec->map = 0;
++	}
+ 	vm_munmap((unsigned long)n->guard, PAGE_SIZE);
+ 	vm_munmap((unsigned long)n->buffer, NATIVE_MAP_SIZE);
+ }
+@@ -381,6 +396,13 @@ static int native_deliver(const struct ukn_request *req)
+ 	if (req->type == UKN_CREATE_TASK)
+ 		return native_created(n, req);
+ 	guard(spinlock)(&native_lock);
++	if (req->type == UKN_STAGED) {
++		/* Session shutdown or EXIT may beat the staging worker. */
++		if (!n->owner || !n->task || n->task != req->task ||
++		    !n->stage_id || n->stage_id != req->id)
++			return 0;
++		n->stage_id = 0;
++	}
+ 	if (req->type == UKN_EXEC || req->type == UKN_LAUNCH_FAILED) {
+ 		if (!n->owner || n->start_error != -EINPROGRESS)
+ 			return -EIO;
+@@ -611,11 +633,29 @@ static int native_validate(struct linux_binprm *bprm)
+ 	return 0;
+ }
+ 
++static long native_stage_exec(struct native_task *n, struct ukn_exec *exec);
++static void native_exec_close(struct native_task *n);
++
++/* The native task may only enter begin_new_exec after the host accepted
++ * the final authorized image. Other binary handlers can rewrite scripts,
++ * but cannot commit an emulated image on this path.
++ */
++bool uk_native_exec_blocked(void)
++{
++	struct native_task *n;
++
++	if (!test_thread_flag(TIF_KW_NATIVE))
++		return false;
++	n = native_current();
++	return !n || !n->exec || !n->exec->committed;
++}
++
+ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ {
+ 	char *args __free(kvfree) = NULL;
+ 	u32 *fds __free(kvfree) = NULL;
+ 	struct files_struct *copy = NULL;
++	bool reexec = test_thread_flag(TIF_KW_NATIVE);
+ 	unsigned long bytes = bprm->exec - bprm->p;
+ 	struct ukn_exec exec = {
+ 		.token = token, .argc = bprm->argc, .envc = bprm->envc,
+@@ -650,6 +690,25 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		arg_bytes = end - args + 1;
+ 	}
+ 
++	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
++	exec.bytes = bytes;
++	if (reexec) {
++		n = native_current();
++		if (!n || !n->exec || !n->runtime)
++			return -EOPNOTSUPP;
++		rc = native_stage_exec(n, &exec);
++		if (rc)
++			return rc;
++		/* No failure may return into the old program after host exec.
++		 * Remove only this task's scratch areas from a shared vfork mm.
++		 */
++		bprm->point_of_no_return = true;
++		native_unmap(n);
++		n->buffer = NULL;
++		n->guard = NULL;
++		goto commit;
++	}
++
+ 	n = native_claim(NULL);
+ 	if (IS_ERR(n))
+ 		return PTR_ERR(n);
+@@ -678,8 +737,6 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 	}
+ 	exec.slot = n - tasks;
+ 	exec.policy = NATIVE_POLICY | UKN_DIRECT_RUNTIME | n->streams;
+-	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
+-	exec.bytes = bytes;
+ 	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
+ 			    sizeof(exec), 0);
+ 	if (rc)
+@@ -690,6 +747,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 	if (rc)
+ 		goto fail;
+ 
++commit:
+ 	/*
+ 	 * Host exec succeeded. Flush the old guest mm (including vfork),
+ 	 * unshare files, close CLOEXEC descriptors and install the new creds
+@@ -707,6 +765,8 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 		put_files_struct(copy);
+ 		copy = NULL;
+ 	}
++	if (reexec)
++		native_exec_close(n);
+ 	setup_new_exec(bprm);
+ 	rc = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DISABLE_X);
+ 	if (rc)
+@@ -724,7 +784,8 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ fail:
+ 	if (copy)
+ 		put_files_struct(copy);
+-	native_release(n);
++	if (!reexec)
++		native_release(n);
+ 	return rc < 0 ? rc : -EIO;
+ }
+ 
+@@ -939,6 +1000,7 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 56: return __NR_clone;
+ 		case 57: return __NR_clone; /* fork */
+ 		case 58: return __NR_clone; /* vfork */
++		case 59: return __NR_execve;
+ 		case 72: return __NR_fcntl;
+ 		case 74: return __NR_fsync;
+ 		case 75: return __NR_fdatasync;
+@@ -951,6 +1013,7 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 292: return __NR_dup3;
+ 		case 295: return __NR_preadv;
+ 		case 296: return __NR_pwritev;
++		case 322: return __NR_execveat;
+ 		case 326: return __NR_copy_file_range;
+ 		case 327: return __NR_preadv2;
+ 		case 328: return __NR_pwritev2;
+@@ -971,6 +1034,7 @@ static int native_nr(u32 arch, u32 nr)
+ 	     nr == __NR_fsync || nr == __NR_fdatasync || nr == __NR_ftruncate ||
+ 	     nr == __NR_fstat || nr == __NR_newfstatat ||
+ 	     nr == __NR_ioctl || nr == __NR_fcntl || nr == __NR_openat ||
++	     nr == __NR_execve || nr == __NR_execveat ||
+ 	     nr == __NR_clone || nr == __NR_clone3))
+ 		return nr;
+ 	return -ENOSYS;
+@@ -989,6 +1053,10 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32
+ 	u32 nr = req->nr;
+ 	long ret;
+ 
++	if (action == UKN_EXEC_MORE) {
++		resp.result = arg;
++		resp.arg = 0;
++	}
+ 	ret = uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
+ 	if (ret && ret != -ENOENT)
+ 		return ret;
+@@ -1914,6 +1982,7 @@ static long native_transfer(struct native_task *n, struct ukn_slot *slot,
+ 	return ret;
+ }
+ 
++#include "native_reexec.h"
+ #include "native_paths.h"
+ #include "native_wait.h"
+ #ifdef CONFIG_NET
+@@ -1954,6 +2023,8 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 		return nr;
+ 	if (nr == __NR_clone || nr == __NR_clone3)
+ 		return native_clone(n, req);
++	if (nr == __NR_execve || nr == __NR_execveat)
++		return native_reexec_call(n, req, slot, nr);
+ 	if (nr == __NR_openat || nr == __NR_openat2)
+ 		return native_open(n, req, slot);
+ 	if (nr == __NR_close_range)
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1151,6 +1151,10 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	struct task_struct *me = current;
+ 	int retval;
+ 
++#ifdef CONFIG_KW_NATIVE
++	if (uk_native_exec_blocked())
++		return -EOPNOTSUPP;
++#endif
+ 	/* A pending PT_INTERP substitution this format cannot consume. */
+ 	if (bprm->loader)
+ 		return -ENOEXEC;
+@@ -1795,6 +1799,8 @@ static int search_binary_handler(struct linux_binprm *bprm)
+ 
+ 		if (token)
+ 			return uk_native_exec(bprm, token);
++		if (uk_native_exec_blocked())
++			return -EOPNOTSUPP;
+ 	}
+ #endif
+ 

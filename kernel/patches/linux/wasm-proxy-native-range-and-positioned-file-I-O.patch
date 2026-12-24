@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 13:37:53 +0800
+Subject: [PATCH] wasm: proxy native range and positioned file I/O
+
+Handle positioned vector I/O and copy_file_range using guest user
+buffers. Leave openat2 resolution and strict flag validation to the
+guest VFS. Enforce the guest file limit for runtime library opens.
+
+Apply close_range to the shared file table and runtime records after
+host confirmation. Reject UNSHARE while native threads share one table.
+---
+ arch/wasm/include/asm/native.h |   5 +-
+ arch/wasm/kernel/native_user.c | 175 ++++++++++++++++++++++++++++-----
+ fs/file.c                      |  13 +++
+ fs/open.c                      |  17 +++-
+ 4 files changed, 182 insertions(+), 28 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -16,11 +16,14 @@ bool uk_host_wide_ino(void);
+ s64 uk_host_file(struct uk_host_file_req *req);
+ 
+ struct linux_binprm;
++struct open_how;
+ bool uk_native_mount_enabled(void);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+ void uk_native_exit(void);
+ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
+-int uk_native_openat(unsigned int fd, int dfd, const char *path, int flags, umode_t mode);
++void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec);
++int uk_native_openat(unsigned int fd, int dfd, const char *path,
++		     const struct open_how *args, bool strict);
+ 
+ struct task_struct;
+ struct uk_yield_req;
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -5,7 +5,9 @@
+  * are opaque. Only the host can dereference the original syscall arguments.
+  */
+ #include <linux/binfmts.h>
++#include <linux/close_range.h>
+ #include <linux/elf.h>
++#include <linux/fcntl.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+ #include <linux/init.h>
+@@ -42,8 +44,8 @@
+ 
+ /*
+  * One record per open host runtime file, keyed by the application's fd.
+- * These are independent of guest fd numbers, including after closing a
+- * standard stream. Every supported thread clone shares CLONE_FILES.
++ * Such numbers have no guest file, even after reusing a closed standard
++ * stream. Every supported thread clone shares CLONE_FILES.
+  */
+ struct native_runtime {
+ 	refcount_t refs;
+@@ -742,12 +744,22 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 257: return __NR_openat;
+ 		case 262: return __NR_newfstatat;
+ 		case 292: return __NR_dup3;
++		case 295: return __NR_preadv;
++		case 296: return __NR_pwritev;
++		case 326: return __NR_copy_file_range;
++		case 327: return __NR_preadv2;
++		case 328: return __NR_pwritev2;
+ 		case 435: return __NR_clone3;
++		case 436: return __NR_close_range;
++		case 437: return __NR_openat2;
+ 		}
+ 	}
+ 	if (arch == UKN_AARCH64 &&
+ 	    (nr == __NR_read || nr == __NR_write || nr == __NR_close ||
+ 	     nr == __NR_readv || nr == __NR_writev ||
++	     nr == __NR_preadv || nr == __NR_pwritev ||
++	     nr == __NR_preadv2 || nr == __NR_pwritev2 ||
++	     nr == __NR_openat2 || nr == __NR_close_range || nr == __NR_copy_file_range ||
+ 	     nr == __NR_dup || nr == __NR_dup3 || nr == __NR_lseek ||
+ 	     nr == __NR_pread64 || nr == __NR_pwrite64 || nr == __NR_getdents64 ||
+ 	     nr == __NR_fsync || nr == __NR_fdatasync || nr == __NR_ftruncate ||
+@@ -855,6 +867,16 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	return ret;
+ }
+ 
++static bool native_read_vector(int nr)
++{
++	return nr == __NR_readv || nr == __NR_preadv || nr == __NR_preadv2;
++}
++
++static bool native_write_vector(int nr)
++{
++	return nr == __NR_writev || nr == __NR_pwritev || nr == __NR_pwritev2;
++}
++
+ static bool native_fd_valid(unsigned int fd, int nr)
+ {
+ 	struct files_struct *files = current->files;
+@@ -868,9 +890,9 @@ static bool native_fd_valid(unsigned int fd, int nr)
+ 	if (file->f_mode & FMODE_PATH)
+ 		return nr == __NR_close || nr == __NR_fcntl ||
+ 		       nr == __NR_fstat || nr == __NR_newfstatat;
+-	if (((nr == __NR_read || nr == __NR_readv || nr == __NR_pread64) &&
++	if (((nr == __NR_read || native_read_vector(nr) || nr == __NR_pread64) &&
+ 	     !(file->f_mode & FMODE_READ)) ||
+-	    ((nr == __NR_write || nr == __NR_writev || nr == __NR_pwrite64) &&
++	    ((nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64) &&
+ 	     !(file->f_mode & FMODE_WRITE)))
+ 		return false;
+ 	return true;
+@@ -923,11 +945,14 @@ static long native_syscall(struct native_task *n, int nr, unsigned int fd,
+ static long native_io(struct native_task *n, struct ukn_request *req,
+ 		      struct ukn_response *resp, struct ukn_slot *slot, int nr, unsigned int fd)
+ {
+-	bool vector = nr == __NR_readv || nr == __NR_writev;
+-	bool write = nr == __NR_write || nr == __NR_writev || nr == __NR_pwrite64;
++	bool vector = native_read_vector(nr) || native_write_vector(nr);
++	bool write = nr == __NR_write || native_write_vector(nr) || nr == __NR_pwrite64;
+ 	bool positioned = nr == __NR_pread64 || nr == __NR_pwrite64;
++	bool vpos = vector && nr != __NR_readv && nr != __NR_writev;
++	bool v2 = nr == __NR_preadv2 || nr == __NR_pwritev2;
+ 	u64 count = vector ? req->result : READ_ONCE(slot->args[2]);
+-	s64 pos = positioned ? READ_ONCE(slot->args[3]) : 0;
++	s64 pos = (positioned || vpos) ? READ_ONCE(slot->args[3]) : 0;
++	rwf_t rwf = v2 ? (__force rwf_t)READ_ONCE(slot->args[5]) : 0;
+ 	void __user *buf = n->buffer;
+ 	unsigned int len;
+ 	long result;
+@@ -938,8 +963,11 @@ static long native_io(struct native_task *n, struct ukn_request *req,
+ 	 * count, lengths and address ranges. Never import a host iov_base.
+ 	 * Both protocols use byte lengths. Zero touches no payload bytes.
+ 	 */
+-	if (pos < 0)
++	if (pos < 0 && !(v2 && pos == -1))
+ 		return -EINVAL;
++	/* A bounded, coalesced prefix cannot preserve atomic write units. */
++	if (rwf & RWF_ATOMIC)
++		return -EOPNOTSUPP;
+ 	if (nr == __NR_getdents64)
+ 		count = (u32)count;
+ 	len = min_t(u64, count, UKN_DATA_SIZE);
+@@ -979,7 +1007,11 @@ static long native_io(struct native_task *n, struct ukn_request *req,
+ 
+ 		if (copy_to_user(vec, &iov, sizeof(iov)))
+ 			return -EFAULT;
+-		result = native_syscall(n, nr, fd, (unsigned long)vec, 1, 0);
++		/* Both LP64 ABIs pass the entire offset in pos_l. pos_h is
++		 * ignored. Let the v2 syscalls interpret -1 as use of f_pos.
++		 */
++		result = native_syscall6(n, nr, fd, (unsigned long)vec, 1, pos, 0,
++					 (__force u32)rwf);
+ 	} else {
+ 		/* linux_dirent64 matches both ABIs. Zero padding that filldir64
+ 		 * leaves untouched so a prior call cannot leak bytes into it.
+@@ -1176,6 +1208,8 @@ static long native_runtime_call(struct native_task *n, struct ukn_request *req,
+ 		}
+ 	} else if (ret > INT_MAX) {
+ 		ret = -EOVERFLOW;
++	} else if (ret >= 0 && ret >= rlimit(RLIMIT_NOFILE)) {
++		ret = -EMFILE;
+ 	} else if (ret >= 0) {
+ 		int err = xa_insert(&rt->flags, ret, xa_mk_value(flags), GFP_KERNEL);
+ 
+@@ -1212,29 +1246,47 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
+ 	bool create = n->arch == UKN_X86_64 && req->nr == 85;
+ 	bool at = !create && !(n->arch == UKN_X86_64 && req->nr == 2);
+ 	int dfd = at ? (int)READ_ONCE(slot->args[0]) : AT_FDCWD;
+-	unsigned int flags;
+-	umode_t mode;
++	bool strict = req->nr == __NR_openat2;
++	struct open_how how = {};
+ 	long fd;
+ 
+ 	if (!rt)
+ 		return -EOPNOTSUPP;
+ 	if (req->result < 0)
+ 		return req->result;
++	if (strict) {
++		u64 size = READ_ONCE(slot->args[3]);
++
++		/* The host checked any trailing bytes before saving the v0
++		 * structure. Keep upper flag bits for build_open_flags().
++		 */
++		BUILD_BUG_ON(sizeof(how) != 24 || sizeof(how) + PATH_MAX > UKN_DATA_SIZE);
++		if (size < sizeof(how))
++			return -EINVAL;
++		if (size > PAGE_SIZE)
++			return -E2BIG;
++		memcpy(&how, path, sizeof(how));
++		path += sizeof(how);
++		how.flags = (how.flags & ~(u64)U32_MAX) | native_file_flags(n->arch, how.flags);
++	} else if (create) {
++		how.flags = O_WRONLY | O_CREAT | O_TRUNC;
++		how.mode = READ_ONCE(slot->args[1]);
++	} else {
++		how.flags = native_file_flags(n->arch, READ_ONCE(slot->args[at ? 2 : 1]));
++		how.mode = READ_ONCE(slot->args[at ? 3 : 2]);
++	}
+ 	/* The immutable snapshot includes one NUL, never a host pointer. */
+ 	if (!req->result || req->result > PATH_MAX ||
+ 	    strnlen(path, req->result) != req->result - 1)
+ 		return -EINVAL;
+-	if (create) {
+-		flags = O_WRONLY | O_CREAT | O_TRUNC;
+-		mode = READ_ONCE(slot->args[1]);
+-	} else {
+-		flags = native_file_flags(n->arch, READ_ONCE(slot->args[at ? 2 : 1]));
+-		mode = READ_ONCE(slot->args[at ? 3 : 2]);
+-	}
+ 	if (ukn_runtime_path(n->arch, path)) {
+-		if (flags & ~(O_CLOEXEC | O_LARGEFILE | O_NONBLOCK | O_NOFOLLOW))
++		if (strict && how.mode)
++			return -EINVAL;
++		if (how.resolve)
++			return -EOPNOTSUPP;
++		if (how.flags & ~(u64)(O_CLOEXEC | O_LARGEFILE | O_NONBLOCK | O_NOFOLLOW))
+ 			return -EACCES;
+-		return native_runtime_call(n, req, 0, flags, false);
++		return native_runtime_call(n, req, 0, how.flags, false);
+ 	}
+ 	mutex_lock(&rt->lock);
+ 	fd = native_fd_report(n, req, UKN_INSTALL_FD);
+@@ -1244,7 +1296,7 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
+ 	if (fd > INT_MAX)
+ 		return -EOVERFLOW;
+ 	/* Do not hold the table mutex while a FIFO waits for its other end. */
+-	return uk_native_openat(fd, dfd, path, flags, mode);
++	return uk_native_openat(fd, dfd, path, &how, strict);
+ }
+ 
+ static long native_dup(struct native_task *n, struct ukn_request *req,
+@@ -1325,6 +1377,74 @@ static long native_close(struct native_task *n, struct ukn_request *req, unsigne
+ 	return ret;
+ }
+ 
++static long native_close_range(struct native_task *n, struct ukn_request *req,
++			       struct ukn_slot *slot)
++{
++	struct native_runtime *rt = n->runtime;
++	unsigned int first = READ_ONCE(slot->args[0]);
++	unsigned int last = READ_ONCE(slot->args[1]);
++	unsigned int flags = READ_ONCE(slot->args[2]);
++	unsigned long index;
++	void *entry;
++	long ret;
++
++	if (!rt)
++		return -EOPNOTSUPP;
++	if (first > last || flags & ~(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE))
++		return -EINVAL;
++	/* Native threads currently require CLONE_FILES in both kernels. */
++	if (flags & CLOSE_RANGE_UNSHARE)
++		return -EOPNOTSUPP;
++	if (req->result < 0)
++		return req->result;
++	guard(mutex)(&rt->lock);
++	ret = native_fd_report(n, req, UKN_CONTINUE_REPORT);
++	if (ret)
++		return ret;
++
++	uk_native_close_range(first, last, flags & CLOSE_RANGE_CLOEXEC);
++	xa_for_each_range(&rt->flags, index, entry, first, last) {
++		if (flags & CLOSE_RANGE_CLOEXEC) {
++			unsigned long bits = xa_to_value(entry) | O_CLOEXEC;
++
++			xa_store(&rt->flags, index, xa_mk_value(bits), GFP_KERNEL);
++		} else {
++			xa_erase(&rt->flags, index);
++			rt->count--;
++			atomic_dec(&runtime_fds);
++		}
++	}
++	return 0;
++}
++
++static long native_copy_file_range(struct native_task *n, struct ukn_slot *slot,
++				   struct ukn_response *resp, unsigned int in)
++{
++	unsigned int out = READ_ONCE(slot->args[2]);
++	loff_t __user *offsets = n->buffer;
++	unsigned long src = READ_ONCE(slot->args[1]) ? (unsigned long)&offsets[0] : 0;
++	unsigned long dst = READ_ONCE(slot->args[3]) ? (unsigned long)&offsets[1] : 0;
++	size_t bytes = 2 * sizeof(*offsets);
++	long ret;
++
++	if (!n->runtime)
++		return -EOPNOTSUPP;
++	/* Only pointer presence crosses the ABI. The host snapshots both
++	 * offsets before entry and writes them back in order on progress.
++	 */
++	if ((src || dst) && copy_to_user(offsets, slot->data, bytes))
++		return -EFAULT;
++	ret = native_syscall6(n, __NR_copy_file_range, in, src, out, dst,
++			      READ_ONCE(slot->args[4]), (u32)READ_ONCE(slot->args[5]));
++	if (ret > 0 && (src || dst)) {
++		if (copy_from_user(slot->data, offsets, bytes))
++			return -EFAULT;
++		resp->arg = 1;
++		resp->len = bytes;
++	}
++	return ret;
++}
++
+ #include "native_paths.h"
+ 
+ static long native_call(struct native_task *n, struct ukn_request *req,
+@@ -1345,8 +1465,10 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 		return nr;
+ 	if (nr == __NR_clone || nr == __NR_clone3)
+ 		return native_clone(n, req);
+-	if (nr == __NR_openat)
++	if (nr == __NR_openat || nr == __NR_openat2)
+ 		return native_open(n, req, slot);
++	if (nr == __NR_close_range)
++		return native_close_range(n, req, slot);
+ 
+ 	fd = READ_ONCE(slot->args[0]);
+ 	if (!n->runtime && (fd > 2 || !(n->streams & UKN_STREAM(fd))))
+@@ -1366,6 +1488,8 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 		if (n->runtime)
+ 			return native_close(n, req, fd);
+ 		return native_syscall(n, nr, fd, 0, 0, 0);
++	case __NR_copy_file_range:
++		return native_copy_file_range(n, slot, resp, fd);
+ 	case __NR_lseek:
+ 		return native_syscall(n, nr, fd, READ_ONCE(slot->args[1]),
+ 				      (u32)READ_ONCE(slot->args[2]), 0);
+@@ -1374,6 +1498,13 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 		return native_syscall(n, nr, fd, 0, 0, 0);
+ 	case __NR_ftruncate:
+ 		return native_syscall(n, nr, fd, READ_ONCE(slot->args[1]), 0, 0);
++	case __NR_preadv:
++	case __NR_pwritev:
++	case __NR_preadv2:
++	case __NR_pwritev2:
++		if (!n->runtime)
++			return -EOPNOTSUPP;
++		fallthrough;
+ 	case __NR_pread64:
+ 	case __NR_pwrite64:
+ 	case __NR_getdents64:
+diff --git a/fs/file.c b/fs/file.c
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -817,6 +817,19 @@ static inline void __range_close(struct files_struct *files, unsigned int fd,
+ 	spin_unlock(&files->file_lock);
+ }
+ 
++#ifdef CONFIG_KW_NATIVE
++/* Complete a host-confirmed change to the shared table without a return
++ * to user mode while the native file table mutex is held.
++ */
++void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec)
++{
++	if (cloexec)
++		__range_cloexec(current->files, first, last);
++	else
++		__range_close(current->files, first, last);
++}
++#endif
++
+ /**
+  * sys_close_range() - Close all file descriptors in a given range.
+  *
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -1517,16 +1517,23 @@ static int do_sys_openat2(int dfd, const char __user *filename,
+ }
+ 
+ #ifdef CONFIG_KW_NATIVE
+-/* Same VFS path and open flags as openat. The name was copied at syscall
+- * entry and the host supplied a specific descriptor instead of FD_ADD.
++/* The host supplied a specific descriptor instead of FD_ADD. Preserve
++ * openat2's strict validation and resolution rules for guest VFS lookup.
+  */
+-int uk_native_openat(unsigned int fd, int dfd, const char *path, int flags, umode_t mode)
++int uk_native_openat(unsigned int fd, int dfd, const char *path,
++		     const struct open_how *args, bool strict)
+ {
+-	struct open_how how = build_open_how(flags | O_LARGEFILE, mode);
++	struct open_how how = *args;
+ 	struct open_flags op;
+ 	struct file *file;
+-	int ret = build_open_flags(&how, &op);
++	int ret;
++
++	if (!strict)
++		how = build_open_how(how.flags | O_LARGEFILE, how.mode);
++	else if (!(how.flags & O_PATH) && force_o_largefile())
++		how.flags |= O_LARGEFILE;
+ 
++	ret = build_open_flags(&how, &op);
+ 	if (ret)
+ 		return ret;
+ 	if (!*path && !(op.lookup_flags & LOOKUP_EMPTY))

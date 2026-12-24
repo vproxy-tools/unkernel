@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 19:10:00 +0800
+Subject: [PATCH] wasm: support 64-bit native GPAs up to 64 GiB and up to 64
+ CPUs
+
+---
+ arch/wasm/Kconfig              |  4 ++--
+ arch/wasm/include/asm/native.h |  2 +-
+ arch/wasm/kernel/native.c      |  4 ++--
+ arch/wasm/kernel/native_user.c |  2 +-
+ drivers/misc/kwshm.c           | 12 +++++++++---
+ 5 files changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -93,8 +93,8 @@ config HZ
+ 	default 100
+ 
+ config NR_CPUS
+-	int "Maximum number of CPUs (2-32)" if SMP
+-	range 2 32 if SMP
++	int "Maximum number of CPUs (2-64)" if SMP
++	range 2 64 if SMP
+ 	default 16 if SMP
+ 	default 1
+ 
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -68,7 +68,7 @@ static inline void *uk_gpa_to_ptr_opt(u64 gpa)
+ 	return uk_gpa_to_ptr(gpa, 1);
+ }
+ 
+-static inline u32 uk_ptr_to_gpa(const void *p, unsigned long len)
++static inline u64 uk_ptr_to_gpa(const void *p, unsigned long len)
+ {
+ 	if (!p && !len)
+ 		return 0;
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -265,7 +265,7 @@ void __init __noreturn uk_start(const struct uk_boot_info *info)
+ #else
+ 	    boot.nr_cpus != 1 ||
+ #endif
+-	    memory_end > 1ULL << 32 || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
++	    memory_end > (64ULL << 30) || !IS_ALIGNED(uk_phys_base, UK_BASE_ALIGN))
+ 		wasm_halt(1);
+ 
+ 	reg.host_irqs_gpa = uk_ptr_to_gpa(&wasm_host_irqs, sizeof(wasm_host_irqs));
+@@ -361,7 +361,7 @@ void __init uk_native_reserve(void)
+ void __init setup_boot_rng(void)
+ {
+ 	u8 seed[32];
+-	u32 gpa = uk_ptr_to_gpa(seed, sizeof(seed));
++	u64 gpa = uk_ptr_to_gpa(seed, sizeof(seed));
+ 
+ 	if (!WARN_ON(host(UK_YIELD_RANDOM, gpa, sizeof(seed))))
+ 		add_bootloader_randomness(seed, sizeof(seed));
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -1103,7 +1103,7 @@ static void native_waiter_lost(u32 slot, u32 generation)
+ static void native_receive(struct work_struct *work)
+ {
+ 	struct ukn_request req = { };
+-	u32 gpa = uk_ptr_to_gpa(&req, sizeof(req));
++	u64 gpa = uk_ptr_to_gpa(&req, sizeof(req));
+ 	struct native_task *n;
+ 	unsigned long index;
+ 
+diff --git a/drivers/misc/kwshm.c b/drivers/misc/kwshm.c
+--- a/drivers/misc/kwshm.c
++++ b/drivers/misc/kwshm.c
+@@ -306,9 +306,15 @@ static int kwshm_attach(struct kwshm_export_rec *e, struct kwshm_pins *p)
+ 		struct folio *f = p->folios[i];
+ 
+ 		for (j = i ? 0 : p->first >> PAGE_SHIFT;
+-		     j < folio_nr_pages(f) && k < p->npages; j++)
+-			/* Guest RAM is below 4 GiB (the lowered build relies on it too). */
+-			tab[k++] = (u32)__pa(folio_address(f)) + (j << PAGE_SHIFT);
++		     j < folio_nr_pages(f) && k < p->npages; j++) {
++			unsigned long pa = __pa(folio_address(f)) + (j << PAGE_SHIFT);
++
++			if (pa > U32_MAX) {
++				kvfree(tab);
++				return -E2BIG;
++			}
++			tab[k++] = (u32)pa;
++		}
+ 	}
+ 	kwshm_host_attach(e->id, e->flags, e->gen, p->size, tab, k);
+ 	kvfree(tab);

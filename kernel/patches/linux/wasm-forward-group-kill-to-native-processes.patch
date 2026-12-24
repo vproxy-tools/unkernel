@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 16:55:21 +0800
+Subject: [PATCH] wasm: forward group kill to native processes
+
+Select recipients in the guest PID namespace and signal emulated
+tasks under tasklist_lock. Pin the TGIDs of native recipients once
+per process, then check permissions and resolve their active host
+bindings outside the lock. Preserve the delivery scope across exec.
+
+Keep the original traversal order for partial success and error
+selection, including the separate kill(-1) rules. Leave kernel
+signal paths and guests without native bindings unchanged.
+---
+ arch/wasm/include/asm/native.h   |   3 +-
+ arch/wasm/kernel/native_reexec.h |   2 +-
+ arch/wasm/kernel/native_user.c   | 135 +++++++++++++++++++++++++++++--
+ kernel/signal.c                  |  11 +--
+ 4 files changed, 134 insertions(+), 17 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -40,9 +40,8 @@ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		     const struct open_how *args, bool strict);
+ 
+ struct task_struct;
+-struct pid;
+ int uk_native_kill_permission(struct task_struct *target, int sig);
+-int uk_native_kill_pid(struct pid *pid, int sig);
++int uk_native_kill(pid_t pid, int sig);
+ void uk_native_reparent(struct task_struct *child);
+ struct uk_yield_req;
+ struct uk_host_socket_req;
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -348,7 +348,7 @@ static long native_waiter_kill(struct native_task *sender, struct ukn_request *r
+ 	}
+ 	if (!pid)
+ 		return -ESRCH;
+-	ret = uk_native_kill_pid(pid, sig);
++	ret = native_kill_pid(pid, sig, PIDTYPE_TGID);
+ 	put_pid(pid);
+ 	return ret;
+ }
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -317,10 +317,10 @@ static struct native_task *native_signal_target(struct task_struct *target,
+ 	return live;
+ }
+ 
+-/* Only userspace kill(positive_pid, sig) and native waiter forwarding
+- * enter here. Do not route internal cleanup signals back to the host.
++/* Only userspace kill and native waiter forwarding enter here. Keep
++ * the original delivery scope if an exec has resumed emulation.
+  */
+-int uk_native_kill_pid(struct pid *pid, int sig)
++static int native_kill_pid(struct pid *pid, int sig, enum pid_type type)
+ {
+ 	unsigned long tried = 0;
+ 	struct task_struct *p;
+@@ -345,7 +345,7 @@ int uk_native_kill_pid(struct pid *pid, int sig)
+ 			break;
+ 		}
+ 		if (!n) {
+-			ret = sig ? do_send_sig_info(sig, SEND_SIG_NOINFO, p, PIDTYPE_TGID) : 0;
++			ret = sig ? do_send_sig_info(sig, SEND_SIG_NOINFO, p, type) : 0;
+ 			/* A concurrent de_thread can replace a leader. */
+ 			if (ret != -ESRCH || p == pid_task(pid, PIDTYPE_PID))
+ 				break;
+@@ -356,8 +356,14 @@ int uk_native_kill_pid(struct pid *pid, int sig)
+ 			get_task_struct(p);
+ 		rcu_read_unlock();
+ 		if (!task) {
+-			ret = wait_event_interruptible(n->wait,
+-						       READ_ONCE(n->signal_epoch) != epoch);
++			/* A group signal can already be pending on the sender
++			 * itself. Finish the fan-out across an exec in that case.
++			 */
++			int state = TASK_INTERRUPTIBLE;
++
++			if (type == PIDTYPE_PGID && sig && signal_pending(current))
++				state = TASK_UNINTERRUPTIBLE;
++			ret = wait_event_state(n->wait, READ_ONCE(n->signal_epoch) != epoch, state);
+ 			if (ret)
+ 				return -EINTR;
+ 			tried = 0;
+@@ -392,6 +398,123 @@ int uk_native_kill_pid(struct pid *pid, int sig)
+ 	return ret;
+ }
+ 
++/* A group can have arbitrarily many emulated recipients. Only native
++ * bindings can require a sleeping handoff, so the deferred list is bounded
++ * by the slot count. Record the original traversal order for errno selection.
++ */
++struct native_group_signal {
++	struct {
++		struct pid *tgid;
++		unsigned int order;
++	} targets[UKN_SLOTS];
++	enum pid_type type;
++	unsigned int slots, count, last;
++	int result;
++};
++
++static void native_group_result(struct native_group_signal *group, unsigned int order, int err)
++{
++	/* kill(-1) keeps the last non-EPERM result. A process group
++	 * succeeds if any recipient succeeded, else returns the last error.
++	 */
++	if (group->type == PIDTYPE_MAX) {
++		if (err == -EPERM)
++			return;
++	} else if (!err) {
++		group->result = 0;
++		group->last = UINT_MAX;
++		return;
++	}
++	if (order > group->last) {
++		group->last = order;
++		group->result = err;
++	}
++}
++
++static void native_group_member(struct native_group_signal *group, struct task_struct *p,
++				int sig)
++{
++	unsigned int i;
++	int err;
++
++	group->count++;
++	for (i = 0; i < group->slots; i++) {
++		if (group->targets[i].tgid != task_tgid(p))
++			continue;
++		/* One entry per process, even if several slots share this TGID. */
++		get_pid(group->targets[i].tgid);
++		group->targets[i].order = group->count;
++		return;
++	}
++	/* Preserve Linux's ordering against concurrent fork for local tasks. */
++	err = group_send_sig_info(sig, SEND_SIG_NOINFO, p, group->type);
++	native_group_result(group, group->count, err);
++}
++
++static int native_kill_group(pid_t pid, int sig)
++{
++	struct native_group_signal group = {
++		.type = pid == -1 ? PIDTYPE_MAX : PIDTYPE_PGID,
++	};
++	struct task_struct *p;
++	struct native_task *n;
++	unsigned int i;
++
++	if (pid == INT_MIN)
++		return -ESRCH;
++	read_lock(&tasklist_lock);
++	/* Resolve membership in the caller's guest PID namespace. A TGID
++	 * remains stable through a non-leader exec and cannot be recycled
++	 * into a different process while we wait for the host.
++	 */
++	scoped_guard(spinlock, &native_lock) {
++		for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++			if (!n->owner || n->creator)
++				continue;
++			if (n->changing || test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
++				group.targets[group.slots++].tgid = task_tgid(n->owner);
++		}
++	}
++	if (pid == -1) {
++		for_each_process(p)
++			if (task_pid_vnr(p) > 1 && !same_thread_group(p, current))
++				native_group_member(&group, p, sig);
++	} else {
++		struct pid *pgid = pid ? find_vpid(-pid) : task_pgrp(current);
++
++		do_each_pid_task(pgid, PIDTYPE_PGID, p) {
++			native_group_member(&group, p, sig);
++		} while_each_pid_task(pgid, PIDTYPE_PGID, p);
++	}
++	read_unlock(&tasklist_lock);
++
++	for (i = 0; i < group.slots; i++) {
++		struct pid *target;
++		int err;
++
++		if (!group.targets[i].order)
++			continue;
++		target = group.targets[i].tgid;
++		err = native_kill_pid(target, sig, group.type);
++		put_pid(target);
++		native_group_result(&group, group.targets[i].order, err);
++	}
++	return group.count ? group.result : -ESRCH;
++}
++
++int uk_native_kill(pid_t pid, int sig)
++{
++	struct pid *target;
++	int ret;
++
++	if (pid <= 0)
++		return native_kill_group(pid, sig);
++	target = find_get_pid(pid);
++	ret = native_kill_pid(target, sig, PIDTYPE_TGID);
++	put_pid(target);
++	return ret;
++}
++
+ static void native_detach(struct native_task *n, struct ukn_response *final)
+ {
+ 	struct native_runtime *rt = n->runtime;
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -4046,14 +4046,9 @@ static bool si_code_reserved_to_kernel(int si_code)
+ SYSCALL_DEFINE2(kill, pid_t, pid, int, sig)
+ {
+ #ifdef CONFIG_KW_NATIVE
+-	/* Keep internal kill_pid(), group signals and pidfd paths local. */
+-	if (pid > 0 && uk_native_proxy_enabled()) {
+-		struct pid *target = find_get_pid(pid);
+-		int ret = uk_native_kill_pid(target, sig);
+-
+-		put_pid(target);
+-		return ret;
+-	}
++	/* Keep kernel-generated signals and pidfd paths local. */
++	if (uk_native_proxy_enabled())
++		return uk_native_kill(pid, sig);
+ #endif
+ 	return kill_something_info(sig, SEND_SIG_NOINFO, pid);
+ }

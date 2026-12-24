@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:36:47 +0800
+Subject: [PATCH] wasm: duplicate native runtime descriptors
+
+Reserve guest fdtable numbers for host library files. Keep the
+reservation while switching between guest and runtime files so dup2
+can replace either kind even at the descriptor limit. Allocate the
+runtime index entry before dropping any guest file and unwind new
+reservations on failure.
+
+Check the source kind and host-assigned number for dup, dup2, dup3
+and F_DUPFD variants. Preserve dup2's same-number behavior and mirror
+per-descriptor close-on-exec updates after host confirmation. Leave
+file status flags and offsets on the shared host file.
+---
+ arch/wasm/include/asm/native.h |   1 +
+ arch/wasm/kernel/native_user.c | 240 ++++++++++++++++++++-------------
+ fs/file.c                      |  21 +++
+ 3 files changed, 170 insertions(+), 92 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -26,6 +26,7 @@ bool uk_native_mount_enabled(void);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+ void uk_native_exit(void);
+ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
++struct file *uk_native_take_fd(unsigned int fd, unsigned int flags);
+ void uk_native_close_range(unsigned int first, unsigned int last, bool cloexec);
+ int uk_native_openat(unsigned int fd, int dfd, const char *path,
+ 		     const struct open_how *args, bool strict);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -48,8 +48,9 @@
+ 
+ /*
+  * One record per open host runtime file, keyed by the application's fd.
+- * Such numbers have no guest file, even after reusing a closed standard
+- * stream. Every supported thread clone shares CLONE_FILES.
++ * Each number stays reserved in the guest fdtable without a guest file.
++ * Only O_CLOEXEC is per descriptor. File status flags and offsets live
++ * on the shared host file. All supported thread clones use CLONE_FILES.
+  */
+ struct native_runtime {
+ 	refcount_t refs;
+@@ -1363,53 +1364,6 @@ static long native_fcntl(struct native_task *n, struct ukn_slot *slot, unsigned
+ 	return ret;
+ }
+ 
+-static long native_runtime_call(struct native_task *n, struct ukn_request *req,
+-				unsigned int fd, unsigned int flags, bool close)
+-{
+-	struct native_runtime *rt = n->runtime;
+-	long ret;
+-
+-	/*
+-	 * Serialize changes to the shared table across CONTINUE_REPORT. The
+-	 * host reserves a number before reporting open, then installs the
+-	 * file only after RETURN acknowledges the record. For close it pins
+-	 * and rechecks the file, so a stale close cannot remove a reused fd.
+-	 */
+-	mutex_lock(&rt->lock);
+-	if (close && !xa_load(&rt->flags, fd)) {
+-		mutex_unlock(&rt->lock);
+-		return -EBADF;
+-	}
+-	if (native_continue(n, req, UKN_CONTINUE_REPORT, 0)) {
+-		mutex_unlock(&rt->lock);
+-		native_check_exit(n);
+-		do_exit(125 << 8);
+-	}
+-	ret = req->result;
+-	if (close) {
+-		if (req->result != -EBADF) {
+-			xa_erase(&rt->flags, fd);
+-			rt->count--;
+-			atomic_dec(&runtime_fds);
+-		}
+-	} else if (ret > INT_MAX) {
+-		ret = -EOVERFLOW;
+-	} else if (ret >= 0 && ret >= rlimit(RLIMIT_NOFILE)) {
+-		ret = -EMFILE;
+-	} else if (ret >= 0) {
+-		int err = xa_insert(&rt->flags, ret, xa_mk_value(flags), GFP_KERNEL);
+-
+-		if (err) {
+-			ret = err;
+-		} else {
+-			rt->count++;
+-			atomic_inc(&runtime_fds);
+-		}
+-	}
+-	mutex_unlock(&rt->lock);
+-	return ret;
+-}
+-
+ /*
+  * The host reserves the application fd, then waits for RETURN before
+  * publishing its placeholder. A negative reply discards the reservation.
+@@ -1425,6 +1379,99 @@ static long native_fd_report(struct native_task *n, struct ukn_request *req, u32
+ 	return req->result;
+ }
+ 
++/* All mutations of the runtime index and the corresponding fdtable
++ * reservations are serialized by rt->lock. A reserved number may also
++ * become a real guest fd without ever being released for allocation.
++ */
++static void native_runtime_remove(struct native_runtime *rt, unsigned int fd, bool release)
++{
++	xa_erase(&rt->flags, fd);
++	rt->count--;
++	atomic_dec(&runtime_fds);
++	if (release)
++		put_unused_fd(fd);
++}
++
++static void native_runtime_setfd(struct native_runtime *rt, unsigned int fd, unsigned int flags)
++{
++	/* Replacing a present entry cannot allocate. */
++	xa_store(&rt->flags, fd, xa_mk_value(flags & O_CLOEXEC), GFP_NOWAIT);
++	set_close_on_exec(fd, flags & O_CLOEXEC);
++}
++
++static long native_runtime_install(struct native_runtime *rt, unsigned int fd,
++				   unsigned int flags, bool exact)
++{
++	bool occupied;
++	int ret;
++
++	if (xa_load(&rt->flags, fd)) {
++		if (!exact)
++			return -EBUSY;
++		native_runtime_setfd(rt, fd, flags);
++		return fd;
++	}
++
++	/* A new number must fit the guest limit and be free in the fdtable.
++	 * Replacements keep the target's open bit set even at the limit.
++	 */
++	occupied = exact && native_fd_valid(fd, __NR_close);
++	if (!occupied) {
++		ret = uk_native_reserve_fd(fd, flags);
++		if (ret < 0)
++			return ret;
++	}
++
++	/* Install the record before detaching a guest file. This leaves
++	 * the old file untouched if the index allocation fails.
++	 */
++	ret = xa_insert(&rt->flags, fd, xa_mk_value(flags & O_CLOEXEC), GFP_KERNEL);
++	if (ret) {
++		if (!occupied)
++			put_unused_fd(fd);
++		return ret;
++	}
++	if (occupied) {
++		struct file *old = uk_native_take_fd(fd, flags);
++
++		if (IS_ERR(old)) {
++			xa_erase(&rt->flags, fd);
++			return PTR_ERR(old);
++		}
++		filp_close(old, current->files);
++	}
++	rt->count++;
++	atomic_inc(&runtime_fds);
++	return fd;
++}
++
++static long native_runtime_call(struct native_task *n, struct ukn_request *req,
++				unsigned int fd, unsigned int flags, int nr)
++{
++	struct native_runtime *rt = n->runtime;
++	long ret;
++
++	/* The host pins and rechecks the identity of an existing descriptor
++	 * across the exchange. A stale request leaves its replacement alone.
++	 */
++	guard(mutex)(&rt->lock);
++	if (nr != __NR_openat && !xa_load(&rt->flags, fd))
++		return -EBADF;
++	ret = native_fd_report(n, req, UKN_CONTINUE_REPORT);
++	if (nr == __NR_close) {
++		if (ret != -EBADF)
++			native_runtime_remove(rt, fd, true);
++	} else if (nr == __NR_fcntl) {
++		if (!ret)
++			native_runtime_setfd(rt, fd, flags);
++	} else if (ret > INT_MAX) {
++		ret = -EOVERFLOW;
++	} else if (ret >= 0) {
++		ret = native_runtime_install(rt, ret, flags, false);
++	}
++	return ret;
++}
++
+ static long native_open(struct native_task *n, struct ukn_request *req, struct ukn_slot *slot)
+ {
+ 	struct native_runtime *rt = n->runtime;
+@@ -1472,7 +1519,7 @@ static long native_open(struct native_task *n, struct ukn_request *req, struct u
+ 			return -EOPNOTSUPP;
+ 		if (how.flags & ~(u64)(O_CLOEXEC | O_LARGEFILE | O_NONBLOCK | O_NOFOLLOW))
+ 			return -EACCES;
+-		return native_runtime_call(n, req, 0, how.flags, false);
++		return native_runtime_call(n, req, 0, how.flags, __NR_openat);
+ 	}
+ 	mutex_lock(&rt->lock);
+ 	fd = native_fd_report(n, req, UKN_INSTALL_FD);
+@@ -1491,57 +1538,64 @@ static long native_dup(struct native_task *n, struct ukn_request *req,
+ 	struct native_runtime *rt = n->runtime;
+ 	bool dup2 = n->arch == UKN_X86_64 && req->nr == 33;
+ 	bool exact = nr == __NR_dup3;
++	bool runtime = req->result == 1;
+ 	unsigned int arg = READ_ONCE(slot->args[1]);
+-	unsigned int flags = 0;
++	unsigned int flags = 0, first = 0;
+ 	struct file *file;
+-	long ret;
++	long fd;
++	int ret;
+ 
+ 	if (!rt)
+ 		return -EOPNOTSUPP;
++	if (req->result > 1)
++		return -EPROTO;
+ 	if (exact && !dup2) {
+ 		flags = READ_ONCE(slot->args[2]);
+ 		if (flags & ~O_CLOEXEC || arg == oldfd)
+ 			return -EINVAL;
+ 	}
++
++	guard(mutex)(&rt->lock);
++	if (runtime ? !xa_load(&rt->flags, oldfd) : !native_fd_valid(oldfd, __NR_close))
++		return -EBADF;
++	if (exact && arg != oldfd && arg >= rlimit(RLIMIT_NOFILE))
++		return -EBADF;
+ 	if (nr == __NR_fcntl) {
+-		if ((u32)READ_ONCE(slot->args[2]) >= rlimit(RLIMIT_NOFILE))
++		first = READ_ONCE(slot->args[2]);
++		if (first >= rlimit(RLIMIT_NOFILE))
+ 			return -EINVAL;
+ 		if (arg == F_DUPFD_CLOEXEC)
+ 			flags = O_CLOEXEC;
+ 	}
+ 
+-	mutex_lock(&rt->lock);
+-	ret = -EBADF;
+-	if (!native_fd_valid(oldfd, __NR_close))
+-		goto out;
+-	if (exact && xa_load(&rt->flags, arg)) {
+-		ret = -EOPNOTSUPP;
+-		goto out;
+-	}
+-	ret = native_fd_report(n, req, UKN_INSTALL_FD);
+-	if (ret < 0)
+-		goto out;
+-	if (ret > INT_MAX || (exact && ret != arg) ||
+-	    (!exact && native_fd_valid(ret, __NR_close)) || xa_load(&rt->flags, ret)) {
+-		ret = -EBUSY;
+-		goto out;
+-	}
++	fd = native_fd_report(n, req, UKN_INSTALL_FD);
++	if (fd < 0)
++		return fd;
++	if (fd > INT_MAX || (exact && fd != arg) || fd < first)
++		return -EPROTO;
+ 	/* dup2(fd, fd) validates the descriptor and preserves CLOEXEC. */
+-	if (dup2 && ret == oldfd)
+-		goto out;
++	if (dup2 && fd == oldfd)
++		return fd;
++	if (fd >= rlimit(RLIMIT_NOFILE))
++		return exact ? -EBADF : -EMFILE;
++	if (!exact && (native_fd_valid(fd, __NR_close) || xa_load(&rt->flags, fd)))
++		return -EBUSY;
++	if (runtime)
++		return native_runtime_install(rt, fd, flags, exact);
++
+ 	file = fget_raw(oldfd);
+-	if (!file) {
+-		ret = -EBADF;
+-		goto out;
++	if (!file)
++		return -EBADF;
++	if (xa_load(&rt->flags, fd)) {
++		/* Reuse the reservation. fd_install takes our file reference. */
++		set_close_on_exec(fd, flags & O_CLOEXEC);
++		fd_install(fd, file);
++		native_runtime_remove(rt, fd, false);
++		return fd;
+ 	}
+-	if (!exact && ret >= rlimit(RLIMIT_NOFILE))
+-		ret = -EMFILE;
+-	else
+-		ret = replace_fd(ret, file, flags) ?: ret;
++	ret = replace_fd(fd, file, flags);
+ 	fput(file);
+-out:
+-	mutex_unlock(&rt->lock);
+-	return ret;
++	return ret ?: fd;
+ }
+ 
+ static long native_close(struct native_task *n, struct ukn_request *req, unsigned int fd)
+@@ -1590,15 +1644,10 @@ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 
+ 	uk_native_close_range(first, last, flags & CLOSE_RANGE_CLOEXEC);
+ 	xa_for_each_range(&rt->flags, index, entry, first, last) {
+-		if (flags & CLOSE_RANGE_CLOEXEC) {
+-			unsigned long bits = xa_to_value(entry) | O_CLOEXEC;
+-
+-			xa_store(&rt->flags, index, xa_mk_value(bits), GFP_KERNEL);
+-		} else {
+-			xa_erase(&rt->flags, index);
+-			rt->count--;
+-			atomic_dec(&runtime_fds);
+-		}
++		if (flags & CLOSE_RANGE_CLOEXEC)
++			xa_store(&rt->flags, index, xa_mk_value(O_CLOEXEC), GFP_NOWAIT);
++		else
++			native_runtime_remove(rt, index, true);
+ 	}
+ 	return 0;
+ }
+@@ -1679,8 +1728,15 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 	fd = READ_ONCE(slot->args[0]);
+ 	if (!n->runtime && (fd > 2 || !(n->streams & UKN_STREAM(fd))))
+ 		return -EBADF;
+-	if (nr == __NR_close && req->result == 1 && n->runtime)
+-		return native_runtime_call(n, req, fd, 0, true);
++	if (req->result == 1 && n->runtime) {
++		if (nr == __NR_close)
++			return native_runtime_call(n, req, fd, 0, nr);
++		if (nr == __NR_fcntl && (u32)READ_ONCE(slot->args[1]) == F_SETFD) {
++			int flags = READ_ONCE(slot->args[2]) & FD_CLOEXEC ? O_CLOEXEC : 0;
++
++			return native_runtime_call(n, req, fd, flags, nr);
++		}
++	}
+ 	if (req->result < 0)
+ 		return req->result;
+ 	if (nr == __NR_dup || nr == __NR_dup3 ||
+diff --git a/fs/file.c b/fs/file.c
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -622,6 +622,27 @@ int uk_native_reserve_fd(unsigned int fd, unsigned int flags)
+ 		return -EMFILE;
+ 	return alloc_fd(fd, fd + 1, flags);
+ }
++
++/* Convert an installed guest file into a reservation for a host file.
++ * Keep open_fds set throughout, including while the old file is closed.
++ * Like do_dup2(), never steal the number of a pending fd_install().
++ */
++struct file *uk_native_take_fd(unsigned int fd, unsigned int flags)
++{
++	struct files_struct *files = current->files;
++	struct fdtable *fdt;
++	struct file *file;
++
++	guard(spinlock)(&files->file_lock);
++	fdt = files_fdtable(files);
++	file = files_lookup_fd_locked(files, fd);
++	if (!file)
++		return ERR_PTR(-EBUSY);
++	fd = array_index_nospec(fd, fdt->max_fds);
++	rcu_assign_pointer(fdt->fd[fd], NULL);
++	__set_close_on_exec(fd, fdt, flags & O_CLOEXEC);
++	return file;
++}
+ #endif
+ 
+ int __get_unused_fd_flags(unsigned flags, unsigned long nofile)

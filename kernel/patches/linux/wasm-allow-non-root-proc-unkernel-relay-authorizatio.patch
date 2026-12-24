@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 19:09:59 +0800
+Subject: [PATCH] wasm: allow non-root /proc/unkernel relay authorization
+
+---
+ arch/wasm/kernel/native_relay.h | 55 ++++++++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_relay.h b/arch/wasm/kernel/native_relay.h
+--- a/arch/wasm/kernel/native_relay.h
++++ b/arch/wasm/kernel/native_relay.h
+@@ -545,13 +545,20 @@ static long native_relay_ioctl_create(struct native_task *n, struct ukn_request
+ 
+ 	{
+ 		CLASS(fd, ref)(fd);
++		struct file *f;
++
+ 		if (fd_empty(ref))
+ 			return -EBADF;
+-		if (!relay_is_control_file(fd_file(ref)))
++		f = fd_file(ref);
++		if (!relay_is_control_file(f))
+ 			return -ENOTTY;
++		if ((f->f_mode & (FMODE_READ | FMODE_WRITE)) !=
++		    (FMODE_READ | FMODE_WRITE))
++			return -EPERM;
++		if (inode_permission(file_mnt_idmap(f), file_inode(f),
++				     MAY_READ | MAY_WRITE))
++			return -EPERM;
+ 	}
+-	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
+-		return -EPERM;
+ 	if (cfg.version != UKN_VERSION || cfg.reserved ||
+ 	    !cfg.task_limit || cfg.task_limit > UKN_MAX_TASKS ||
+ 	    !cfg.queue_limit || cfg.queue_limit > cfg.task_limit)
+@@ -1538,10 +1545,50 @@ static long native_relay_handle(struct native_task *n, struct ukn_request *outer
+ 	}
+ }
+ 
++static unsigned int relay_uid;
++static unsigned int relay_gid;
++static unsigned int relay_mode = 0600;
++
++static int __init relay_setup_uid(char *str)
++{
++	return kstrtouint(str, 0, &relay_uid) == 0;
++}
++__setup("unkernel.uid=", relay_setup_uid);
++
++static int __init relay_setup_gid(char *str)
++{
++	return kstrtouint(str, 0, &relay_gid) == 0;
++}
++__setup("unkernel.gid=", relay_setup_gid);
++
++static int __init relay_setup_mode(char *str)
++{
++	unsigned int val;
++
++	if (kstrtouint(str, 0, &val) == 0 && (val & ~0666U) == 0 &&
++	    (val & 0600U) == 0600U)
++		relay_mode = val;
++	return 1;
++}
++__setup("unkernel.mode=", relay_setup_mode);
++
+ static int __init native_relay_init(void)
+ {
+-	if (!proc_create("unkernel", 0600, NULL, &relay_control_ops))
++	struct proc_dir_entry *entry;
++	kuid_t kuid = make_kuid(&init_user_ns, relay_uid);
++	kgid_t kgid = make_kgid(&init_user_ns, relay_gid);
++	umode_t mode = 0600;
++
++	if (!uid_valid(kuid))
++		kuid = GLOBAL_ROOT_UID;
++	if (!gid_valid(kgid))
++		kgid = GLOBAL_ROOT_GID;
++	if ((relay_mode & ~0666U) == 0 && (relay_mode & 0600U) == 0600U)
++		mode = relay_mode;
++	entry = proc_create("unkernel", mode, NULL, &relay_control_ops);
++	if (!entry)
+ 		return -ENOMEM;
++	proc_set_user(entry, kuid, kgid);
+ 	return 0;
+ }
+ 

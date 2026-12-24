@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 16:30:55 +0800
+Subject: [PATCH] wasm: let native threads replace their group
+
+Keep the calling thread's binding across de_thread and let Linux
+transfer the original TGID. Track the initial binding and the native
+parent's wait relationship when a worker becomes the new leader.
+
+Run a host wait helper before threaded emulation so the host retires
+its siblings first. Release a temporary helper once guest emulation
+has taken over. Quiesce group signal forwarding and clone admission
+while the task switches images.
+---
+ arch/wasm/kernel/native_reexec.h | 95 +++++++++++++++++++-------------
+ arch/wasm/kernel/native_user.c   | 78 +++++++++++++++++++++-----
+ 2 files changed, 123 insertions(+), 50 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -143,21 +143,30 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
+  * binding on a returning guest task can have an older waiter, but
+  * cannot retire while its own host children still depend on it.
+  */
+-static bool native_can_emulate(struct native_task *n)
++static bool native_can_emulate(struct native_task *n, u64 task_state)
+ {
+ 	struct native_runtime *rt = n->runtime;
+ 	unsigned long fd;
+ 	void *entry;
+ 
+ 	lockdep_assert_held(&rt->lock);
+-	if (n->initial) {
+-		/* A family counts tables. CLONE_FILES adds a table user. */
+-		if (refcount_read(&rt->family->refs) != 1 || refcount_read(&rt->refs) != 1)
+-			return false;
+-	} else {
+-		guard(read_lock)(&tasklist_lock);
+-		if (!test_thread_flag(TIF_KW_CHILD) || !list_empty(&current->children))
++	/* Host wait owns child status. The guest runtime table can outlive
++	 * a reaped child or disappear before a zombie is waited for.
++	 */
++	if (task_state & UKN_EXEC_CHILDREN)
++		return false;
++	scoped_guard(read_lock, &tasklist_lock) {
++		struct task_struct *p;
++
++		if (!n->initial && (!test_tsk_thread_flag(current->group_leader, TIF_KW_CHILD) ||
++				    !current->signal->autoreap))
+ 			return false;
++		/* A sibling could have forked since the host snapshot. */
++		if (!(task_state & UKN_EXEC_SINGLE) || !thread_group_empty(current)) {
++			for_each_thread(current, p)
++				if (!list_empty(&p->children))
++					return false;
++		}
+ 	}
+ 	xa_for_each(&rt->flags, fd, entry)
+ 		if (!(xa_to_value(entry) & O_CLOEXEC))
+@@ -222,7 +231,7 @@ static long native_exec_files(struct native_task *n, bool emulate)
+ 
+ 	mutex_lock(&rt->lock);
+ 	/* A peer may have cleared FD_CLOEXEC since the initial check. */
+-	if (emulate && !native_can_emulate(n)) {
++	if (emulate && !native_can_emulate(n, n->exec->task_state)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+@@ -230,7 +239,10 @@ static long native_exec_files(struct native_task *n, bool emulate)
+ 	if (ret)
+ 		goto out;
+ 	if (emulate) {
+-		if (!n->initial)
++		/* The host must de_thread first. A direct retirement would
++		 * leave siblings alive while the guest tears their slots down.
++		 */
++		if (!n->initial || !thread_group_empty(current))
+ 			ret = native_exec_waiter(n, split.runtime ?: rt);
+ 	} else {
+ 		ret = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
+@@ -261,7 +273,7 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
+ 	if (!native_signal_pause(n))
+ 		return -EINTR;
+ 	ret = native_exec_files(n, true);
+-	if (ret || n->initial)
++	if (ret || !n->waiter.id)
+ 		return ret;
+ 
+ 	bprm->point_of_no_return = true;
+@@ -272,41 +284,42 @@ int uk_native_prepare_emulation(struct linux_binprm *bprm)
+ 	return 0;
+ }
+ 
+-/* A new native binding can take over the same guest task after an
+- * intervening emulated image. Only the final group exit completes the
+- * original parent's wait. Retire the request before the host can exit.
+- */
+-void uk_native_wait_exit(void)
++static void native_complete_waiter(struct native_task *n, int status)
+ {
+-	struct signal_struct *signal = current->signal;
+-	struct native_waiter waiter = {};
+-	struct ukn_response resp = { .action = UKN_RETURN };
+-	struct native_task *n;
+-	u64 task = 0;
++	struct ukn_response resp = { .action = UKN_RETURN, .result = status };
++	struct native_waiter waiter;
++	u64 task;
+ 
+-	if (!mount_exec)
+-		return;
+ 	scoped_guard(spinlock, &native_lock) {
+-		for (n = tasks; n < tasks + UKN_SLOTS; n++) {
+-			if (!n->waiter.id || n->waiter.tgid != task_tgid(current))
+-				continue;
+-			waiter = n->waiter;
+-			n->waiter = (struct native_waiter){};
+-			task = n->task;
+-			break;
+-		}
++		if (!n->waiter.id || n->waiter.tgid != task_tgid(current))
++			return;
++		waiter = n->waiter;
++		n->waiter = (struct native_waiter){};
++		task = n->task;
+ 	}
+-	if (!waiter.id)
+-		return;
+ 	resp.id = waiter.id;
+-	resp.result = (signal->flags & SIGNAL_GROUP_EXIT ?
+-		       signal->group_exit_code : current->exit_code) & 0xffff;
+ 	if (task && uk_native_host(UK_YIELD_NATIVE_SEND,
+ 				   uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0))
+ 		uk_native_host(UK_YIELD_NATIVE_KILL, task, 0, 0);
+ 	native_waiter_put(&waiter);
+ }
+ 
++/* A fatal exec error can leave a temporary helper alongside an
++ * earlier parent's waiter. Complete both on final guest group exit.
++ */
++void uk_native_wait_exit(void)
++{
++	struct signal_struct *signal = current->signal;
++	struct native_task *n;
++	int status;
++
++	if (!mount_exec)
++		return;
++	status = signal->flags & SIGNAL_GROUP_EXIT ? signal->group_exit_code : current->exit_code;
++	for (n = tasks; n < tasks + UKN_SLOTS; n++)
++		native_complete_waiter(n, status & 0xffff);
++}
++
+ /* Resolve a stable host task only within this native family, then apply
+  * Linux process-directed signal permission checks in the guest.
+  */
+@@ -346,6 +359,7 @@ static long native_waiter_kill(struct native_task *sender, struct ukn_request *r
+ static void native_resume_emulation(struct native_task *n, struct native_reexec *ctx)
+ {
+ 	struct ukn_response final = { .action = UKN_EXEC_EMU, .id = ctx->request->id };
++	bool temporary = n->initial && n->waiter.id;
+ 	sigset_t mask;
+ 	unsigned int sig;
+ 
+@@ -364,6 +378,12 @@ static void native_resume_emulation(struct native_task *n, struct native_reexec
+ 	set_current_blocked(&mask);
+ 	clear_thread_flag(TIF_KW_NATIVE);
+ 	native_detach(n, &final);
++	/* An initial binding used the helper only to reap host siblings.
++	 * Its guest parent waits locally. Retire this helper immediately
++	 * without disturbing any earlier waiter for the same TGID.
++	 */
++	if (temporary)
++		native_complete_waiter(n, 0);
+ }
+ 
+ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+@@ -378,7 +398,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 
+ 	if (req->result < 0)
+ 		return req->result;
+-	if (!n->runtime || !thread_group_leader(current) || !thread_group_empty(current))
++	if (!n->runtime)
+ 		return -EOPNOTSUPP;
+ 	if (size < sizeof(*input) || size > sizeof(*input) + PATH_MAX + UKN_ARG_MAX)
+ 		return -E2BIG;
+@@ -397,8 +417,9 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 	flags = input->flags;
+ 	ctx.blocked = input->blocked;
+ 	ctx.ignored = input->ignored;
++	ctx.task_state = input->task_state;
+ 	scoped_guard(mutex, &n->runtime->lock)
+-		ctx.allow_emu = native_can_emulate(n);
++		ctx.allow_emu = native_can_emulate(n, ctx.task_state);
+ 	kvfree(no_free_ptr(input));
+ 	n->exec = &ctx;
+ 	ret = native_syscall6(n, __NR_execveat, dirfd, ctx.map, argv, envp, flags, 0);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -106,7 +106,7 @@ struct native_reexec {
+ 	struct mm_struct *old_mm;
+ 	unsigned long map;
+ 	size_t length;
+-	u64 blocked, ignored;
++	u64 blocked, ignored, task_state;
+ 	bool committed, allow_emu;
+ };
+ 
+@@ -191,6 +191,11 @@ static struct native_task *native_claim(struct native_task *creator)
+ 	guard(spinlock)(&native_lock);
+ 	if (offline)
+ 		return ERR_PTR(-EIO);
++	/* No new child may appear after the final emulation check. */
++	if (creator)
++		for (n = tasks; n < tasks + UKN_SLOTS; n++)
++			if (n->changing && n->owner && same_thread_group(n->owner, current))
++				return ERR_PTR(-EAGAIN);
+ 	for (n = tasks; n < tasks + slots; n++) {
+ 		if (n->owner || n->task || n->waiter.tgid || n->signallers)
+ 			continue;
+@@ -228,9 +233,34 @@ static struct native_task *native_current(void)
+  */
+ static bool native_signal_pause(struct native_task *n)
+ {
+-	scoped_guard(spinlock, &native_lock)
++	struct native_task *peer;
++
++	scoped_guard(spinlock, &native_lock) {
++		/* Pair with native_claim(). A clone already in progress
++		 * has not necessarily linked its child in the task list.
++		 */
++		for (peer = tasks; peer < tasks + UKN_SLOTS; peer++)
++			if (peer->creator && peer->creator->owner &&
++			    same_thread_group(peer->creator->owner, current))
++				return false;
+ 		WRITE_ONCE(n->changing, true);
+-	wait_event(n->wait, !READ_ONCE(n->signallers));
++	}
++	/* The sender may already have chosen a sibling. Once changing is
++	 * visible, no new sender can select any member of this group.
++	 */
++	for (peer = tasks; peer < tasks + UKN_SLOTS; peer++) {
++		u64 epoch;
++
++		spin_lock(&native_lock);
++		if (!peer->signallers || !peer->owner || !same_thread_group(peer->owner, current)) {
++			spin_unlock(&native_lock);
++			continue;
++		}
++		epoch = peer->signal_epoch;
++		spin_unlock(&native_lock);
++		wait_event(peer->wait, !READ_ONCE(peer->signallers) ||
++			   READ_ONCE(peer->signal_epoch) != epoch);
++	}
+ 
+ 	/* SIGKILL can have succeeded before the host reports group exit.
+ 	 * Never let that exec escape into a live emulated image.
+@@ -261,7 +291,7 @@ static struct native_task *native_signal_target(struct task_struct *target,
+ 					       unsigned long tried,
+ 					       u64 *task, u64 *epoch)
+ {
+-	struct native_task *n;
++	struct native_task *n, *live = NULL;
+ 	bool native = false;
+ 
+ 	BUILD_BUG_ON(UKN_SLOTS > BITS_PER_LONG);
+@@ -276,13 +306,15 @@ static struct native_task *native_signal_target(struct task_struct *target,
+ 		if (!test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
+ 			continue;
+ 		native = true;
+-		if (!n->task || (tried & BIT(n - tasks)))
+-			continue;
+-		n->signallers++;
+-		*task = n->task;
+-		return n;
++		/* An exec in a later slot takes priority over this candidate. */
++		if (!live && n->task && !(tried & BIT(n - tasks)))
++			live = n;
+ 	}
+-	return native ? ERR_PTR(-ESRCH) : NULL;
++	if (!live)
++		return native ? ERR_PTR(-ESRCH) : NULL;
++	live->signallers++;
++	*task = live->task;
++	return live;
+ }
+ 
+ /* Only userspace kill(positive_pid, sig) and native waiter forwarding
+@@ -320,6 +352,8 @@ int uk_native_kill_pid(struct pid *pid, int sig)
+ 			rcu_read_unlock();
+ 			continue;
+ 		}
++		if (task && sig == SIGKILL)
++			get_task_struct(p);
+ 		rcu_read_unlock();
+ 		if (!task) {
+ 			ret = wait_event_interruptible(n->wait,
+@@ -332,11 +366,21 @@ int uk_native_kill_pid(struct pid *pid, int sig)
+ 
+ 		ret = uk_native_host(UK_YIELD_NATIVE_SIGNAL, task, sig, 0);
+ 		scoped_guard(spinlock, &native_lock) {
+-			if (!ret && sig == SIGKILL)
+-				n->host_killed = true;
++			/* SIGKILL targets the group even when the chosen host
++			 * thread exits before the request completes.
++			 */
++			if (!ret && sig == SIGKILL) {
++				struct native_task *peer;
++
++				for (peer = tasks; peer < tasks + UKN_SLOTS; peer++)
++					if (peer->owner && same_thread_group(peer->owner, p))
++						peer->host_killed = true;
++			}
+ 			if (!--n->signallers)
+ 				wake_up_all(&n->wait);
+ 		}
++		if (sig == SIGKILL)
++			put_task_struct(p);
+ 		if (ret != -ESRCH)
+ 			return ret;
+ 		/* A host thread can vanish before its EXIT reaches us.
+@@ -1292,8 +1336,14 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32
+  */
+ void uk_native_reparent(struct task_struct *child)
+ {
+-	if (test_and_clear_tsk_thread_flag(child, TIF_KW_CHILD))
++	struct task_struct *p;
++
++	if (test_and_clear_tsk_thread_flag(child, TIF_KW_CHILD)) {
++		/* A non-leader can replace this task in de_thread(). */
++		for_each_thread(child, p)
++			clear_tsk_thread_flag(p, TIF_KW_CHILD);
+ 		child->signal->autoreap = 0;
++	}
+ }
+ 
+ /* FIFO opens, accepts and SCM_RIGHTS can sleep outside the fd lock.
+@@ -1393,6 +1443,8 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	set_tsk_thread_flag(p, TIF_KW_NATIVE);
+ 	spin_lock(&native_lock);
+ 	child->owner = p;
++	/* Any thread can become the leader on exec. */
++	child->initial = thread && n->initial;
+ 	child->streams = n->streams;
+ 	n->created_tid = 0;
+ 	spin_unlock(&native_lock);

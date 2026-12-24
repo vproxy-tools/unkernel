@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 17:41:01 +0800
+Subject: [PATCH] wasm: scan native_tasks xarray on shutdown instead of looping
+ task_limit
+
+---
+ arch/wasm/kernel/native_user.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -1125,8 +1125,23 @@ static void native_receive(struct work_struct *work)
+ 			native_retire_locked(n);
+ 		}
+ 	}
+-	for (index = 0; index < task_limit; index++)
+-		native_waiter_lost(index, 0);
++	for (index = 0;;) {
++		struct pid *pid = NULL;
++
++		scoped_guard(spinlock, &native_lock) {
++			xa_for_each_start(&native_tasks, index, n, index) {
++				if (!n->task && n->waiter.tgid) {
++					pid = get_pid(n->waiter.tgid);
++					index++;
++					break;
++				}
++			}
++		}
++		if (!pid)
++			break;
++		kill_pid(pid, SIGKILL, 1);
++		put_pid(pid);
++	}
+ }
+ 
+ static DECLARE_WORK(receive_work, native_receive);

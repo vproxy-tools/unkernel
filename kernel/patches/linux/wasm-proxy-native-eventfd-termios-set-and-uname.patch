@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 16:05:36 +0800
+Subject: [PATCH] wasm: proxy native eventfd, termios set and uname
+
+Add native syscall proxy support required by Go runtimes and interactive
+nested CLIs:
+- Add uk_native_eventfd_file() in fs/eventfd.c and wire eventfd/eventfd2
+  through native_wait.h and native_user.c (with UKN_INSTALL_FD host/guest
+  FD coordination and EFD_CLOEXEC/EFD_NONBLOCK/EFD_SEMAPHORE validation).
+- Support TCSETS, TCSETSW, TCSETSF, TCSETS2, TCSETSW2, and TCSETSF2 in
+  native_ioctl() for interactive raw-mode TTY sessions across nested
+  unkernel layers.
+- Proxy uname() via native_syscall6() so native applications observe the
+  guest utsname.
+---
+ arch/wasm/include/asm/native.h |  1 +
+ arch/wasm/kernel/native_user.c | 39 ++++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/native_wait.h | 32 ++++++++++++++++++++++++++++
+ fs/eventfd.c                   | 39 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 111 insertions(+)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -19,6 +19,7 @@ s64 uk_host_file(struct uk_host_file_req *req);
+ struct file;
+ void uk_native_install_fd(unsigned int fd, struct file *file);
+ struct file *uk_native_epoll_file(int flags);
++struct file *uk_native_eventfd_file(unsigned int count, int flags);
+ struct linux_binprm;
+ struct open_how;
+ bool uk_native_proxy_enabled(void);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -9,6 +9,7 @@
+ #include <linux/close_range.h>
+ #include <linux/prctl.h>
+ #include <linux/elf.h>
++#include <linux/eventfd.h>
+ #include <linux/fcntl.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+@@ -34,6 +35,7 @@
+ #include <linux/task_work.h>
+ #include <linux/uio.h>
+ #include <linux/uaccess.h>
++#include <linux/utsname.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
+ #include <asm/irq.h>
+@@ -749,6 +751,7 @@ static struct native_decoded native_decode(u32 raw_nr)
+ 	case __NR_kill:
+ 	case __NR_clone:
+ 	case __NR_clone3:
++	case __NR_uname:
+ 	case __NR_prctl:
+ 	case __NR_getuid:
+ 	case __NR_geteuid:
+@@ -786,6 +789,7 @@ static struct native_decoded native_decode(u32 raw_nr)
+ 		return (struct native_decoded){ raw_nr, NATIVE_CAT_PATH };
+ 	case __NR_pselect6:
+ 	case __NR_ppoll:
++	case __NR_eventfd2:
+ 	case __NR_epoll_create1:
+ 	case __NR_epoll_ctl:
+ 	case __NR_epoll_pwait2:
+@@ -825,6 +829,7 @@ static struct native_decoded native_decode(u32 raw_nr)
+ 	case 58:  return (struct native_decoded){ __NR_clone, NATIVE_CAT_CORE };
+ 	case 59:  return (struct native_decoded){ __NR_execve, NATIVE_CAT_CORE };
+ 	case 62:  return (struct native_decoded){ __NR_kill, NATIVE_CAT_CORE };
++	case 63:  return (struct native_decoded){ __NR_uname, NATIVE_CAT_CORE };
+ 	case 72:  return (struct native_decoded){ __NR_fcntl, NATIVE_CAT_CORE };
+ 	case 74:  return (struct native_decoded){ __NR_fsync, NATIVE_CAT_CORE };
+ 	case 75:  return (struct native_decoded){ __NR_fdatasync, NATIVE_CAT_CORE };
+@@ -898,6 +903,8 @@ static struct native_decoded native_decode(u32 raw_nr)
+ 	case 270: return (struct native_decoded){ __NR_pselect6, NATIVE_CAT_WAIT };
+ 	case 213:
+ 	case 291: return (struct native_decoded){ __NR_epoll_create1, NATIVE_CAT_WAIT };
++	case 284:
++	case 290: return (struct native_decoded){ __NR_eventfd2, NATIVE_CAT_WAIT };
+ 	case 233: return (struct native_decoded){ __NR_epoll_ctl, NATIVE_CAT_WAIT };
+ 	case 232:
+ 	case 281:
+@@ -2051,6 +2058,24 @@ static long native_ioctl(struct native_task *n, struct ukn_request *req,
+ 	case TIOCGWINSZ:
+ 		len = sizeof(struct winsize);
+ 		break;
++	case TCSETS2:
++	case TCSETSW2:
++	case TCSETSF2:
++		len = sizeof(struct termios2);
++		if (req->input_len != len)
++			return -EPROTO;
++		if (copy_to_user(n->buffer, slot->data, len))
++			return -EFAULT;
++		return native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
++	case TCSETS:
++	case TCSETSW:
++	case TCSETSF:
++		len = sizeof(struct termios);
++		if (req->input_len != len)
++			return -EPROTO;
++		if (copy_to_user(n->buffer, slot->data, len))
++			return -EFAULT;
++		return native_syscall(n, __NR_ioctl, fd, cmd, (unsigned long)n->buffer, 0);
+ 	case FIONREAD:
+ 		len = sizeof(int);
+ 		break;
+@@ -2515,6 +2540,20 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 				       (u32)READ_ONCE(slot->args[1]),
+ 				       (u32)READ_ONCE(slot->args[2]), 0, 0, 0);
+ 
++	if (nr == __NR_uname) {
++		long ret;
++
++		BUILD_BUG_ON(sizeof(struct new_utsname) != 390);
++		ret = native_syscall6(n, __NR_uname, (unsigned long)n->buffer, 0, 0, 0, 0, 0);
++		if (ret)
++			return ret;
++		if (copy_from_user(slot->data, n->buffer, sizeof(struct new_utsname)))
++			return -EFAULT;
++		resp->arg = 0;
++		resp->len = sizeof(struct new_utsname);
++		return 0;
++	}
++
+ 	fd = READ_ONCE(slot->args[0]);
+ 	if (nr == __NR_close)
+ 		return native_update_fd(n, req, nr, fd, false);
+diff --git a/arch/wasm/kernel/native_wait.h b/arch/wasm/kernel/native_wait.h
+--- a/arch/wasm/kernel/native_wait.h
++++ b/arch/wasm/kernel/native_wait.h
+@@ -216,6 +216,34 @@ static long native_epoll_wait(struct native_task *n, struct ukn_slot *slot,
+ }
+ #endif
+ 
++#ifdef CONFIG_EVENTFD
++static long native_eventfd(struct native_task *n, struct ukn_request *req,
++			   struct ukn_slot *slot)
++{
++	unsigned int count = READ_ONCE(slot->args[0]);
++	int flags = READ_ONCE(slot->args[1]);
++	struct file *file;
++	long fd;
++
++	if (NATIVE_APP_ARCH == UKN_X86_64 && req->nr == 284)
++		flags = 0;
++	if (flags & ~EFD_FLAGS_SET)
++		return -EINVAL;
++	guard(mutex)(&n->runtime->lock);
++	fd = native_reserve_reported_fd(n, req, UKN_INSTALL_FD,
++					flags & EFD_CLOEXEC ? O_CLOEXEC : 0);
++	if (fd < 0)
++		return fd;
++	file = uk_native_eventfd_file(count, flags);
++	if (IS_ERR(file)) {
++		put_unused_fd(fd);
++		return PTR_ERR(file);
++	}
++	fd_install(fd, file);
++	return fd;
++}
++#endif
++
+ static long native_wait_call(struct native_task *n, struct ukn_request *req,
+ 			     struct ukn_slot *slot, struct ukn_response *resp,
+ 			     int nr, bool *push_meta)
+@@ -234,6 +262,10 @@ static long native_wait_call(struct native_task *n, struct ukn_request *req,
+ 		return native_epoll_ctl(n, req, slot);
+ 	case __NR_epoll_pwait2:
+ 		return native_epoll_wait(n, slot, resp, push_meta);
++#endif
++#ifdef CONFIG_EVENTFD
++	case __NR_eventfd2:
++		return native_eventfd(n, req, slot);
+ #endif
+ 	}
+ 	return -EOPNOTSUPP;
+diff --git a/fs/eventfd.c b/fs/eventfd.c
+--- a/fs/eventfd.c
++++ b/fs/eventfd.c
+@@ -20,6 +20,9 @@
+ #include <linux/export.h>
+ #include <linux/kref.h>
+ #include <linux/eventfd.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/idr.h>
+@@ -376,6 +379,42 @@ struct eventfd_ctx *eventfd_ctx_fileget(struct file *file)
+ }
+ EXPORT_SYMBOL_GPL(eventfd_ctx_fileget);
+ 
++#ifdef CONFIG_KW_NATIVE
++/* The native host and guest have already reserved the same number. */
++struct file *uk_native_eventfd_file(unsigned int count, int flags)
++{
++	struct eventfd_ctx *ctx;
++	struct file *file;
++	int file_flags;
++
++	BUILD_BUG_ON(EFD_CLOEXEC != O_CLOEXEC);
++	BUILD_BUG_ON(EFD_NONBLOCK != O_NONBLOCK);
++	BUILD_BUG_ON(EFD_SEMAPHORE != (1 << 0));
++
++	if (flags & ~EFD_FLAGS_SET)
++		return ERR_PTR(-EINVAL);
++
++	ctx = kmalloc_obj(*ctx);
++	if (!ctx)
++		return ERR_PTR(-ENOMEM);
++
++	kref_init(&ctx->kref);
++	init_waitqueue_head(&ctx->wqh);
++	ctx->count = count;
++	ctx->flags = flags;
++
++	file_flags = (flags & EFD_SHARED_FCNTL_FLAGS) | O_RDWR;
++	file = anon_inode_getfile_fmode("[eventfd]", &eventfd_fops, ctx,
++					file_flags, FMODE_NOWAIT);
++	if (IS_ERR(file)) {
++		kfree(ctx);
++		return file;
++	}
++	ctx->id = ida_alloc(&eventfd_ida, GFP_KERNEL);
++	return file;
++}
++#endif
++
+ static int do_eventfd(unsigned int count, int flags)
+ {
+ 	struct eventfd_ctx *ctx __free(kfree) = NULL;

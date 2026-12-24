@@ -1,0 +1,473 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:10:31 +0800
+Subject: [PATCH] wasm: proxy native poll, select and epoll waits
+
+Run waits against guest descriptors and merge runtime library
+readiness without holding the file table lock during sleep. Check
+select bits beyond the guest table and write remaining time back
+even on interruption. Leave signal masks to the native kernel.
+
+Create epoll files at the reserved application number. Use a common
+event layout for both native ABIs and preserve guest epoll semantics.
+---
+ arch/wasm/include/asm/native.h |   2 +
+ arch/wasm/kernel/native_user.c |  43 ++++-
+ arch/wasm/kernel/native_wait.h | 300 +++++++++++++++++++++++++++++++++
+ fs/eventpoll.c                 |  35 +++-
+ 4 files changed, 375 insertions(+), 5 deletions(-)
+ create mode 100644 arch/wasm/kernel/native_wait.h
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -15,6 +15,8 @@ bool uk_host_file_enabled(void);
+ bool uk_host_wide_ino(void);
+ s64 uk_host_file(struct uk_host_file_req *req);
+ 
++struct file;
++struct file *uk_native_epoll_file(int flags);
+ struct linux_binprm;
+ struct open_how;
+ bool uk_native_mount_enabled(void);
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -277,13 +277,47 @@ static int native_socket_nr(const struct ukn_request *req)
+ 	return -1;
+ }
+ 
++static int native_wait_nr(const struct ukn_request *req)
++{
++	u32 nr = req->nr;
++
++	if (req->arch == UKN_X86_64) {
++		switch (nr) {
++		case 7: /* poll */
++		case 271: return __NR_ppoll;
++		case 23: /* select */
++		case 270: return __NR_pselect6;
++		case 213: /* epoll_create */
++		case 291: return __NR_epoll_create1;
++		case 233: return __NR_epoll_ctl;
++		case 232: /* epoll_wait */
++		case 281: /* epoll_pwait */
++		case 441: return __NR_epoll_pwait2;
++		}
++	}
++	if (req->arch == UKN_AARCH64) {
++		if (nr == __NR_epoll_pwait)
++			return __NR_epoll_pwait2;
++		if (nr == __NR_pselect6 || nr == __NR_ppoll || nr == __NR_epoll_create1 ||
++		    nr == __NR_epoll_ctl || nr == __NR_epoll_pwait2)
++			return nr;
++	}
++	return -1;
++}
++
+ static bool native_cancellable(const struct ukn_request *req)
+ {
+ 	int nr = native_socket_nr(req);
+ 
+ 	if (nr == __NR_accept || nr == __NR_accept4)
+ 		return req->type == UKN_HOST_RESULT;
+-	return req->type == UKN_COPIED || (req->type == UKN_SYSCALL && nr == __NR_connect);
++	if (req->type == UKN_SYSCALL) {
++		if (nr == __NR_connect)
++			return true;
++		nr = native_wait_nr(req);
++		return nr == __NR_ppoll || nr == __NR_pselect6 || nr == __NR_epoll_pwait2;
++	}
++	return req->type == UKN_COPIED;
+ }
+ 
+ static int native_deliver(const struct ukn_request *req)
+@@ -1563,6 +1597,7 @@ static long native_copy_file_range(struct native_task *n, struct ukn_slot *slot,
+ }
+ 
+ #include "native_paths.h"
++#include "native_wait.h"
+ #ifdef CONFIG_NET
+ #include "native_socket.h"
+ #endif
+@@ -1586,6 +1621,12 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 			return native_socket_call(n, req, slot, resp, sock_nr);
+ 	}
+ #endif
++	if (n->runtime && nr < 0) {
++		int wait_nr = native_wait_nr(req);
++
++		if (wait_nr >= 0)
++			return native_wait_call(n, req, slot, resp, wait_nr);
++	}
+ 	if (n->runtime && native_is_mmap(req))
+ 		return native_mmap(n, req, resp, slot);
+ 	if (n->runtime && (nr < 0 || nr == __NR_newfstatat) &&
+diff --git a/arch/wasm/kernel/native_wait.h b/arch/wasm/kernel/native_wait.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/native_wait.h
+@@ -0,0 +1,300 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 unkernel contributors */
++#ifndef WASM_NATIVE_WAIT_H
++#define WASM_NATIVE_WAIT_H
++
++#include <linux/eventpoll.h>
++#include <linux/poll.h>
++
++/*
++ * Only the host sees the native signal mask. It translates signals to
++ * CANCEL_SYSCALL and normalizes all timeout formats to a relative timespec.
++ * When a runtime file is ready, sample guest descriptors without sleeping.
++ */
++static long native_wait_run(struct native_task *n, struct ukn_slot *slot, int nr,
++			    unsigned long a0, unsigned long a1, unsigned long a2,
++			    unsigned long a3, bool ready)
++{
++	struct __kernel_timespec __user *tsp = n->buffer + UKN_DATA_SIZE;
++	unsigned int timed = READ_ONCE(slot->wait.timed);
++	bool update = timed && nr != __NR_epoll_pwait2;
++	struct timespec64 duration = {}, start;
++	unsigned long timeout = 0;
++	long ret;
++
++	if (timed > 1)
++		return -EINVAL;
++	if (timed) {
++		duration.tv_sec = READ_ONCE(slot->wait.sec);
++		duration.tv_nsec = READ_ONCE(slot->wait.nsec);
++		if (!timespec64_valid(&duration))
++			return -EINVAL;
++	}
++	if (update)
++		ktime_get_ts64(&start);
++	if (timed || ready) {
++		struct timespec64 ts = ready ? (struct timespec64){} : duration;
++
++		if (put_timespec64(&ts, tsp))
++			return -EFAULT;
++		timeout = (unsigned long)tsp;
++	}
++	if (nr == __NR_ppoll)
++		a2 = timeout;
++	else if (nr == __NR_epoll_pwait2)
++		a3 = timeout;
++	ret = native_syscall6(n, nr, a0, a1, a2, a3, nr == __NR_pselect6 ? timeout : 0, 0);
++	if (ret == -ERESTARTNOHAND || ret == -ERESTARTSYS || ret == -ERESTART_RESTARTBLOCK)
++		ret = -EINTR;
++	if (update) {
++		struct timespec64 left;
++
++		if (get_timespec64(&left, tsp))
++			return -EFAULT;
++		/* A forced zero-time probe or a cancellation before syscall
++		 * entry bypasses the guest's ordinary remaining-time update.
++		 */
++		if (ready || (ret == -EINTR && timespec64_equal(&left, &duration))) {
++			struct timespec64 now;
++
++			ktime_get_ts64(&now);
++			left = timespec64_sub(duration, timespec64_sub(now, start));
++			if (left.tv_sec < 0)
++				left = (struct timespec64){};
++		}
++		slot->wait.sec = left.tv_sec;
++		slot->wait.nsec = left.tv_nsec;
++	}
++	return ret;
++}
++
++static long native_ppoll(struct native_task *n, struct ukn_slot *slot, struct ukn_response *resp)
++{
++	struct pollfd *fds = (void *)slot->data;
++	struct pollfd __user *guest = n->buffer;
++	unsigned int count = READ_ONCE(slot->args[1]);
++	unsigned int bytes, ready = 0, i;
++	bool mixed = false;
++	long ret;
++
++	BUILD_BUG_ON(sizeof(*fds) != 8);
++	if (count > UKN_DATA_SIZE / sizeof(*fds) || count > rlimit(RLIMIT_NOFILE))
++		return -EINVAL;
++	bytes = count * sizeof(*fds);
++	if (copy_to_user(guest, fds, bytes))
++		return -EFAULT;
++	/* Use negative fds for entries served entirely by the runtime.
++	 * The original numbers and event masks stay intact in the slot.
++	 */
++	if (!xa_empty(&n->runtime->flags)) {
++		for (i = 0; i < count; i++) {
++			int fd = fds[i].fd;
++
++			fds[i].revents = 0;
++			if (fd < 0 || !xa_load(&n->runtime->flags, fd))
++				continue;
++			mixed = true;
++			if (put_user(-1, &guest[i].fd))
++				return -EFAULT;
++			fds[i].revents = fds[i].events & mangle_poll(DEFAULT_POLLMASK);
++			ready += !!fds[i].revents;
++		}
++	}
++	ret = native_wait_run(n, slot, __NR_ppoll, (unsigned long)guest, count, 0, 0, ready);
++	if (ret < 0 && !(ready && ret == -EINTR))
++		return ret;
++	if (!mixed) {
++		if (copy_from_user(fds, guest, bytes))
++			return -EFAULT;
++	} else if (ret > 0) {
++		for (i = 0; i < count; i++)
++			if (!fds[i].revents && get_user(fds[i].revents, &guest[i].revents))
++				return -EFAULT;
++	}
++	resp->len = bytes;
++	return ready + max(ret, 0L);
++}
++
++#define NATIVE_SELECT_MAX 65536
++
++static long native_pselect(struct native_task *n, struct ukn_slot *slot, struct ukn_response *resp)
++{
++	int count = READ_ONCE(slot->args[0]);
++	unsigned long *sets = (void *)slot->data;
++	unsigned long *runtime, ptrs[3] = {};
++	unsigned int words, bytes, i, k, ready = 0;
++	long ret;
++
++	BUILD_BUG_ON(BITS_TO_LONGS(NATIVE_SELECT_MAX) * 6 * sizeof(long) > UKN_DATA_SIZE);
++	if (count < 0 || count > NATIVE_SELECT_MAX)
++		return -EINVAL;
++	words = BITS_TO_LONGS(count);
++	bytes = words * sizeof(long);
++	/* Keep the read/write masks for regular runtime files immediately
++	 * after the three wire sets. Only the wire sets go back to the host.
++	 */
++	runtime = sets + 3 * words;
++	memset(runtime, 0, 2 * bytes);
++	for (k = 0; k < 3; k++) {
++		if (READ_ONCE(slot->args[k + 1]))
++			ptrs[k] = (unsigned long)n->buffer + k * bytes;
++		else
++			memset(sets + k * words, 0, bytes);
++		if (words)
++			sets[(k + 1) * words - 1] &= BITMAP_LAST_WORD_MASK(count);
++	}
++
++	for (i = 0; i < words; i++) {
++		unsigned long mask = sets[i] | sets[i + words] | sets[i + 2 * words];
++		unsigned long regular = 0, bit;
++
++		/* core_sys_select clamps n to the current guest table size.
++		 * Validate even the high bits it would otherwise skip.
++		 */
++		for_each_set_bit(bit, &mask, BITS_PER_LONG) {
++			unsigned int fd = i * BITS_PER_LONG + bit;
++
++			if (xa_load(&n->runtime->flags, fd))
++				regular |= BIT(bit);
++			else if (!native_fd_valid(fd, __NR_close))
++				return -EBADF;
++		}
++		for (k = 0; k < 3; k++) {
++			unsigned int pos = i + k * words;
++
++			if (k < 2) {
++				runtime[pos] = sets[pos] & regular;
++				ready += hweight_long(runtime[pos]);
++			}
++			sets[pos] &= ~regular;
++		}
++	}
++	if (copy_to_user(n->buffer, sets, 3 * bytes))
++		return -EFAULT;
++	ret = native_wait_run(n, slot, __NR_pselect6, count, ptrs[0], ptrs[1], ptrs[2], ready);
++	if (ret < 0 && !(ready && ret == -EINTR))
++		return ret;
++	if (ret > 0) {
++		if (copy_from_user(sets, n->buffer, 3 * bytes))
++			return -EFAULT;
++	} else {
++		memset(sets, 0, 3 * bytes);
++	}
++	for (i = 0; ready && i < 2 * words; i++)
++		sets[i] |= runtime[i];
++	resp->len = 3 * bytes;
++	return ready + max(ret, 0L);
++}
++
++#ifdef CONFIG_EPOLL
++static long native_epoll_create(struct native_task *n, struct ukn_request *req,
++				struct ukn_slot *slot)
++{
++	int flags = READ_ONCE(slot->args[0]);
++	struct file *file;
++	long fd, ret;
++
++	if (req->arch == UKN_X86_64 && req->nr == 213) {
++		if (flags <= 0)
++			return -EINVAL;
++		flags = 0;
++	}
++	if (flags & ~EPOLL_CLOEXEC)
++		return -EINVAL;
++	guard(mutex)(&n->runtime->lock);
++	fd = native_fd_report(n, req, UKN_INSTALL_FD);
++	if (fd < 0)
++		return fd;
++	if (fd > INT_MAX)
++		return -EOVERFLOW;
++	ret = uk_native_reserve_fd(fd, flags);
++	if (ret < 0)
++		return ret;
++	file = uk_native_epoll_file(flags);
++	if (IS_ERR(file)) {
++		put_unused_fd(fd);
++		return PTR_ERR(file);
++	}
++	fd_install(fd, file);
++	return fd;
++}
++
++static long native_epoll_ctl(struct native_task *n, struct ukn_slot *slot)
++{
++	int epfd = READ_ONCE(slot->args[0]);
++	int op = READ_ONCE(slot->args[1]);
++	int fd = READ_ONCE(slot->args[2]);
++	struct epoll_event event = {};
++
++	/* Runtime library files are regular files without a poll method. */
++	if (xa_load(&n->runtime->flags, fd)) {
++		if (xa_load(&n->runtime->flags, epfd))
++			return -EPERM;
++		CLASS(fd, ep)(epfd);
++		return fd_empty(ep) ? -EBADF : -EPERM;
++	}
++	if (xa_load(&n->runtime->flags, epfd)) {
++		CLASS(fd, target)(fd);
++
++		if (fd_empty(target))
++			return -EBADF;
++		return file_can_poll(fd_file(target)) ? -EINVAL : -EPERM;
++	}
++	if (ep_op_has_event(op))
++		memcpy(&event, slot->data, sizeof(event));
++	return do_epoll_ctl(epfd, op, fd, &event, false);
++}
++
++static long native_epoll_wait(struct native_task *n, struct ukn_slot *slot,
++			      struct ukn_response *resp)
++{
++	unsigned int epfd = READ_ONCE(slot->args[0]);
++	int count = READ_ONCE(slot->args[2]);
++	int stride = n->arch == UKN_X86_64 ? 12 : 16;
++	long ret;
++
++	BUILD_BUG_ON(sizeof(struct epoll_event) != sizeof(struct ukn_epoll_event));
++	BUILD_BUG_ON(offsetof(struct epoll_event, data) != offsetof(struct ukn_epoll_event, data));
++	if (count <= 0 || count > INT_MAX / stride)
++		return -EINVAL;
++	if (xa_load(&n->runtime->flags, epfd))
++		return -EINVAL;
++	count = min_t(int, count, UKN_DATA_SIZE / sizeof(struct epoll_event));
++	/* epoll_put_uevent leaves the arm64 alignment gap untouched. */
++	if (clear_user(n->buffer, count * sizeof(struct epoll_event)))
++		return -EFAULT;
++	ret = native_wait_run(n, slot, __NR_epoll_pwait2, epfd, (unsigned long)n->buffer,
++			      count, 0, false);
++	if (ret > 0) {
++		size_t bytes = ret * sizeof(struct epoll_event);
++
++		if (ret > count || copy_from_user(slot->data, n->buffer, bytes))
++			return -EFAULT;
++		resp->len = bytes;
++	}
++	return ret;
++}
++#endif
++
++static long native_wait_call(struct native_task *n, struct ukn_request *req,
++			     struct ukn_slot *slot, struct ukn_response *resp, int nr)
++{
++	if (req->result < 0)
++		return req->result;
++	switch (nr) {
++	case __NR_ppoll:
++		return native_ppoll(n, slot, resp);
++	case __NR_pselect6:
++		return native_pselect(n, slot, resp);
++#ifdef CONFIG_EPOLL
++	case __NR_epoll_create1:
++		return native_epoll_create(n, req, slot);
++	case __NR_epoll_ctl:
++		return native_epoll_ctl(n, slot);
++	case __NR_epoll_pwait2:
++		return native_epoll_wait(n, slot, resp);
++#endif
++	}
++	return -EOPNOTSUPP;
++}
++#endif
+diff --git a/fs/eventpoll.c b/fs/eventpoll.c
+--- a/fs/eventpoll.c
++++ b/fs/eventpoll.c
+@@ -32,6 +32,9 @@
+ #include <linux/uaccess.h>
+ #include <asm/io.h>
+ #include <asm/mman.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include <linux/atomic.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+@@ -2488,6 +2491,33 @@ static void clear_tfile_check_list(struct ep_ctl_ctx *ctx)
+ 	rcu_read_unlock();
+ }
+ 
++static struct file *ep_create_file(struct eventpoll *ep, int flags)
++{
++	struct file *file = anon_inode_getfile("[eventpoll]", &eventpoll_fops, ep,
++					       O_RDWR | (flags & O_CLOEXEC));
++
++	if (!IS_ERR(file))
++		ep->file = file;
++	return file;
++}
++
++#ifdef CONFIG_KW_NATIVE
++/* The native host and guest have already reserved the same number. */
++struct file *uk_native_epoll_file(int flags)
++{
++	struct eventpoll *ep;
++	struct file *file;
++	int err = ep_alloc(&ep);
++
++	if (err)
++		return ERR_PTR(err);
++	file = ep_create_file(ep, flags);
++	if (IS_ERR(file))
++		ep_clear_and_put(ep);
++	return file;
++}
++#endif
++
+ /*
+  * Open an eventpoll file descriptor.
+  */
+@@ -2511,14 +2541,11 @@ static int do_epoll_create(int flags)
+ 	 * Creates all the items needed to setup an eventpoll file. That is,
+ 	 * a file structure and a free file descriptor.
+ 	 */
+-	FD_PREPARE(fdf, O_RDWR | (flags & O_CLOEXEC),
+-		   anon_inode_getfile("[eventpoll]", &eventpoll_fops, ep,
+-				      O_RDWR | (flags & O_CLOEXEC)));
++	FD_PREPARE(fdf, O_RDWR | (flags & O_CLOEXEC), ep_create_file(ep, flags));
+ 	if (fdf.err) {
+ 		ep_clear_and_put(ep);
+ 		return fdf.err;
+ 	}
+-	ep->file = fd_prepare_file(fdf);
+ 	return fd_publish(fdf);
+ }
+ 

@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 15:58:18 +0800
+Subject: [PATCH] wasm: report emulated child exits to native parents
+
+Prepare a host wait helper before a native child commits a guest
+ELF. Publish the guest signal target before a vfork parent can wake
+and keep the old image intact if the helper fails to start. Release
+the temporary mappings in the shared mm even with a fatal signal
+pending.
+
+Pin the guest TGID and the native family for the lifetime of the
+wait. Forward signals only to confirmed members of the same family.
+Complete the original request with the final group status even across
+further execs, and stop the guest group if its waiter is lost.
+---
+ arch/wasm/include/asm/native.h   |   2 +
+ arch/wasm/kernel/native_reexec.h | 145 +++++++++++++++++++++++++++++--
+ arch/wasm/kernel/native_user.c   |  75 +++++++++++++---
+ arch/wasm/kernel/process.c       |   6 ++
+ fs/exec.c                        |   6 ++
+ kernel/exit.c                    |   4 +
+ 6 files changed, 217 insertions(+), 21 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -29,6 +29,8 @@ struct open_how;
+ bool uk_native_mount_enabled(void);
+ bool uk_native_exec_blocked(const struct linux_binprm *bprm);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
++int uk_native_prepare_emulation(struct linux_binprm *bprm);
++void uk_native_wait_exit(void);
+ void uk_native_exit(void);
+ int uk_native_reserve_fd(unsigned int fd, unsigned int flags);
+ struct file *uk_native_take_fd(unsigned int fd, unsigned int flags);
+diff --git a/arch/wasm/kernel/native_reexec.h b/arch/wasm/kernel/native_reexec.h
+--- a/arch/wasm/kernel/native_reexec.h
++++ b/arch/wasm/kernel/native_reexec.h
+@@ -139,9 +139,9 @@ static int native_exec_vector(struct native_reexec *ctx, struct ukn_exec_input *
+ 	return off == bytes ? 0 : -EINVAL;
+ }
+ 
+-/* Native children still have a host wait relationship. Their host
+- * death cannot substitute for a guest exit status. Runtime descriptors
+- * have no guest file to inherit, except those exec will close anyway.
++/* Runtime descriptors have no guest file to inherit. A new native
++ * binding on a returning guest task can have an older waiter, but
++ * cannot retire while its own host children still depend on it.
+  */
+ static bool native_can_emulate(struct native_task *n)
+ {
+@@ -149,15 +149,146 @@ static bool native_can_emulate(struct native_task *n)
+ 	unsigned long fd;
+ 	void *entry;
+ 
+-	if (!n->initial || test_thread_flag(TIF_KW_CHILD) ||
+-	    refcount_read(&rt->family->refs) != 1)
+-		return false;
++	if (n->initial) {
++		if (refcount_read(&rt->family->refs) != 1)
++			return false;
++	} else {
++		guard(read_lock)(&tasklist_lock);
++		if (!test_thread_flag(TIF_KW_CHILD) || !list_empty(&current->children))
++			return false;
++	}
+ 	xa_for_each(&rt->flags, fd, entry)
+ 		if (!(xa_to_value(entry) & O_CLOEXEC))
+ 			return false;
+ 	return true;
+ }
+ 
++static void native_waiter_put(struct native_waiter *waiter)
++{
++	put_pid(waiter->tgid);
++	native_runtime_put(waiter->runtime);
++}
++
++/* Called with credentials checked and before begin_new_exec commits.
++ * Executing the host waiter wakes a vfork parent, which can immediately
++ * signal the child. Publish the signal target before requesting that exec.
++ */
++int uk_native_prepare_emulation(struct linux_binprm *bprm)
++{
++	struct native_task *n;
++	struct native_waiter saved;
++	struct ukn_request *req;
++	long ret;
++
++	if (!test_thread_flag(TIF_KW_NATIVE))
++		return 0;
++	n = native_current();
++	if (!n || !n->exec)
++		return -EOPNOTSUPP;
++	if (n->initial || n->exec->committed)
++		return 0;
++	req = n->exec->request;
++	scoped_guard(spinlock, &native_lock) {
++		if (!n->task || n->waiter.tgid)
++			return -EIO;
++		n->waiter.tgid = get_pid(task_tgid(current));
++		n->waiter.runtime = n->runtime;
++		refcount_inc(&n->runtime->refs);
++	}
++
++	ret = native_continue(n, req, UKN_EXEC_WAITER, 0);
++	if (!ret && req->type == UKN_EMU_WAIT && req->id && !req->result) {
++		bprm->point_of_no_return = true;
++		scoped_guard(spinlock, &native_lock)
++			n->waiter.id = req->id;
++		/* A vfork parent may keep using this mm after exec_mmap. */
++		native_unmap(n);
++		n->buffer = NULL;
++		n->guard = NULL;
++		return 0;
++	}
++
++	/* On a failed host exec the old task is still running. Preserve
++	 * its binding, mappings, signal state and descriptor table.
++	 */
++	scoped_guard(spinlock, &native_lock) {
++		saved = n->waiter;
++		n->waiter = (struct native_waiter){};
++	}
++	native_waiter_put(&saved);
++	if (ret)
++		return ret;
++	return req->type == UKN_HOST_RESULT && req->result < 0 ? req->result : -EPROTO;
++}
++
++/* A new native binding can take over the same guest task after an
++ * intervening emulated image. Only the final group exit completes the
++ * original parent's wait. Retire the request before the host can exit.
++ */
++void uk_native_wait_exit(void)
++{
++	struct signal_struct *signal = current->signal;
++	struct native_waiter waiter = {};
++	struct ukn_response resp = { .action = UKN_RETURN };
++	struct native_task *n;
++	u64 task = 0;
++
++	if (!mount_exec)
++		return;
++	scoped_guard(spinlock, &native_lock) {
++		for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++			if (!n->waiter.id || n->waiter.tgid != task_tgid(current))
++				continue;
++			waiter = n->waiter;
++			n->waiter = (struct native_waiter){};
++			task = n->task;
++			break;
++		}
++	}
++	if (!waiter.id)
++		return;
++	resp.id = waiter.id;
++	resp.result = (signal->flags & SIGNAL_GROUP_EXIT ?
++		       signal->group_exit_code : current->exit_code) & 0xffff;
++	if (task && uk_native_host(UK_YIELD_NATIVE_SEND,
++				   uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0))
++		uk_native_host(UK_YIELD_NATIVE_KILL, task, 0, 0);
++	native_waiter_put(&waiter);
++}
++
++/* Resolve a stable host task only within this native family, then apply
++ * Linux process-directed signal permission checks in the guest.
++ */
++static long native_waiter_kill(struct native_task *sender, struct ukn_request *req,
++			       struct ukn_slot *slot)
++{
++	int sig = READ_ONCE(slot->args[1]);
++	struct native_task *n;
++	struct pid *pid = NULL;
++	int ret;
++
++	if (req->result < 0)
++		return req->result;
++	if (!sender->runtime || !req->result)
++		return -ESRCH;
++	if (!valid_signal(sig))
++		return -EINVAL;
++	scoped_guard(spinlock, &native_lock) {
++		for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++			if (n->task != req->result || !n->waiter.tgid ||
++			    n->waiter.runtime->family != sender->runtime->family)
++				continue;
++			pid = get_pid(n->waiter.tgid);
++			break;
++		}
++	}
++	if (!pid)
++		return -ESRCH;
++	ret = kill_pid(pid, sig, 0);
++	put_pid(pid);
++	return ret;
++}
++
+ /* begin_new_exec has already reset caught handlers and made sighand
+  * private. Apply the host's current ignore set before unblocking signals.
+  */
+@@ -232,7 +363,7 @@ static long native_reexec_call(struct native_task *n, struct ukn_request *req,
+ 	n->exec = NULL;
+ out:
+ 	if (ctx.map)
+-		vm_munmap(ctx.map, ctx.length);
++		native_buffer_unmap(ctx.map, ctx.length);
+ 	return ret;
+ }
+ #endif
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -92,6 +92,15 @@ static struct native_runtime *native_runtime_alloc(struct native_family *family)
+ 	return rt;
+ }
+ 
++/* A host child waiting for a guest thread group has no syscall owner.
++ * The pinned TGID, unlike a thread or an mm, survives subsequent execs.
++ */
++struct native_waiter {
++	struct pid *tgid;
++	struct native_runtime *runtime;
++	u64 id;
++};
++
+ struct native_reexec {
+ 	struct ukn_request *request;
+ 	struct mm_struct *old_mm;
+@@ -110,6 +119,7 @@ struct native_task {
+ 	struct native_runtime *runtime;
+ 	struct native_rights *rights;
+ 	struct native_reexec *exec;
++	struct native_waiter waiter;
+ 	u64 stage_id;
+ 	struct native_task *creator;	/* until CREATE_TASK or failure */
+ 	int created_tid;
+@@ -175,7 +185,7 @@ static struct native_task *native_claim(struct native_task *creator)
+ 	if (offline)
+ 		return ERR_PTR(-EIO);
+ 	for (n = tasks; n < tasks + slots; n++) {
+-		if (n->owner || n->task)
++		if (n->owner || n->task || n->waiter.tgid)
+ 			continue;
+ 		n->owner = current;
+ 		n->initial = !creator;
+@@ -217,7 +227,8 @@ static void native_detach(struct native_task *n, struct ukn_response *final)
+ 	n->pending = false;
+ 	n->in_call = false;
+ 	n->buffer = NULL;
+-	kill = n->task;
++	/* A waiter receives its reply at group exit, not on image change. */
++	kill = n->waiter.id ? 0 : n->task;
+ 	spin_unlock(&native_lock);
+ 	/* Keep the slot reserved until EXIT. The host can consume this
+ 	 * last reply and exit immediately, without signaling a new image.
+@@ -233,17 +244,28 @@ static void native_release(struct native_task *n)
+ 	native_detach(n, NULL);
+ }
+ 
++/* A fatal signal during vfork must not leave the child's temporary
++ * buffers mapped in the parent. These anonymous guest-only mappings
++ * cannot be registered with userfaultfd.
++ */
++static void native_buffer_unmap(unsigned long start, size_t length)
++{
++	mmap_write_lock(current->mm);
++	do_munmap(current->mm, start, length, NULL);
++	mmap_write_unlock(current->mm);
++}
++
+ static void native_unmap(struct native_task *n)
+ {
+ 	/* A fatal exec error can reach do_exit in the new address space. */
+ 	if (n->exec && current->mm != n->exec->old_mm)
+ 		return;
+ 	if (n->exec && n->exec->map) {
+-		vm_munmap(n->exec->map, n->exec->length);
++		native_buffer_unmap(n->exec->map, n->exec->length);
+ 		n->exec->map = 0;
+ 	}
+-	vm_munmap((unsigned long)n->guard, PAGE_SIZE);
+-	vm_munmap((unsigned long)n->buffer, NATIVE_MAP_SIZE);
++	native_buffer_unmap((unsigned long)n->guard, PAGE_SIZE);
++	native_buffer_unmap((unsigned long)n->buffer, NATIVE_MAP_SIZE);
+ }
+ 
+ /* Also runs on a fatal guest signal during syscall entry/exit. */
+@@ -460,6 +482,22 @@ static int native_deliver(const struct ukn_request *req)
+ 	return 0;
+ }
+ 
++/* A lost host waiter can no longer carry the guest exit status. Stop
++ * the corresponding guest group without holding the slot lock.
++ */
++static void native_waiter_lost(struct native_task *n)
++{
++	struct pid *pid;
++
++	scoped_guard(spinlock, &native_lock) {
++		if (n->task || !n->waiter.tgid)
++			return;
++		pid = get_pid(n->waiter.tgid);
++	}
++	kill_pid(pid, SIGKILL, 1);
++	put_pid(pid);
++}
++
+ /* Drain every slot, including EXIT while its owner sleeps in read(2). */
+ static void native_receive(struct work_struct *work)
+ {
+@@ -474,12 +512,17 @@ static void native_receive(struct work_struct *work)
+ 			return;
+ 		if (ret || native_deliver(&req))
+ 			break;
++		if (req.type == UKN_EXIT)
++			native_waiter_lost(&tasks[req.offset / UKN_SLOT_SIZE]);
++	}
++	scoped_guard(spinlock, &native_lock) {
++		offline = true;
++		for (n = tasks; n < tasks + UKN_SLOTS; n++)
++			if (n->task || (n->owner && n->start_error == -EINPROGRESS))
++				native_finish(n, 125 << 8);
+ 	}
+-	guard(spinlock)(&native_lock);
+-	offline = true;
+ 	for (n = tasks; n < tasks + UKN_SLOTS; n++)
+-		if (n->task || (n->owner && n->start_error == -EINPROGRESS))
+-			native_finish(n, 125 << 8);
++		native_waiter_lost(n);
+ }
+ 
+ static DECLARE_WORK(receive_work, native_receive);
+@@ -519,7 +562,7 @@ static int native_buffers(struct native_task *n)
+ 		return addr;
+ 	guard = native_buffer_map(PAGE_SIZE, PROT_NONE);
+ 	if (IS_ERR_VALUE(guard)) {
+-		vm_munmap(addr, NATIVE_MAP_SIZE);
++		native_buffer_unmap(addr, NATIVE_MAP_SIZE);
+ 		return guard;
+ 	}
+ 	WRITE_ONCE(n->buffer, (void __user *)addr);
+@@ -879,9 +922,9 @@ static int native_stats_show(struct seq_file *seq, void *unused)
+ 	spin_lock(&native_lock);
+ 	for (n = tasks; n < tasks + UKN_SLOTS; n++) {
+ 		active += n->owner && (!n->creator || n->owner != n->creator->owner);
+-		slots += n->owner || n->task;
++		slots += n->owner || n->task || n->waiter.tgid;
+ 		buffers += !!READ_ONCE(n->buffer);
+-		pending += n->pending || n->in_call;
++		pending += n->pending || n->in_call || n->waiter.id;
+ 	}
+ 	spin_unlock(&native_lock);
+ 	seq_printf(seq, "tasks %u\nslots %u\nbuffers %u\npending %u\n",
+@@ -1036,6 +1079,7 @@ static int native_nr(u32 arch, u32 nr)
+ 		case 57: return __NR_clone; /* fork */
+ 		case 58: return __NR_clone; /* vfork */
+ 		case 59: return __NR_execve;
++		case 62: return __NR_kill;
+ 		case 72: return __NR_fcntl;
+ 		case 74: return __NR_fsync;
+ 		case 75: return __NR_fdatasync;
+@@ -1069,7 +1113,7 @@ static int native_nr(u32 arch, u32 nr)
+ 	     nr == __NR_fsync || nr == __NR_fdatasync || nr == __NR_ftruncate ||
+ 	     nr == __NR_fstat || nr == __NR_newfstatat ||
+ 	     nr == __NR_ioctl || nr == __NR_fcntl || nr == __NR_openat ||
+-	     nr == __NR_execve || nr == __NR_execveat ||
++	     nr == __NR_execve || nr == __NR_execveat || nr == __NR_kill ||
+ 	     nr == __NR_clone || nr == __NR_clone3))
+ 		return nr;
+ 	return -ENOSYS;
+@@ -1098,6 +1142,8 @@ static long native_continue(struct native_task *n, struct ukn_request *req, u32
+ 	ret = native_wait_request(n, req, true);
+ 	if (ret)
+ 		return ret;
++	if (action == UKN_EXEC_WAITER && req->type == UKN_EMU_WAIT)
++		expected = UKN_EMU_WAIT;
+ 	if (req->type != expected || req->nr != nr)
+ 		return -EPROTO;
+ 	return 0;
+@@ -1208,7 +1254,6 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 
+ 	/* Leave the task in TASK_NEW until CREATE_TASK publishes the binding. */
+ 	set_tsk_thread_flag(p, TIF_KW_NATIVE);
+-	clear_tsk_thread_flag(p, TIF_KW_CHILD);
+ 	spin_lock(&native_lock);
+ 	child->owner = p;
+ 	child->streams = n->streams;
+@@ -2059,6 +2104,8 @@ static long native_call(struct native_task *n, struct ukn_request *req,
+ 		return result;
+ 	if (nr < 0)
+ 		return nr;
++	if (nr == __NR_kill)
++		return native_waiter_kill(n, req, slot);
+ 	if (nr == __NR_clone || nr == __NR_clone3)
+ 		return native_clone(n, req);
+ 	if (nr == __NR_execve || nr == __NR_execveat)
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -28,6 +28,7 @@
+ #include <asm/park.h>
+ #ifdef CONFIG_KW_NATIVE
+ #include <asm/native.h>
++#include "native_user.h"
+ #endif
+ #include <asm/wasm.h>
+ 
+@@ -451,6 +452,11 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	struct pt_regs *childregs = task_pt_regs(p);
+ 
+ 	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
++#ifdef CONFIG_KW_NATIVE
++	/* A guest child of an emulated waiter has its own wait relationship. */
++	if (!(args->flags & CLONE_THREAD))
++		clear_tsk_thread_flag(p, TIF_KW_CHILD);
++#endif
+ 
+ 	if (unlikely(args->fn)) {
+ 		/* Kernel thread (or user worker). */
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1164,6 +1164,12 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	if (retval)
+ 		return retval;
+ 
++#ifdef CONFIG_KW_NATIVE
++	retval = uk_native_prepare_emulation(bprm);
++	if (retval)
++		return retval;
++#endif
++
+ 	/*
+ 	 * This tracepoint marks the point before flushing the old exec where
+ 	 * the current task is still unchanged, but errors are fatal (point of
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -994,6 +994,10 @@ void __noreturn do_exit(long code)
+ 	exit_fs(tsk);
+ 	exit_nsproxy_namespaces(tsk);
+ 	exit_task_work(tsk);
++#ifdef CONFIG_KW_NATIVE
++	if (group_dead)
++		uk_native_wait_exit();
++#endif
+ 	exit_thread(tsk);
+ 
+ 	sched_autogroup_exit_task(tsk);

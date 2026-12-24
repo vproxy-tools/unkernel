@@ -1,0 +1,972 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 12:40:27 +0800
+Subject: [PATCH] wasm: execute native ELF files from kwfilefs exports
+
+Use the export policy on the final file, including a script interpreter
+or a pinned descriptor. Pass the rewritten argument strings and the
+file token to the runtime. Wait for host exec before replacing the
+guest mm and closing CLOEXEC descriptors.
+
+Give each single-threaded application its own request slot, user
+buffers and exit status. Route events by slot and binding identity,
+and keep the slot reserved until both sides have exited.
+---
+ arch/wasm/include/asm/native.h |   5 +
+ arch/wasm/kernel/native.c      |   4 +-
+ arch/wasm/kernel/native_user.c | 483 ++++++++++++++++++++++++++-------
+ arch/wasm/kernel/native_user.h |   2 +-
+ arch/wasm/kernel/traps.c       |   8 +-
+ fs/exec.c                      |  16 ++
+ fs/kwfile.c                    |  71 ++++-
+ fs/kwfile.h                    |   1 +
+ kernel/exit.c                  |   6 +
+ 9 files changed, 479 insertions(+), 117 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -15,6 +15,11 @@ bool uk_host_file_enabled(void);
+ bool uk_host_wide_ino(void);
+ s64 uk_host_file(struct uk_host_file_req *req);
+ 
++struct linux_binprm;
++bool uk_native_mount_enabled(void);
++int uk_native_exec(struct linux_binprm *bprm, u64 token);
++void uk_native_exit(void);
++
+ struct task_struct;
+ struct uk_yield_req;
+ struct uk_host_socket_req;
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -40,7 +40,7 @@ static const struct {
+ #else
+ 		UK_ARCH_X86_64,
+ #endif
+-		UK_IMG_FLAG_NATIVE | UK_IMG_FLAG_HOST_FILE |
++		UK_IMG_FLAG_NATIVE | UK_IMG_FLAG_NATIVE_MOUNT | UK_IMG_FLAG_HOST_FILE |
+ 		(IS_ENABLED(CONFIG_INET) ? UK_IMG_FLAG_HOST_SOCKET : 0) |
+ 		(IS_ENABLED(CONFIG_SMP) ? UK_IMG_FLAG_SMP : 0) |
+ 		(IS_ENABLED(CONFIG_PAGE_REPORTING) ? UK_IMG_FLAG_PAGE_REPORTING : 0) |
+@@ -354,7 +354,7 @@ void __init wasm_load_initrd(void)
+ void __init uk_native_reserve(void)
+ {
+ 	if (boot.flags & UK_BOOT_FLAG_NATIVE)
+-		uk_native_reserve_pool();
++		uk_native_reserve_pool(boot.flags & UK_BOOT_FLAG_NATIVE_MOUNT);
+ }
+ 
+ void __init setup_boot_rng(void)
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -1,21 +1,22 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ // Copyright (C) 2026 unkernel contributors
+ /*
+- * One native program per boot. Its guest launcher donates its task, including
+- * the address space and open file descriptions, at the return from write(2).
+- * Host addresses are opaque. Only the host can dereference the original args.
++ * A native program keeps the guest task which called exec. Host addresses
++ * are opaque. Only the host can dereference the original syscall arguments.
+  */
++#include <linux/binfmts.h>
++#include <linux/elf.h>
+ #include <linux/fdtable.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq-entry-common.h>
+-#include <linux/kfifo.h>
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+-#include <linux/pid_namespace.h>
+ #include <linux/proc_fs.h>
++#include <linux/ptrace.h>
+ #include <linux/sched/signal.h>
++#include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+@@ -25,16 +26,29 @@
+ #include <uk_runtime_abi.h>
+ #include "native_user.h"
+ 
+-static DECLARE_WAIT_QUEUE_HEAD(native_wait);
++/*
++ * One binding per single-threaded application. The two sides can exit in
++ * either order. Do not recycle the slot until both have released it.
++ */
++struct native_task {
++	struct task_struct *owner;
++	u64 task;
++	u32 arch, streams;
++	struct completion started;
++	int start_error, exit_status;
++	wait_queue_head_t wait;
++	struct ukn_request request;
++	bool pending;
++	void __user *buffer, *guard;
++};
++
++static struct native_task tasks[UKN_SLOTS];
++static DEFINE_SPINLOCK(native_lock);
+ static unsigned long pool_gpa __ro_after_init;
+-static atomic_t launcher_pid = ATOMIC_INIT(0);
+-static int exit_status = -1;
+-/* Single producer, single consumer: EXEC plus at most one synchronous RPC. */
+-static DEFINE_KFIFO(requests, struct ukn_request, 2);
+-static void __user *user_buffer, *inaccessible;
+-static u32 streams;
+-
+-void __init uk_native_reserve_pool(void)
++static bool mount_exec __ro_after_init;
++static bool offline;
++
++void __init uk_native_reserve_pool(bool mounted)
+ {
+ 	unsigned long base = memory_end - UKN_POOL_SIZE;
+ 
+@@ -45,49 +59,143 @@ void __init uk_native_reserve_pool(void)
+ 	    memblock_reserve(base, UKN_POOL_SIZE))
+ 		panic("Cannot reserve native argument pool");
+ 	pool_gpa = base;
++	mount_exec = mounted;
+ }
+ 
+-/*
+- * IRQs may coalesce. Drain in task context even while the application task
+- * sleeps in read(2). EXIT must be able to break that wait independently.
+- */
++bool uk_native_mount_enabled(void)
++{
++	return mount_exec;
++}
++
++static struct native_task *native_claim(void)
++{
++	struct native_task *n;
++
++	guard(spinlock)(&native_lock);
++	if (offline)
++		return ERR_PTR(-EIO);
++	for (n = tasks; n < tasks + (mount_exec ? UKN_SLOTS : 1); n++) {
++		if (n->owner || n->task)
++			continue;
++		n->owner = current;
++		n->exit_status = -1;
++		n->start_error = -EINPROGRESS;
++		n->pending = false;
++		reinit_completion(&n->started);
++		return n;
++	}
++	return ERR_PTR(-EAGAIN);
++}
++
++static struct native_task *native_current(void)
++{
++	struct native_task *n;
++
++	guard(spinlock)(&native_lock);
++	for (n = tasks; n < tasks + UKN_SLOTS; n++)
++		if (n->owner == current)
++			return n;
++	return NULL;
++}
++
++static void native_release(struct native_task *n)
++{
++	u64 kill;
++
++	spin_lock(&native_lock);
++	n->owner = NULL;
++	kill = n->task;
++	spin_unlock(&native_lock);
++	if (kill)
++		uk_native_host(UK_YIELD_NATIVE_KILL, kill, 0, 0);
++}
++
++/* Also runs on a fatal guest signal during syscall entry/exit. */
++void uk_native_exit(void)
++{
++	struct native_task *n;
++
++	if (!test_thread_flag(TIF_KW_NATIVE))
++		return;
++	n = native_current();
++	if (!WARN_ON_ONCE(!n))
++		native_release(n);
++}
++
++static void native_finish(struct native_task *n, int status)
++{
++	n->task = 0;
++	WRITE_ONCE(n->exit_status, status);
++	if (!n->owner)
++		return;
++	if (n->start_error == -EINPROGRESS) {
++		n->start_error = -EIO;
++		complete(&n->started);
++	}
++	if (test_tsk_thread_flag(n->owner, TIF_KW_NATIVE))
++		set_notify_signal(n->owner);
++	wake_up_interruptible(&n->wait);
++}
++
++static int native_deliver(const struct ukn_request *req)
++{
++	struct native_task *n;
++
++	if (req->reserved || req->offset >= UKN_POOL_SIZE || req->offset % UKN_SLOT_SIZE)
++		return -EIO;
++	n = &tasks[req->offset / UKN_SLOT_SIZE];
++	guard(spinlock)(&native_lock);
++	if (req->type == UKN_EXEC || req->type == UKN_LAUNCH_FAILED) {
++		if (!n->owner || n->start_error != -EINPROGRESS)
++			return -EIO;
++		if (req->type == UKN_EXEC) {
++			if (!req->task)
++				return -EIO;
++			n->task = req->task;
++			n->arch = req->arch;
++			n->start_error = 0;
++		} else {
++			n->start_error = req->result < 0 && req->result >= -MAX_ERRNO ?
++					 req->result : -EIO;
++		}
++		complete(&n->started);
++		return 0;
++	}
++	if (!req->task || req->task != n->task || req->arch != n->arch)
++		return -EIO;
++	if (req->type == UKN_EXIT) {
++		native_finish(n, req->result & 0xffff);
++	} else if (n->owner) {
++		/* A host thread blocks until its one outstanding RPC completes. */
++		if (n->pending)
++			return -EIO;
++		n->request = *req;
++		WRITE_ONCE(n->pending, true);
++		wake_up_interruptible(&n->wait);
++	}
++	return 0;
++}
++
++/* Drain every slot, including EXIT while its owner sleeps in read(2). */
+ static void native_receive(struct work_struct *work)
+ {
+-	static u64 task;
+-	static u32 arch;
+ 	struct ukn_request req = { };
+ 	u32 gpa = uk_ptr_to_gpa(&req, sizeof(req));
+-	struct task_struct *p;
+-	int status = 125 << 8;
++	struct native_task *n;
+ 
+-	if (READ_ONCE(exit_status) >= 0)
+-		return;
+ 	for (;;) {
+ 		long ret = uk_native_host(UK_YIELD_NATIVE_RECV, gpa, 0, 0);
+ 
+ 		if (ret == -EAGAIN)
+ 			return;
+-		if (ret || req.reserved || !req.task ||
+-		    (task && (req.task != task || req.arch != arch)))
+-			break;
+-		task = req.task;
+-		arch = req.arch;
+-		if (req.type == UKN_EXIT) {
+-			status = req.result & 0xffff;
++		if (ret || native_deliver(&req))
+ 			break;
+-		}
+-		if (!kfifo_put(&requests, req))
+-			break;
+-		wake_up_interruptible(&native_wait);
+ 	}
+-
+-	WRITE_ONCE(exit_status, status);
+-	rcu_read_lock();
+-	p = find_task_by_pid_ns(atomic_read(&launcher_pid), &init_pid_ns);
+-	if (p && test_tsk_thread_flag(p, TIF_KW_NATIVE))
+-		set_notify_signal(p);
+-	rcu_read_unlock();
+-	wake_up_interruptible(&native_wait);
++	guard(spinlock)(&native_lock);
++	offline = true;
++	for (n = tasks; n < tasks + UKN_SLOTS; n++)
++		if (n->task || (n->owner && n->start_error == -EINPROGRESS))
++			native_finish(n, 125 << 8);
+ }
+ 
+ static DECLARE_WORK(receive_work, native_receive);
+@@ -98,29 +206,9 @@ static irqreturn_t native_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static ssize_t native_start(struct file *file, const char __user *buf,
+-			    size_t count, loff_t *pos)
++static int native_buffers(struct native_task *n)
+ {
+ 	unsigned long addr, guard;
+-	sigset_t mask;
+-	char cmd[6];
+-	unsigned int fd;
+-	long ret;
+-
+-	if (!capable(CAP_SYS_ADMIN))
+-		return -EPERM;
+-	if (count != 5 && count != 6)
+-		return -EINVAL;
+-	if (copy_from_user(cmd, buf, count))
+-		return -EFAULT;
+-	if (memcmp(cmd, "start", 5) || (count == 6 && cmd[5] != '\n'))
+-		return -EINVAL;
+-	if (!thread_group_empty(current) || !current->mm ||
+-	    atomic_read(&current->mm->mm_users) != 1 ||
+-	    atomic_read(&current->files->count) != 1)
+-		return -EBUSY;
+-	if (atomic_cmpxchg(&launcher_pid, 0, task_pid_nr(current)))
+-		return -EBUSY;
+ 
+ 	addr = vm_mmap(NULL, 0, UKN_DATA_SIZE, PROT_READ | PROT_WRITE,
+ 		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+@@ -132,28 +220,197 @@ static ssize_t native_start(struct file *file, const char __user *buf,
+ 		vm_munmap(addr, UKN_DATA_SIZE);
+ 		return guard;
+ 	}
+-	/* The launcher may have opened this proc file in a vacant slot. */
++	n->buffer = (void __user *)addr;
++	n->guard = (void __user *)guard;
++	return 0;
++}
++
++static u32 native_streams(struct file *launcher)
++{
++	struct files_struct *files = current->files;
++	unsigned int fd;
++	u32 streams = 0;
++
++	guard(spinlock)(&files->file_lock);
+ 	for (fd = 0; fd < 3; fd++) {
+-		struct file *f = files_lookup_fd_raw(current->files, fd);
++		struct file *file = files_lookup_fd_raw(files, fd);
+ 
+-		if (f && f != file)
++		if (file && file != launcher && (launcher || !close_on_exec(fd, files)))
+ 			streams |= UKN_STREAM(fd);
+ 	}
+-	ret = uk_native_host(UK_YIELD_NATIVE_READY, pool_gpa, UKN_POOL_SIZE,
+-			     UKN_DIRECT_ANON | streams);
+-	if (ret) {
+-		vm_munmap(guard, PAGE_SIZE);
+-		vm_munmap(addr, UKN_DATA_SIZE);
+-		return ret < 0 ? ret : -EIO;
+-	}
++	return streams;
++}
++
++static void native_activate(void)
++{
++	sigset_t mask;
+ 
+-	/* No guest signal handlers run once the launcher leaves kwemu. */
++	/* No guest signal handlers run once the task leaves kwemu. */
+ 	sigfillset(&mask);
+ 	set_current_blocked(&mask);
+-	user_buffer = (void __user *)addr;
+-	inaccessible = (void __user *)guard;
+ 	set_thread_flag(TIF_KW_NATIVE);
++}
++
++/* Only static, native-endian ELF64 images have a supported startup ABI. */
++static int native_validate(struct linux_binprm *bprm)
++{
++	struct elf_phdr *ph __free(kfree) = NULL;
++	struct elfhdr eh;
++	loff_t pos;
++	size_t size;
++	ssize_t rc;
++	int i;
++
++	memcpy(&eh, bprm->buf, sizeof(eh));
++	if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
++#ifdef __aarch64__
++	    eh.e_machine != EM_AARCH64 ||
++#else
++	    eh.e_machine != EM_X86_64 ||
++#endif
++	    (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
++	    eh.e_phentsize != sizeof(*ph) || !eh.e_phnum ||
++	    eh.e_phnum > 65536 / sizeof(*ph) || eh.e_phoff > S64_MAX)
++		return -ENOEXEC;
++
++	size = eh.e_phnum * sizeof(*ph);
++	ph = kmalloc(size, GFP_KERNEL);
++	if (!ph)
++		return -ENOMEM;
++	pos = eh.e_phoff;
++	rc = kernel_read(bprm->file, ph, size, &pos);
++	if (rc != size)
++		return rc < 0 ? rc : -ENOEXEC;
++	for (i = 0; i < eh.e_phnum; i++)
++		if (ph[i].p_type == PT_INTERP)
++			return -ENOEXEC;
++	return 0;
++}
++
++int uk_native_exec(struct linux_binprm *bprm, u64 token)
++{
++	char *args __free(kvfree) = NULL;
++	unsigned long bytes = bprm->exec - bprm->p;
++	struct ukn_exec exec = {
++		.token = token, .argc = bprm->argc, .envc = bprm->envc,
++	};
++	struct native_task *n;
++	size_t arg_bytes = 0;
++	long rc;
++	int i;
++
++	if (!mount_exec || bprm->loader || bprm->have_execfd)
++		return -ENOEXEC;
++	rc = native_validate(bprm);
++	if (rc)
++		return rc;
++	if (!bytes || bytes > UKN_ARG_MAX)
++		return -E2BIG;
++
++	/*
++	 * The nascent stack already contains the final arguments, including
++	 * shebang rewrites. Do not reread user pointers from the old mm.
++	 */
++	args = kvmalloc(bytes, GFP_KERNEL);
++	if (!args)
++		return -ENOMEM;
++	if (access_remote_vm(bprm->mm, bprm->p, args, bytes, 0) != bytes)
++		return -EFAULT;
++	for (i = 0; i < bprm->argc; i++) {
++		char *end = memchr(args + arg_bytes, 0, bytes - arg_bytes);
++
++		if (!end)
++			return -EINVAL;
++		arg_bytes = end - args + 1;
++	}
++
++	n = native_claim();
++	if (IS_ERR(n))
++		return PTR_ERR(n);
++	n->streams = native_streams(NULL);
++	exec.slot = n - tasks;
++	exec.policy = UKN_DIRECT_ANON | n->streams;
++	exec.strings_gpa = uk_ptr_to_gpa(args, bytes);
++	exec.bytes = bytes;
++	rc = uk_native_host(UK_YIELD_NATIVE_EXEC, uk_ptr_to_gpa(&exec, sizeof(exec)),
++			    sizeof(exec), 0);
++	if (rc)
++		goto fail;
++	/* Submission owns the slot and the arguments until the host replies. */
++	wait_for_completion(&n->started);
++	rc = n->start_error;
++	if (rc)
++		goto fail;
++
++	/*
++	 * Host exec succeeded. Flush the old guest mm (including vfork),
++	 * unshare files, close CLOEXEC descriptors and install the new creds
++	 * before any queued syscall can run.
++	 */
++	rc = begin_new_exec(bprm);
++	if (rc)
++		goto fail;
++	setup_new_exec(bprm);
++	rc = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DISABLE_X);
++	if (rc)
++		goto fail;
++	current->mm->arg_end = bprm->p + arg_bytes;
++	current->mm->env_start = current->mm->arg_end;
++	current->mm->env_end = bprm->exec;
++	rc = native_buffers(n);
++	if (rc)
++		goto fail;
++	finalize_exec(bprm);
++	start_thread(current_pt_regs(), 0, bprm->p);
++	native_activate();
++	return 0;
++fail:
++	native_release(n);
++	return rc < 0 ? rc : -EIO;
++}
++
++static ssize_t native_start(struct file *file, const char __user *buf,
++			    size_t count, loff_t *pos)
++{
++	struct native_task *n;
++	char cmd[6];
++	long ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (count != 5 && count != 6)
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, count))
++		return -EFAULT;
++	if (memcmp(cmd, "start", 5) || (count == 6 && cmd[5] != '\n'))
++		return -EINVAL;
++	if (!thread_group_empty(current) || !current->mm ||
++	    atomic_read(&current->mm->mm_users) != 1 ||
++	    atomic_read(&current->files->count) != 1)
++		return -EBUSY;
++	n = native_claim();
++	if (IS_ERR(n))
++		return PTR_ERR(n);
++	ret = native_buffers(n);
++	if (ret)
++		goto fail;
++	n->streams = native_streams(file);
++	ret = uk_native_host(UK_YIELD_NATIVE_READY, pool_gpa, UKN_POOL_SIZE,
++			     UKN_DIRECT_ANON | n->streams);
++	if (!ret) {
++		wait_for_completion(&n->started);
++		ret = n->start_error;
++	}
++	if (ret) {
++		vm_munmap((unsigned long)n->guard, PAGE_SIZE);
++		vm_munmap((unsigned long)n->buffer, UKN_DATA_SIZE);
++		goto fail;
++	}
++	native_activate();
+ 	return count;
++fail:
++	native_release(n);
++	return ret < 0 ? ret : -EIO;
+ }
+ 
+ static const struct proc_ops native_ops = {
+@@ -162,14 +419,21 @@ static const struct proc_ops native_ops = {
+ 
+ static int __init native_user_init(void)
+ {
++	struct native_task *n;
+ 	int ret;
+ 
+ 	if (!pool_gpa)
+ 		return 0;
++	for (n = tasks; n < tasks + UKN_SLOTS; n++) {
++		init_waitqueue_head(&n->wait);
++		init_completion(&n->started);
++	}
+ 	ret = request_irq(UKN_IRQ, native_irq, 0, "kw_native", NULL);
+-	if (ret)
++	if (ret) {
++		offline = true;
+ 		return ret;
+-	if (!proc_create("kw_native", 0200, NULL, &native_ops)) {
++	}
++	if (!mount_exec && !proc_create("kw_native", 0200, NULL, &native_ops)) {
+ 		free_irq(UKN_IRQ, NULL);
+ 		return -ENOMEM;
+ 	}
+@@ -177,31 +441,41 @@ static int __init native_user_init(void)
+ }
+ device_initcall(native_user_init);
+ 
+-static void native_check_exit(void)
++static void native_check_exit(struct native_task *n)
+ {
+-	int status = READ_ONCE(exit_status);
++	int status = READ_ONCE(n->exit_status);
+ 
+ 	if (status >= 0)
+ 		do_exit(status);
+ }
+ 
+-static void native_recv(struct ukn_request *req)
++static void native_recv(struct native_task *n, struct ukn_request *req)
+ {
+ 	int err;
+ 
+-	err = wait_event_interruptible(native_wait,
+-			READ_ONCE(exit_status) >= 0 || !kfifo_is_empty(&requests));
+-	native_check_exit();
+-	if (err || !kfifo_get(&requests, req))
++	err = wait_event_interruptible(n->wait,
++			READ_ONCE(n->exit_status) >= 0 || READ_ONCE(n->pending));
++	native_check_exit(n);
++	if (err)
+ 		do_exit(125 << 8);
++	guard(spinlock)(&native_lock);
++	*req = n->request;
++	n->pending = false;
+ }
+ 
+-static void native_send(const struct ukn_response *resp)
++static void native_send(struct native_task *n, const struct ukn_response *resp)
+ {
+ 	u32 gpa = uk_ptr_to_gpa(resp, sizeof(*resp));
++	long ret;
+ 
+-	native_check_exit();
+-	if (uk_native_host(UK_YIELD_NATIVE_SEND, gpa, 0, 0))
++	native_check_exit(n);
++	ret = uk_native_host(UK_YIELD_NATIVE_SEND, gpa, 0, 0);
++	if (ret == -ENOENT) {
++		/* Host death can invalidate a response before EXIT arrives. */
++		wait_event_interruptible(n->wait, READ_ONCE(n->exit_status) >= 0);
++		native_check_exit(n);
++	}
++	if (ret)
+ 		do_exit(125 << 8);
+ }
+ 
+@@ -220,11 +494,12 @@ static int native_nr(u32 arch, u32 nr)
+ 	return -ENOSYS;
+ }
+ 
+-static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
++static long native_call(struct native_task *n, struct pt_regs *regs,
++			struct ukn_request *req, int nr)
+ {
+ 	struct ukn_slot *slot;
+ 	struct file *file;
+-	void __user *buf = user_buffer;
++	void __user *buf = n->buffer;
+ 	unsigned long pc = regs->user.pc;
+ 	unsigned int fd, len;
+ 	long result;
+@@ -238,10 +513,11 @@ static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
+ 
+ 	/* These are the only inherited guest objects bound to host FDs. */
+ 	fd = READ_ONCE(slot->args[0]);
+-	if (fd > 2 || !(streams & UKN_STREAM(fd)))
++	if (fd > 2 || !(n->streams & UKN_STREAM(fd)))
+ 		return -EBADF;
+ 	file = files_lookup_fd_raw(current->files, fd);
+-	if (!file || (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
++	if (!file || (nr != __NR_close && (file->f_mode & FMODE_PATH)) ||
++	    (nr == __NR_read && !(file->f_mode & FMODE_READ)) ||
+ 	    (nr == __NR_write && !(file->f_mode & FMODE_WRITE)))
+ 		return -EBADF;
+ 
+@@ -260,8 +536,8 @@ static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
+ 		};
+ 		u64 offset = req->offset;
+ 
+-		native_send(&copy);
+-		native_recv(req);
++		native_send(n, &copy);
++		native_recv(n, req);
+ 		if (req->type != UKN_COPIED || req->offset != offset ||
+ 		    native_nr(req->arch, req->nr) != nr ||
+ 		    req->result > len || req->result < -MAX_ERRNO)
+@@ -272,7 +548,7 @@ static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
+ 		 * pipe data for a read into an inaccessible destination.
+ 		 */
+ 		if (req->result <= 0) {
+-			buf = inaccessible;
++			buf = n->guard;
+ 		} else {
+ 			len = req->result;
+ 			if (nr == __NR_write && copy_to_user(buf, slot->data, len))
+@@ -284,10 +560,10 @@ static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode(regs);
+ 	/* A notify consumed by the exit work still cancels this call. */
+-	if (unlikely(READ_ONCE(exit_status) >= 0)) {
++	if (unlikely(READ_ONCE(n->exit_status) >= 0)) {
+ 		irqentry_enter_from_user_mode(regs);
+ 		local_irq_enable();
+-		native_check_exit();
++		native_check_exit(n);
+ 	}
+ 	regs->user.x[8] = nr;
+ 	regs->user.x[0] = fd;
+@@ -313,29 +589,30 @@ static long native_call(struct pt_regs *regs, struct ukn_request *req, int nr)
+ 
+ void __noreturn uk_native_user_loop(struct pt_regs *regs)
+ {
++	struct native_task *n;
+ 	struct ukn_request req;
+ 
+ 	regs->cause = PT_CAUSE_NONE;
+ 	irqentry_enter_from_user_mode(regs);
+ 	local_irq_enable();
+-	native_recv(&req);
+-	if (req.type != UKN_EXEC)
++	n = native_current();
++	if (WARN_ON_ONCE(!n))
+ 		do_exit(125 << 8);
+ 
+ 	for (;;) {
+ 		struct ukn_response resp = { .action = UKN_RETURN };
+ 		int nr;
+ 
+-		native_recv(&req);
++		native_recv(n, &req);
+ 		if (req.type != UKN_SYSCALL)
+ 			do_exit(125 << 8);
+ 		nr = native_nr(req.arch, req.nr);
+-		resp.result = native_call(regs, &req, nr);
++		resp.result = native_call(n, regs, &req, nr);
+ 		resp.id = req.id;
+ 		if (nr == __NR_read && resp.result > 0) {
+ 			resp.arg = 1;
+ 			resp.len = resp.result;
+ 		}
+-		native_send(&resp);
++		native_send(n, &resp);
+ 	}
+ }
+diff --git a/arch/wasm/kernel/native_user.h b/arch/wasm/kernel/native_user.h
+--- a/arch/wasm/kernel/native_user.h
++++ b/arch/wasm/kernel/native_user.h
+@@ -11,7 +11,7 @@ void do_syscall(struct pt_regs *regs);
+ #define TIF_KW_NATIVE	19
+ 
+ void __init uk_native_reserve(void);
+-void __init uk_native_reserve_pool(void);
++void __init uk_native_reserve_pool(bool mounted);
+ s64 uk_native_host(u32 kind, u64 gpa, u64 len, u32 policy);
+ void __noreturn uk_native_user_loop(struct pt_regs *regs);
+ #endif
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -152,6 +152,10 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		u64 prof_rest, step_rest = 0;
+ 		bool prof, step;
+ 
++#ifdef CONFIG_KW_NATIVE
++		if (unlikely(test_thread_flag(TIF_KW_NATIVE)))
++			uk_native_user_loop(regs);
++#endif
+ 		regs->cause = PT_CAUSE_NONE;
+ 
+ 		/*
+@@ -233,10 +237,6 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		switch (ev) {
+ 		case KW_EV_SYSCALL:
+ 			do_syscall(regs);
+-#ifdef CONFIG_KW_NATIVE
+-			if (unlikely(test_thread_flag(TIF_KW_NATIVE)))
+-				uk_native_user_loop(regs);
+-#endif
+ 			break;
+ 		case KW_EV_FAULT:
+ 			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -78,6 +78,10 @@
+ #include <trace/events/task.h>
+ #include "internal.h"
+ #include "kwfile.h"
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#include <linux/elf.h>
++#endif
+ 
+ #include <trace/events/sched.h>
+ 
+@@ -1782,6 +1786,18 @@ static int search_binary_handler(struct linux_binprm *bprm)
+ 	if (retval)
+ 		return retval;
+ 
++#ifdef CONFIG_KW_NATIVE
++	/* Scripts return here with their interpreter. Never fall back to
++	 * another binfmt after the selected native loader rejects an ELF.
++	 */
++	if (!memcmp(bprm->buf, ELFMAG, SELFMAG)) {
++		u64 token = kwfile_native_token(bprm->file);
++
++		if (token)
++			return uk_native_exec(bprm, token);
++	}
++#endif
++
+ 	read_lock(&binfmt_lock);
+ 	list_for_each_entry(fmt, &formats, lh) {
+ 		if (!try_module_get(fmt->module))
+diff --git a/fs/kwfile.c b/fs/kwfile.c
+--- a/fs/kwfile.c
++++ b/fs/kwfile.c
+@@ -205,7 +205,8 @@ static int kwfile_submit(struct uk_host_file_req *req, struct kwfile_wait *w)
+ 
+ struct kwfile {
+ 	struct path root;
+-	bool writer, at_root, read_only, typed_links;
++	bool writer, at_root, read_only, typed_links, native_exec;
++	struct file *source;	/* execveat(AT_EMPTY_PATH) borrows its token */
+ 	u64 token;
+ 	struct kwfile_wait *close;
+ 	struct kwfile_wait *batch;
+@@ -228,6 +229,13 @@ static u64 kwfile_token(struct file *file)
+ 	return ((struct kwfile *)file->private_data)->token;
+ }
+ 
++u64 kwfile_native_token(struct file *file)
++{
++	struct kwfile *kf = file->private_data;
++
++	return file->f_op == &kwfile_ops && kf->native_exec ? kf->token : 0;
++}
++
+ static struct file_system_type kwfilefs;
+ 
+ bool kwfile_mount(const struct path *path)
+@@ -337,12 +345,15 @@ static int kwfile_release(struct inode *inode, struct file *file)
+ 	};
+ 
+ 	kwfile_discard_batch(kf);
+-	if (kf->token) {
++	if (kf->source) {
++		fput(kf->source);
++	} else if (kf->token) {
+ 		if ((current->flags & (PF_EXITING | PF_KTHREAD)) || fatal_signal_pending(current))
+ 			kf->close->async_close = true;
+ 		kwfile_submit(&req, kf->close);
+ 	}
+-	kwfile_put(kf->close);
++	if (kf->close)
++		kwfile_put(kf->close);
+ 	if (kf->writer)
+ 		mnt_drop_write(kf->root.mnt);
+ 	if (kf->root.mnt)
+@@ -635,7 +646,7 @@ int kwfile_readlink(struct filename *name, char __user *buf, int size)
+ 	};
+ 	ssize_t rc;
+ 
+-	/* We never open a symlink itself (O_PATH is unsupported). */
++	/* We never open a symlink itself (O_PATH | O_NOFOLLOW is unsupported). */
+ 	if (!name->name[0])
+ 		return -ENOENT;
+ 	kwfile_target(req.target, name, NULL);
+@@ -1063,6 +1074,7 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+ 	kf->at_root = reply.flags & UK_FILE_AT_ROOT;
+ 	kf->read_only = reply.flags & UK_FILE_READ_ONLY;
+ 	kf->typed_links = reply.flags & UK_FILE_TYPED_LINK;
++	kf->native_exec = reply.flags & UK_FILE_NATIVE_EXEC;
+ 	if (rc || !kf->token ||
+ 	    ((flags & O_DIRECTORY) && !(reply.flags & UK_FILE_DIRECTORY))) {
+ 		rc = -EIO;
+@@ -1346,8 +1358,10 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
+ 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
+ 	int flags = how->flags;
+ 
++	if ((flags & O_PATH) && (!uk_native_mount_enabled() || (flags & O_NOFOLLOW)))
++		return ERR_PTR(-EOPNOTSUPP);
+ 	if (how->resolve || how->flags & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+-	    O_LARGEFILE | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
++	    O_LARGEFILE | O_PATH | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
+ 	    O_ACCMODE | O_TRUNC | O_CREAT))
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	if ((flags & O_ACCMODE) == O_ACCMODE)
+@@ -1400,6 +1414,12 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
+ 	kf = file->private_data;
+ 	kf->root = name->kw_root;
+ 	path_get(&kf->root);
++	/*
++	 * Keep a readable host handle for a later exec. fdget() excludes
++	 * FMODE_PATH, but __fput() still calls the regular release method.
++	 */
++	if (flags & O_PATH)
++		file->f_mode |= FMODE_PATH;
+ 	kf->writer = flags & (O_WRONLY | O_RDWR);
+ 	if (writer && !kf->writer)
+ 		mnt_drop_write(kf->root.mnt);
+@@ -1503,14 +1523,50 @@ static int kwfile_exec_check(struct file *file)
+ 	return inode_permission(&nop_mnt_idmap, inode, MAY_EXEC);
+ }
+ 
++/*
++ * Run the permission checks and ELF reads on a new file description. Never
++ * change the caller's flags, position or inode, or resolve the path again.
++ */
++static struct file *kwfile_exec_fd(struct file *source)
++{
++	struct kwfile *orig = source->private_data;
++	struct kwfile *kf;
++	struct file *file;
++
++	if (source->f_op != &kwfile_ops || path_noexec(&source->f_path))
++		return ERR_PTR(-EACCES);
++	if (orig->writer)
++		return ERR_PTR(-ETXTBSY);
++	kf = kzalloc_obj(*kf);
++	if (!kf)
++		return ERR_PTR(-ENOMEM);
++	file = kwfile_description(kf, source->f_path.mnt, O_RDONLY | O_LARGEFILE, NULL);
++	if (IS_ERR(file)) {
++		kfree(kf);
++		return file;
++	}
++	kf->source = get_file(source);
++	kf->token = orig->token;
++	kf->root = orig->root;
++	path_get(&kf->root);
++	kf->native_exec = orig->native_exec;
++	return file;
++}
++
+ struct file *kwfile_openat(int dfd, struct filename *name, const struct open_flags *op,
+ 			   const struct open_how *how, bool exec)
+ {
+ 	struct file *file;
+ 	int rc = kwfile_route(dfd, name, how->resolve & RESOLVE_IN_ROOT);
+ 
+-	if (rc)
+-		return ERR_PTR(rc < 0 ? rc : -EOPNOTSUPP);
++	if (rc) {
++		if (rc < 0 || !exec || !uk_native_mount_enabled())
++			return ERR_PTR(rc < 0 ? rc : -EOPNOTSUPP);
++		file = kwfile_exec_fd(name->kw_dir);
++		if (IS_ERR(file))
++			return file;
++		goto check_exec;
++	}
+ 	for (;;) {
+ 		char *label __free(kfree) = NULL;
+ 
+@@ -1533,6 +1589,7 @@ struct file *kwfile_openat(int dfd, struct filename *name, const struct open_fla
+ 		if (!kwfile_retry(name, PTR_ERR(file)))
+ 			return file;
+ 	}
++check_exec:
+ 	if (exec) {
+ 		rc = kwfile_exec_check(file);
+ 		if (rc) {
+diff --git a/fs/kwfile.h b/fs/kwfile.h
+--- a/fs/kwfile.h
++++ b/fs/kwfile.h
+@@ -8,6 +8,7 @@
+ #ifdef CONFIG_KW_NATIVE
+ #include <linux/sched.h>
+ 
++u64 kwfile_native_token(struct file *file);
+ bool kwfile_mount(const struct path *path);
+ const struct path *kwfile_root(struct file *file);
+ int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -75,6 +75,9 @@
+ 
+ #include <asm/unistd.h>
+ #include <asm/mmu_context.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ 
+ #include "exit.h"
+ 
+@@ -985,6 +988,9 @@ void __noreturn do_exit(long code)
+ 	exit_fs(tsk);
+ 	exit_nsproxy_namespaces(tsk);
+ 	exit_task_work(tsk);
++#ifdef CONFIG_KW_NATIVE
++	uk_native_exit();
++#endif
+ 	exit_thread(tsk);
+ 
+ 	sched_autogroup_exit_task(tsk);

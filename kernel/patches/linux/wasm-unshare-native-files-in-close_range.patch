@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 14:52:58 +0800
+Subject: [PATCH] wasm: unshare native files in close_range
+
+Prepare private guest and runtime descriptor tables while holding the
+old table stable. Preserve the reserved numbers and descriptor flags
+of inherited library files. Prepare the split even when the range
+contains no open files.
+
+Ask the host to unshare only after all guest allocations have
+succeeded. Switch both tables and apply the requested close or
+close-on-exec operation on confirmation. Discard the provisional
+tables on host rejection or transport loss.
+---
+ arch/wasm/kernel/native_user.c | 83 ++++++++++++++++++++++++++--------
+ 1 file changed, 63 insertions(+), 20 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -1012,7 +1012,7 @@ void uk_native_install_fd(unsigned int fd, struct file *file)
+ 	fd_install(fd, file);
+ }
+ 
+-static int native_copy_runtime(struct native_task *child, struct native_runtime *src)
++static int native_copy_runtime(struct native_runtime **dst, struct native_runtime *src)
+ {
+ 	struct native_runtime *rt;
+ 	unsigned long fd;
+@@ -1023,7 +1023,7 @@ static int native_copy_runtime(struct native_task *child, struct native_runtime
+ 	rt = native_runtime_alloc(src->family);
+ 	if (!rt)
+ 		return -ENOMEM;
+-	child->runtime = rt;
++	*dst = rt;
+ 	xa_for_each(&src->flags, fd, entry) {
+ 		ret = xa_insert(&rt->flags, fd, entry, GFP_KERNEL);
+ 		if (ret)
+@@ -1079,7 +1079,7 @@ static long native_clone(struct native_task *n, struct ukn_request *req)
+ 	if (snapshot) {
+ 		mutex_lock(&n->runtime->lock);
+ 		n->fork_locked = true;
+-		ret = native_copy_runtime(child, n->runtime);
++		ret = native_copy_runtime(&child->runtime, n->runtime);
+ 		if (ret)
+ 			goto unwind;
+ 	} else if (n->runtime) {
+@@ -1757,39 +1757,82 @@ static long native_close(struct native_task *n, struct ukn_request *req, unsigne
+ 	return ret;
+ }
+ 
++static void native_apply_range(struct native_runtime *rt, unsigned int first,
++			       unsigned int last, bool cloexec)
++{
++	unsigned long index;
++	void *entry;
++
++	uk_native_close_range(first, last, cloexec);
++	xa_for_each_range(&rt->flags, index, entry, first, last) {
++		if (cloexec)
++			xa_store(&rt->flags, index, xa_mk_value(O_CLOEXEC), GFP_NOWAIT);
++		else
++			native_runtime_remove(rt, index, true);
++	}
++}
++
+ static long native_close_range(struct native_task *n, struct ukn_request *req,
+ 			       struct ukn_slot *slot)
+ {
+-	struct native_runtime *rt = n->runtime;
++	struct native_runtime *rt = n->runtime, *copy = NULL;
++	struct files_struct *files = NULL;
+ 	unsigned int first = READ_ONCE(slot->args[0]);
+ 	unsigned int last = READ_ONCE(slot->args[1]);
+ 	unsigned int flags = READ_ONCE(slot->args[2]);
+-	unsigned long index;
+-	void *entry;
++	int err = 0;
+ 	long ret;
+ 
+ 	if (!rt)
+ 		return -EOPNOTSUPP;
+ 	if (first > last || flags & ~(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE))
+ 		return -EINVAL;
+-	/* Native threads currently require CLONE_FILES in both kernels. */
+-	if (flags & CLOSE_RANGE_UNSHARE)
+-		return -EOPNOTSUPP;
+ 	if (req->result < 0)
+ 		return req->result;
+-	guard(mutex)(&rt->lock);
+-	ret = native_fd_report(n, req, UKN_CONTINUE_REPORT);
+-	if (ret)
+-		return ret;
+ 
+-	uk_native_close_range(first, last, flags & CLOSE_RANGE_CLOEXEC);
+-	xa_for_each_range(&rt->flags, index, entry, first, last) {
+-		if (flags & CLOSE_RANGE_CLOEXEC)
+-			xa_store(&rt->flags, index, xa_mk_value(O_CLOEXEC), GFP_NOWAIT);
+-		else
+-			native_runtime_remove(rt, index, true);
++	/* Split even for an empty range. As with fork, hold the old table
++	 * stable while the host checks for pending installs. Finish every
++	 * allocation before the host can commit its unshare.
++	 */
++	mutex_lock(&rt->lock);
++	if ((flags & CLOSE_RANGE_UNSHARE) &&
++	    (refcount_read(&rt->refs) > 1 || atomic_read(&current->files->count) > 1)) {
++		ret = native_copy_runtime(&copy, rt);
++		if (ret)
++			goto out;
++		files = dup_fd(current->files, NULL);
++		if (IS_ERR(files)) {
++			ret = PTR_ERR(files);
++			files = NULL;
++			goto out;
++		}
++		ret = uk_native_restore_fds(files, &copy->flags);
++		if (ret)
++			goto out;
+ 	}
+-	return 0;
++
++	err = native_continue(n, req, UKN_CONTINUE_REPORT, 0);
++	ret = req->result;
++	if (!err && !ret) {
++		if (files) {
++			native_swap_files(&files);
++			swap(n->runtime, copy);
++		}
++		native_apply_range(n->runtime, first, last, flags & CLOSE_RANGE_CLOEXEC);
++	}
++out:
++	mutex_unlock(&rt->lock);
++	/* Drop the old pair on success, the provisional pair on failure.
++	 * An interrupted transport also needs this cleanup before do_exit.
++	 */
++	if (files)
++		put_files_struct(files);
++	native_runtime_put(copy);
++	if (err) {
++		native_check_exit(n);
++		do_exit(125 << 8);
++	}
++	return ret;
+ }
+ 
+ static long native_copy_file_range(struct native_task *n, struct ukn_slot *slot,

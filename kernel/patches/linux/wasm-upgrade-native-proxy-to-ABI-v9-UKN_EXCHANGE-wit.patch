@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Thu, 24 Dec 2026 06:39:07 +0800
+Subject: [PATCH] wasm: upgrade native proxy to ABI v9 UKN_EXCHANGE with inline
+ frame prefetch
+
+---
+ arch/wasm/kernel/native_maps.h     | 32 ++++++++++++++++---
+ arch/wasm/kernel/native_transfer.h | 49 +++++++++++++++++++++++++-----
+ arch/wasm/kernel/native_user.c     | 49 +++++++++++++++++++++++++-----
+ 3 files changed, 110 insertions(+), 20 deletions(-)
+
+diff --git a/arch/wasm/kernel/native_maps.h b/arch/wasm/kernel/native_maps.h
+--- a/arch/wasm/kernel/native_maps.h
++++ b/arch/wasm/kernel/native_maps.h
+@@ -184,18 +184,40 @@ static long native_read_fault(struct native_task *n, const struct ukn_request *r
+ 		return -EIO;
+ 	if (done < PAGE_SIZE)
+ 		memset(page + done, 0, PAGE_SIZE - done);
+-	return native_transfer(req, NULL, page, UKN_PUSH, PAGE_SIZE);
++	return 0;
+ }
+ 
+-static long native_fault(struct native_task *n, const struct ukn_request *req)
++static long native_fault_reply(struct native_task *n, const struct ukn_request *req)
+ {
+ 	void *page = native_alloc_frame(PAGE_SIZE, false);
++	struct ukn_reply_arg rarg = {
++		.resp = {
++			.id = req->id,
++			.slot = n->slot,
++			.action = UKN_RETURN,
++		},
++		.task = req->task,
++		.call_id = req->call_id,
++		.generation = req->generation,
++	};
+ 	long ret;
+ 
+ 	atomic64_inc(&faults);
+-	if (!page)
+-		return -ENOMEM;
+-	ret = native_read_fault(n, req, page);
++	if (!page) {
++		rarg.resp.result = -ENOMEM;
++	} else {
++		ret = native_read_fault(n, req, page);
++		rarg.resp.result = ret;
++		if (!ret) {
++			rarg.push_gpa = uk_ptr_to_gpa(page, PAGE_SIZE);
++			rarg.push_offset = UKN_PAGE_SIZE;
++			rarg.push_len = PAGE_SIZE;
++			atomic64_inc(&transfers);
++			atomic64_add(PAGE_SIZE, &transfer_bytes);
++		}
++	}
++	ret = uk_native_host(UK_YIELD_NATIVE_REPLY,
++			     uk_ptr_to_gpa(&rarg, sizeof(rarg)), 0, 0);
+ 	native_free_frame(page, PAGE_SIZE);
+ 	return ret;
+ }
+diff --git a/arch/wasm/kernel/native_transfer.h b/arch/wasm/kernel/native_transfer.h
+--- a/arch/wasm/kernel/native_transfer.h
++++ b/arch/wasm/kernel/native_transfer.h
+@@ -143,8 +143,8 @@ static long native_transfer(const struct ukn_request *req, struct ukn_slot *fram
+ 	return native_transfer_parts(req, frame, page, direction, with_meta, len);
+ }
+ 
+-/* Push metadata/payload only when the handler produced output (resp->len or
+- * push_meta) or the continuation action requires it (COPY_ADDR, MSG_OUT).
++/* Coalesce optional PUSH and response submission into a single
++ * UK_YIELD_NATIVE_REPLY yield (and single Host UKN_EXCHANGE ioctl).
+  */
+ static long native_reply(struct native_task *n, const struct ukn_request *req,
+ 			 struct ukn_response *resp, bool push_meta)
+@@ -153,17 +153,52 @@ static long native_reply(struct native_task *n, const struct ukn_request *req,
+ 	bool need_meta = push_meta || resp->action == UKN_COPY_ADDR ||
+ 			 resp->action == UKN_MSG_OUT;
+ 	bool push = frame && (resp->len || need_meta);
++	struct ukn_reply_arg rarg = {
++		.task = req->task,
++		.call_id = req->call_id,
++		.generation = req->generation,
++	};
+ 	long ret;
+ 
+ 	resp->slot = n->slot;
++	rarg.resp = *resp;
+ 	if (push) {
+ 		u32 len = resp->action == UKN_MSG_OUT ? frame->msg.copied : resp->len;
+-
+-		ret = native_transfer_parts(req, frame, NULL, UKN_PUSH, need_meta, len);
+-		if (ret)
+-			return ret;
++		size_t metadata = need_meta ? ukn_metadata_size(req) : 0;
++
++		if (metadata && len) {
++			if (UKN_PAGE_SIZE + len <= UKN_DATA_SIZE) {
++				rarg.push_gpa = uk_ptr_to_gpa(frame, UKN_PAGE_SIZE + len);
++				rarg.push_offset = 0;
++				rarg.push_len = UKN_PAGE_SIZE + len;
++				atomic64_inc(&transfers);
++				atomic64_add(metadata + len, &transfer_bytes);
++			} else {
++				ret = native_transfer_parts(req, frame, NULL, UKN_PUSH, true, 0);
++				if (ret)
++					return ret;
++				rarg.push_gpa = uk_ptr_to_gpa(frame->data, len);
++				rarg.push_offset = UKN_PAGE_SIZE;
++				rarg.push_len = len;
++				atomic64_inc(&transfers);
++				atomic64_add(len, &transfer_bytes);
++			}
++		} else if (metadata) {
++			rarg.push_gpa = uk_ptr_to_gpa(frame, metadata);
++			rarg.push_offset = 0;
++			rarg.push_len = metadata;
++			atomic64_inc(&transfers);
++			atomic64_add(metadata, &transfer_bytes);
++		} else if (len) {
++			rarg.push_gpa = uk_ptr_to_gpa(frame->data, len);
++			rarg.push_offset = UKN_PAGE_SIZE;
++			rarg.push_len = len;
++			atomic64_inc(&transfers);
++			atomic64_add(len, &transfer_bytes);
++		}
+ 	}
+-	return uk_native_host(UK_YIELD_NATIVE_SEND, uk_ptr_to_gpa(resp, sizeof(*resp)), 0, 0);
++	return uk_native_host(UK_YIELD_NATIVE_REPLY,
++			      uk_ptr_to_gpa(&rarg, sizeof(rarg)), 0, 0);
+ }
+ 
+ #endif
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -951,7 +951,7 @@ static bool native_cancellable(const struct ukn_request *req)
+ 	return req->type == UKN_COPIED;
+ }
+ 
+-static int native_deliver(const struct ukn_request *req)
++static int native_deliver_inner(const struct ukn_request *req, bool *delivered)
+ {
+ 	struct native_task *n;
+ 
+@@ -1058,11 +1058,22 @@ static int native_deliver(const struct ukn_request *req)
+ 			return -EIO;
+ 		n->request = *req;
+ 		WRITE_ONCE(n->pending, true);
++		*delivered = true;
+ 		wake_up_all(&n->wait);
+ 	}
+ 	return 0;
+ }
+ 
++static int native_deliver(const struct ukn_request *req)
++{
++	bool delivered = false;
++	int ret = native_deliver_inner(req, &delivered);
++
++	if (!delivered && (req->flags & UKN_REQ_PULL))
++		uk_native_host(UK_YIELD_NATIVE_TAKE_FRAME, req->id, 0, 0);
++	return ret;
++}
++
+ /* A lost host waiter can no longer carry the guest exit status. Stop
+  * the corresponding guest group without holding the slot lock.
+  */
+@@ -1609,13 +1620,38 @@ static int native_pull(struct native_task *n, const struct ukn_request *req)
+ 
+ 		n->frame = native_alloc_frame(sizeof(*n->frame), clear);
+ 		/* The caller can still return ENOMEM without pulling anything. */
+-		if (!n->frame)
++		if (!n->frame) {
++			if (req->flags & UKN_REQ_PULL)
++				uk_native_host(UK_YIELD_NATIVE_TAKE_FRAME, req->id, 0, 0);
+ 			return 0;
++		}
+ 	}
+ 	if (!(req->flags & UKN_REQ_PULL))
+ 		return 0;
+-	if (!n->frame)
++	if (!n->frame) {
++		uk_native_host(UK_YIELD_NATIVE_TAKE_FRAME, req->id, 0, 0);
+ 		return -EPROTO;
++	}
++	{
++		size_t meta = ukn_metadata_size(req);
++		s64 got = uk_native_host(UK_YIELD_NATIVE_TAKE_FRAME, req->id,
++					 uk_ptr_to_gpa(n->frame, sizeof(*n->frame)), meta);
++
++		if (got >= 0) {
++			u32 pull_off = (u32)((u64)got >> 32) & 0xffffU;
++			u32 pull_len = (u32)got;
++
++			atomic64_inc(&transfers);
++			atomic64_add(pull_off == 0 && pull_len > UKN_PAGE_SIZE ?
++				     meta + (pull_len - UKN_PAGE_SIZE) : pull_len,
++				     &transfer_bytes);
++			/* 60-64 KiB overflow: metadata pulled inline; fetch data slice. */
++			if (pull_off == 0 && pull_len == meta && req->input_len)
++				return native_transfer_parts(req, n->frame, NULL, UKN_PULL,
++							     false, req->input_len);
++			return 0;
++		}
++	}
+ 	return native_transfer(req, n->frame, NULL, UKN_PULL, req->input_len);
+ }
+ 
+@@ -1664,11 +1700,8 @@ static int native_wait_request(struct native_task *n, struct ukn_request *req, b
+ 			return ret;
+ 		}
+ 
+-		resp.id = req->id;
+-		resp.slot = n->slot;
+-		resp.result = native_fault(n, req);
+-		ret = uk_native_host(UK_YIELD_NATIVE_SEND,
+-				     uk_ptr_to_gpa(&resp, sizeof(resp)), 0, 0);
++		(void)resp;
++		ret = native_fault_reply(n, req);
+ 		scoped_guard(spinlock_irqsave, &native_lock)
+ 			n->in_call = nested;
+ 		if (ret == -ENOENT)
