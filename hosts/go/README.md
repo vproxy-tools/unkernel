@@ -240,7 +240,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--data-template` | auto | Optional `kwsparse.gz` template for initializing a new `--data` disk |
 | `--disk` | — | Attach extra block image `FILE` or `FILE:ro` (repeatable) |
 | `--syscall-netns=NAME` | — | Publish host TCP/UDP under `/run/netns/NAME` |
-| `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:ro]` via kwfilefs (repeatable) |
+| `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:MODE]` via kwfilefs (repeatable). Use `rw` (default), `ro` or `r` for emulation. On Linux with the native proxy, `rx` (read-only) and `x` or `rwx` (writable) enable native execution from trusted exports. |
 | `--mount` | — | Mount host directory via 9P: `HOST_DIR:/guest/path[:ro]` (repeatable) |
 | `--cpus` | `1` | Guest vCPU count (`> 1` auto-selects `vmlinux-smp.elf`) |
 | `--memory` | `512` | Guest RAM in MiB (max `4096`) |
@@ -256,6 +256,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--no-net` | `false` | Disable networking (otherwise pure-Go NAT is enabled when `--wt` is unset) |
 | `--port` | — | Forward host TCP port to guest: `[HOST:]HOSTPORT:GUESTPORT` (repeatable, NAT mode) |
 | `--allow-host-loopback` | `false` | Allow guest NAT traffic to reach host loopback addresses |
+| `--ipv6` | `false` | Enable IPv6 SLAAC (`fd00:10:0:2::/64`), NAT66 TCP/UDP, and `AAAA` DNS |
 
 Positional arguments after flags are passed as the command to run in the
 interactive PTY session (defaulting to the guest login shell).

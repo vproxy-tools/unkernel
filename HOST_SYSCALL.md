@@ -209,7 +209,7 @@ typedef struct uk_socket_syscalls {
 typedef struct uk_file_export {
     uint64_t id;
     const char *host_path;
-    uint32_t read_only;
+    uint32_t read_only; /* UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC */
 } uk_file_export_t;
 
 typedef struct uk_file_syscalls {
@@ -566,17 +566,17 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 
 #### CLI 与启动
 
-1. 在 [Go CLI](hosts/go/cmd/unkernel/main.go) 复用 `parseMountSpec` 的 `HOST_DIR:/guest/path[:ro]` 语法，支持重复指定和 Windows 盘符，错误提示带实际选项名。在 [Config](hosts/go/config.go) 增加 `SyscallMounts []MountConfig`。`Mounts`、`VM.Mount`、9P 的 `ExportRouter` 和端口 564 保持原义。两类挂载共用 `normalizeGuestMountPath` 和目标冲突检查，禁止同点覆盖。首版不在 `kwfilefs` 内嵌套挂载，遇到这种配置在启动前报错。仅用 9P 的行为不变。
-2. [Start](hosts/go/unkernel.go) 在启动 vCPU 前为每项分配 VM 内唯一的非零导出 ID，收集 host 目录和只读标志。经 [runtime.Start](hosts/go/internal/runtime/vm.go) 传给 [Windows](hosts/go/internal/abi/lib_windows.go) 和 [Unix](hosts/go/internal/abi/lib_unix.go) 的创建入口，Unix 同步接入 [C 桥](hosts/go/internal/abi/bridge_unix.c)。有目录挂载或启用 `--syscall-netns=NAME` 时，从主库调用 `uk_host_syscalls_init_all`，清空未请求的组。有文件导出时复制文件子表并附上导出配置。最后调用一次 `uk_create_with_syscalls`。两项都没有配置时直接调用 `uk_create`。
+1. 在 [Go CLI](hosts/go/cmd/unkernel/main.go) 用 `parseMountSpec` 解析 `--syscall-mount HOST_DIR:/guest/path[:MODE]`，省略 `MODE` 或指定 `rw` 表示读写，`ro`、`r` 表示只读。受信任的目录可通过 `rx`（只读）或 `x`、`rwx`（读写）启用 [Native 执行](NATIVE_SYSCALL.md#41-通过---syscall-mount-选择执行模式)，需要 Linux Host 及可用的代理会话。该选项支持重复指定和 Windows 盘符，错误提示带实际选项名。在 [Config](hosts/go/config.go) 增加 `SyscallMounts []MountConfig`。`Mounts`、`VM.Mount`、9P 的 `ExportRouter` 和端口 564 保持原义。两类挂载共用 `normalizeGuestMountPath` 和目标冲突检查，禁止同点覆盖。首版不在 `kwfilefs` 内嵌套挂载，遇到这种配置在启动前报错。仅用 9P 的行为不变。
+2. [Start](hosts/go/unkernel.go) 在启动 vCPU 前为每项分配 VM 内唯一的非零导出 ID，记录 host 目录以及相互独立的 `ReadOnly` 和 `NativeExec` 属性。经 [runtime.Start](hosts/go/internal/runtime/vm.go) 传给 [Windows](hosts/go/internal/abi/lib_windows.go) 和 [Unix](hosts/go/internal/abi/lib_unix.go) 的创建入口，Unix 同步接入 [C 桥](hosts/go/internal/abi/bridge_unix.c)。有目录挂载或启用 `--syscall-netns=NAME` 时，从主库调用 `uk_host_syscalls_init_all`，清空未请求的组。有文件导出时复制文件子表并附上导出配置。最后调用一次 `uk_create_with_syscalls`。两项都没有配置时直接调用 `uk_create`。
 3. guest 启动后、返回 VM 或执行用户命令前，用 `VM.Exec` 以 root 运行 `kwbox syscall-mount ID /guest/path [ro]`。在 [kwbox](guest/src/kwbox.c) 和 [base 构建](guest/base/build.sh) 注册工具，复用 [kw9p](guest/src/kw9p.c) 的建目录和已挂载检查，调用 `mount("kwfile:ID", target, "kwfilefs", flags, NULL)`。只把 ID 交给 guest，host 目录名不进入命令行或挂载表。此启动方式依赖 kwtty/vsock 执行一次命令，文件访问不经过 vsock。缺库、镜像不支持、工具缺失、禁用 vsock 或任一挂载失败均返回启动错误，关闭部分启动的 VM 并回收导出，禁止自动改走 9P。
 
 #### 每 VM 的目录授权
 
 注册文件组时必须提供非空导出表。未注册文件组的 VM 仍可使用 guest 文件系统和 9P。网络命名空间不改变文件的可见范围，跨 netns 使用已打开的文件 fd 也不会重新选路。
 
-- 在 [文件子表和 attach 环境](include/uk_syscall.h) 增加导出数组及数量，每项含 ID、host 路径和只读标志。创建时校验并复制，拒绝空表、无效指针、重复 ID 和不合法的目录配置。预置实现在 `attach` 时打开并固定各导出根目录，失败逐项释放。授权跟随目录对象，路径被替换后不能换根。导出配置由 VM 持有，`attach` 环境在 64 位目标上为 48 字节。
+- 在 [文件子表和 attach 环境](include/uk_syscall.h) 增加导出数组及数量，每项含 ID、host 路径和权限位。`read_only` 低两位分别对应 `UK_FILE_EXPORT_READ_ONLY` 和 `UK_FILE_EXPORT_NATIVE_EXEC`，其余位必须为零。创建时校验并复制，拒绝空表、无效指针、重复 ID 和不合法的目录配置。预置实现在 `attach` 时打开并固定各导出根目录，失败逐项释放。授权跟随目录对象，路径被替换后不能换根。导出配置由 VM 持有，`attach` 环境在 64 位目标上为 48 字节。
 - 继续用 `UK_BOOT_FLAG_HOST_FILE` 初始化文件环和 IRQ 16。Runtime 和预置实现拒绝来自 guest 的 host 绝对路径和无目录来源的相对路径请求。未授权的导出 ID 不能换取根目录。
-- 在 [目标类型](include/uk_syscall_types.h) 增加 `UK_HOST_FILE_TARGET_EXPORT`，仅用于 `OPEN`，要求只读打开且带 `UK_FILE_DIRECTORY`，复用 `target.token` 传导出 ID，其余目标字段为零。经 `file.open` 返回新的根目录 token 和有效只读位。ID 只用于选根，不能当作已打开文件的 token。之后全部复用 `PATH(dir_token, path)` 和 `TOKEN(token)`。同步修改 Runtime 的 `file_target/file_slot`、[host 参数校验](hosts/syscall/file/file.c) 和 [accept_job](hosts/syscall/file/worker.c)，保持第 5 节逐槽和组合操作检查。
+- 在 [目标类型](include/uk_syscall_types.h) 增加 `UK_HOST_FILE_TARGET_EXPORT`，仅用于 `OPEN`，要求只读打开且带 `UK_FILE_DIRECTORY`，复用 `target.token` 传导出 ID，其余目标字段为零。经 `file.open` 返回新的根目录 token 和有效的只读、Native 执行权限位。普通文件的 `OPEN` 也返回所属导出的 `UK_FILE_NATIVE_EXEC` 位。ID 只用于选根，不能当作已打开文件的 token。之后全部复用 `PATH(dir_token, path)` 和 `TOKEN(token)`。同步修改 Runtime 的 `file_target/file_slot`、[host 参数校验](hosts/syscall/file/file.c) 和 [accept_job](hosts/syscall/file/worker.c)，保持第 5 节逐槽和组合操作检查。
 - 每个 host 打开对象继承导出引用，改名时两个路径目标独立查表。只读由 host 导出和 guest 挂载共同收紧。host 拒绝对只读导出的可写打开、创建、截断、写入、改权限或属主、建目录、创建符号链接、删除及改名，返回 `EROFS`，包括 fd 变体和 `O_RDONLY | O_TRUNC`。guest 为修改操作取得实际挂载的写引用并配对释放，fd 存活期间保留可写打开所需的挂载引用。重新挂载或移交 fd 都不能放宽原授权。
 
 #### Linux 路径查找与 fd 创建
@@ -587,7 +587,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 
 1. **沿用一次 Linux 路径查找。** `struct filename` 保存本次查找的目录引用、挂载根和后缀。`fs/namei.c::kwfile_boundary` 按实际 `struct path` 识别挂载。未命中继续 guest 查找，命中后由对应操作消费结果，失败返回原错误。
 2. **在边界取走剩余路径。** `link_path_walk` 开始处理下一个分量前检查当前目录。命中时固定挂载根、基准目录引用及剩余路径，保留尾部斜杠和未展开完的 guest 链接后缀。RCU 遍历先转为有引用的遍历，无法固定时按原流程重试。在 `terminate_walk` 前保全结果。解析父目录和链接时可以在退出 RCU 后提交目录或链接查询，最终操作在结束遍历后提交。把分流结果传回原调用，不用通用 errno 猜测是否命中。
-3. **处理最后一个分量。** `path_openat` 在 `open_last_lookups` 进入挂载根后、`do_open` 前也检查一次。`path_lookupat` 在最终解析后同样检查，覆盖 `open("/work")`、`stat("/work/")`。打开根时相对根 token 打开 `.`，每次获得独立目录游标。保留 `do_sys_openat2` 的一次 `FD_ADD`，释放未用的临时 file，host 创建或截断只能执行一次。未实现的 `O_PATH`、`O_TMPFILE` 和解析约束在副作用前拒绝，`RESOLVE_NO_XDEV` 禁止穿越挂载。
+3. **处理最后一个分量。** `path_openat` 在 `open_last_lookups` 进入挂载根后、`do_open` 前也检查一次。`path_lookupat` 在最终解析后同样检查，覆盖 `open("/work")`、`stat("/work/")`。打开根时相对根 token 打开 `.`，每次获得独立目录游标。保留 `do_sys_openat2` 的一次 `FD_ADD`，释放未用的临时 file，host 创建或截断只能执行一次。未支持的 `O_PATH` 组合、`O_TMPFILE` 和解析约束在副作用前拒绝，`RESOLVE_NO_XDEV` 禁止穿越挂载。
 4. **按父目录分流名称修改。** 在 `path_parentat` 返回前覆盖父目录恰好是挂载根的情况。`mkdir("/work/new")` 可以直接提交尚不存在的名称。`unlink/rmdir/rename` 操作挂载点本身时保留 guest VFS 的挂载点保护，不能删除或改名导出根。重命名要等两端的父目录都解析并固定后再比较。例如 `renameat(work_fd, "a", AT_FDCWD, "/work/b")` 的两端能落到同一挂载。两个普通 guest 目标继续原流程，同一 `kwfilefs` 挂载提交一次 `RENAME`，跨挂载返回 `EXDEV`，即使两个挂载指向同一个 host 目录。
 5. **复用现有打开对象。** `struct kwfile` 持有可选的挂载根 `struct path` 引用，保留独立的 `struct file`、`kwfile_ops` 和 `kwfile_dir_ops`。这些已有的 Linux 分发入口继续负责用户缓冲区、偏移、目录游标、等待与最后释放。文件内容和属性由 host 执行，读写、枚举、同步和关闭无需重新查路径或增加一次 yield。挂载根自身持有的内部 token 不反向引用挂载，避免循环引用。
 
@@ -632,7 +632,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 
 | 功能 | 实际入口与改法 |
 | --- | --- |
-| 打开、创建、截断 | `fs/open.c::do_sys_openat2` 覆盖 `openat/openat2`。在 `build_open_flags` 和文件名复制之后，按 `do_file_open` 的查找结果选择后端。保留 `FD_ADD` 的 fd 预留与发布顺序。`creat` 由 `O_CREAT`、`O_WRONLY` 和 `O_TRUNC` 的组合表达。支持独占创建、目录打开、CLOEXEC、NOFOLLOW。追加写的能力和限制见下文。无法实现的 `RESOLVE_*`、`O_TMPFILE` 和首版未实现的 `O_PATH` 在 host 打开前返回 `EOPNOTSUPP`，包括 `O_PATH` 搭配 `O_NOFOLLOW`。另接路径 `truncate` 和 `do_ftruncate` 的 fd 分支。 |
+| 打开、创建、截断 | `fs/open.c::do_sys_openat2` 覆盖 `openat/openat2`。在 `build_open_flags` 和文件名复制之后，按 `do_file_open` 的查找结果选择后端。保留 `FD_ADD` 的 fd 预留与发布顺序。`creat` 由 `O_CREAT`、`O_WRONLY` 和 `O_TRUNC` 的组合表达。支持独占创建、目录打开、CLOEXEC、NOFOLLOW。追加写的能力和限制见下文。无法实现的 `RESOLVE_*`、`O_TMPFILE` 和 `O_PATH \| O_NOFOLLOW` 在 host 打开前返回 `EOPNOTSUPP`。仅启用 Native 挂载执行的 VM 支持普通 `O_PATH` 和按 FD 执行，Host 需要能够以只读方式打开该对象。另接路径 `truncate` 和 `do_ftruncate` 的 fd 分支。 |
 | 列出目录 | `openat(O_DIRECTORY)` 得到目录 fd。`fs/readdir.c::getdents64 → iterate_dir → kwfile_dir_ops.iterate_shared`。host 分批传文件名、类型、文件标识和位置 cookie，guest 用 `dir_emit` 填充 Linux 记录。输出区放不下时保留未交付条目，支持后续读取、EOF 和回到起点。 |
 | 读取元数据 | `fs/stat.c` 的 `newfstatat`、`newfstat`、`statx` 覆盖常见 libc 查询。`vfs_fstat`、`vfs_statx_fd` 都直接访问 `f_path`，要与 `vfs_statx` 的路径分支同时处理。包含 `AT_EMPTY_PATH` 和 `AT_SYMLINK_NOFOLLOW`。使用 host 路径或已开句柄填充清零的 `kstat`，复用 guest ABI 复制逻辑。只声明可提供的 `statx` 字段，核对 mode、UID、GID，检查时间、大小、inode 及设备号溢出。 |
 | 读写和定位 | `fs/read_write.c` 复用 `read_iter/write_iter`、`llseek`，覆盖 `read/write`、向量和定位读写。实现 `fsync/fdatasync`。短读写只推进已交付字节，`pread/pwrite` 不改变共享偏移。 |
@@ -1091,7 +1091,7 @@ H5.2 首轮 Windows 通过，iPhone 双核 `mix-close` 在第一道屏障发现�
 14. **验证 AFD 请求寿命。** 验证同一批次混合 AFD 完成与控制唤醒、重复控制包、关闭与重新布防竞争。覆盖提交失败、立即成功、挂起完成、取消与正常完成竞争、连续修改掩码、同批控制包和错误包。分开分配 AFD 的 `ApcContext` 与 `IO_STATUS_BLOCK`，验证取包、定向取消和分层基础句柄的所有权。核对每个已提交请求恰好回收一次，取消窗口内到达的数据可读，迟到完成不会投递给新 token。
 15. **验证 Windows 资源回收。** 用多个 VM 并发运行，保持 AFD 查询挂起时分别关闭 socket、停止和销毁 VM。检查没有回环控制连接，退出后 IOCP、AFD 句柄、在途请求与事件线程均归零。模拟 NT 入口缺失、设备打开失败和提供程序不支持，确认 VM 仍可启动，host socket 创建报错且无资源泄漏，已启用的文件读写仍能完成。
 16. **验证路径归属。** 只在 host 和 guest 各自新建的临时测试目录内操作，放入同名但内容不同的文件。挂载后比较绝对路径、相对路径、两类 dirfd 和已打开 fd 的结果。验证 guest 保留的同名文件不会因 host 侧缺失、拒绝或移动失败而被改写或删除。
-   - 测试挂载目录作为 cwd 时被改名、`CLONE_FS` 共享和独立复制。仅用网络时核对没有持有额外的 host 目录句柄。覆盖 `O_PATH`、时间修改、链接、特殊文件、文件系统查询和扩展属性的拒绝路径。对比 guest 同名文件的内容、元数据和目录项。
+   - 测试挂载目录作为 cwd 时被改名、`CLONE_FS` 共享和独立复制。仅用网络时核对没有持有额外的 host 目录句柄。覆盖不支持的 `O_PATH` 组合、时间修改、链接、特殊文件、文件系统查询和扩展属性的拒绝路径。对比 guest 同名文件的内容、元数据和目录项。
    - 禁用 `open` 时无法取得挂载根。另用创建时已禁用 `chdir` 的表成功挂载并 `open(O_DIRECTORY)`，随后 `fchdir` 须返回 `EOPNOTSUPP`，原 cwd 不变。
 17. **验证双向拷贝。** 用相同长度的读写分别验证整块提交和连续分配失败后的逐级降级。核对每一块的长度和偏移，并验证追加写分配失败时未提交任何写请求。 分别从 host 和 guest 准备空文件、二进制文件和跨多个缓冲区的文件，向另一侧拷贝。独立核对长度和每个字节，检查源数据不变。覆盖短写、空间不足、权限失败、共享删除、非 ASCII 名称及目录改名后原 fd 仍可查询。对已打开的两端尝试 `copy_file_range`，验证错误码和偏移不变，再用原 fd 读写完成拷贝。
 18. **验证等待只挂起调用任务。** UP 下用 host 测试屏障分别拦住文件工作线程和延迟文件结果交付（Windows 不得暂停共享取包线程），只有观测到同一 vCPU 上任务 B 运行、guest 定时器触发且 socket 回环收发成功，才放行任务 A 的文件操作。另测任务 A 阻塞在 `recv`、`accept`、连接或发送背压期间，任务 B 仍能运行并完成文件拷贝。设置独立 host 看门狗，超时只解除屏障并判失败，不能把解除后才发生的进展计为通过。SMP 下分别在 CPU 0 和从核固定两个任务重测。

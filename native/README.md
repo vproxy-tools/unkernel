@@ -3,9 +3,89 @@
 The Native backend runs on Windows x86_64, Linux x86_64 and AArch64, and
 Apple Silicon macOS. It loads Linux 7.3 (`arch/wasm` with `CONFIG_KW_NATIVE=y`)
 as a freestanding PIE for the host CPU. The kernel and kwemu run as native
-code, and guest programs remain unmodified AArch64 Linux binaries. Node.js 24
-uses the C Node-API addon and the existing JS device stack. The Go SDK and CLI
-load the same library with their own device stack.
+code. Ordinary guest programs remain unmodified AArch64 Linux binaries.
+On Linux, [native syscall forwarding](../NATIVE_SYSCALL.md) also supports
+trusted static and dynamically linked ELF programs for the host CPU,
+including glibc and musl programs using pthreads. With the kernel module loaded, the Go
+CLI defaults to 4096 native tasks per VM across all `--syscall-mount`
+exports marked `rx`, `x` or `rwx`. Task bindings, launch records and event
+queues are allocated dynamically on demand (O(live tasks) memory
+regardless of the configured ceiling). Each thread and each live emulation
+waiter uses one binding. Loading `unkernel.ko` requires root once, while running `unkernel` does not:
+pass `uid=<UID> [gid=<GID>] [mode=0600|0660]` when loading `unkernel.ko`
+(defaults: `uid=0 gid=0 mode=0600`) to authorize a regular user or group to
+open `/proc/unkernel` without `sudo`. Inside a nested guest VM, the built-in `/proc/unkernel` relay supports the same
+authorization via kernel command-line parameters (`unkernel.uid=<UID>
+unkernel.gid=<GID> unkernel.mode=0600`) or runtime `chown`/`chmod` on
+`/proc/unkernel`; the Go CLI's `DefaultCmdline` passes
+`unkernel.uid=1000 unkernel.gid=1000 unkernel.mode=0600` so the default guest
+`user` (uid 1000) can nest without `sudo`. A privileged launcher drops root
+credentials before executing a program from an export.
+
+Set `UK_NATIVE_TASK_LIMIT` to a decimal value from 1 to 262144 before
+creating the VM. `UK_NATIVE_QUEUE_LIMIT` limits queued submissions and
+defaults to the task limit. It accepts values from 1 to that limit.
+Running or blocked calls consume no queue space. The hot path exchanges
+requests, replies, and inline data slices via `UKN_EXCHANGE` (no shared window
+pool and no hot-path `poll()`), falling back to `UKN_TRANSFER` only for
+60–64 KiB overflow slices. Private buffers and guest user mappings still
+require memory. The host caches up to eight idle 68 KiB buffers per session and
+the guest caches one per vCPU. A cache miss allocates a new buffer without
+waiting for another call to return its buffer.
+The guest kernel also provides a built-in `/proc/unkernel` endpoint using
+Direct Session Delegation (`UKN_DELEGATE_SESSION` + `UKN_RESOLVE_EXEC` with a
+shared root `ukn_quota`) so nested unkernel instances run intra-layer native
+syscalls in O(1) and cross-layer `kwfilefs`/`exec` in O(N) to arbitrary depth.
+Install the matching v9 module, runtime and kernel.
+
+The proxy routes ordinary files, directories and inherited descriptors through
+the guest VFS, including local files, 9P shares and syscall mounts. Approved
+system libraries use read-only host files, represented in the guest by
+read-only anonymous placeholder files (`anon_inode:[uk-native-runtime]`).
+Private mappings of ordinary guest files fault in pages on demand and survive
+closing the descriptor.
+IPv4 and IPv6 TCP and UDP sockets follow the guest thread's network
+namespace, including direct networking through `--syscall-netns`.
+Native applications can wait on guest files, sockets and `eventfd` descriptors
+with `poll`, `select` and `epoll`. The first two also handle host runtime files.
+Interactive terminal `TCGETS`/`TCSETS*`/`TIOCGWINSZ` ioctls and `uname` are
+proxied to the guest so full interactive Go CLI `unkernel` instances can also
+nest recursively.
+Unix sockets, socket pairs and pipes live in the guest; native tasks do not
+send or receive descriptors via `SCM_RIGHTS` (pure emulated processes still do).
+Native processes can fork, wait for children, and copy their descriptor tables
+(independent processes cannot share FD tables, and `CLOSE_RANGE_UNSHARE` is
+rejected on shared tables). Each child consumes a task binding. Within one
+native launch tree, process IDs and directed signals use host identities.
+Each mounted launch starts a separate host session. Group signals from
+native programs select processes in that launch tree by host process
+group. Emulated senders use guest process groups. Both routes follow
+the target across exec, including a return to emulation.
+`sendfile` and `splice` support local guest files, pipes and TCP sockets.
+`execve` and `execveat` involving a native task (including after `vfork`)
+require a single-threaded thread-group leader with a private descriptor table;
+multithreaded parents can still `fork` or `posix_spawn` a child to exec across
+either mode. Pending descriptor installs can cause `EBUSY`.
+Cross-mode exec (`EMU -> Native` and `Native -> EMU`) inherits only guest
+stdio descriptors (`0..2`, no non-CLOEXEC extra descriptors or host runtime
+descriptors), requires no live or unreaped children and no pending signals,
+and returns `EOPNOTSUPP` before commit so callers can clean up and retry.
+Native children returning to emulation use the module's built-in immutable
+`shmem` waiter image to preserve a native parent's wait relationship until the
+emulated process exits. With a guest parent the host image exits at handoff
+after pre-commit confirmation.
+Emulated callers can signal a native process by its guest PID or
+through a guest pidfd, including process group delivery. Thread-directed
+pidfd signals and custom signal data for native targets return
+`EOPNOTSUPP`. A native parent can signal a child across execs using the
+PID returned at creation.
+Signals forwarded into a native launch tree report `SI_USER` with
+`si_pid = 0`. The host module requires a verifiable `kill_pid_info` entry
+to deliver them without exposing the runtime's PID.
+Shared mappings of guest files still require guest emulation.
+
+Node.js 24 uses the C Node-API addon and the existing JS device stack. The Go
+SDK and CLI load the same library with their own device stack.
 
 Design, memory model and milestone verification status are in
 [NATIVE_PLAN.md](../NATIVE_PLAN.md).
