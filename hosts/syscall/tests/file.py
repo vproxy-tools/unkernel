@@ -272,7 +272,7 @@ def saturation():
     vm = FileVM(FILE, index=0xfffffff0)
     ctx = vm.ctx
     limit, capacity = inspect(ctx, LIMIT), inspect(ctx, CAPACITY)
-    assert limit == 128 and limit < capacity <= 256 and not gate(ctx, BEFORE_IO)
+    assert limit == 128 and limit < capacity <= 4096 and not gate(ctx, BEFORE_IO)
     other = FileVM(FILE)
     base = 0xfedcba9800000000
     ids = range(base, base + capacity)

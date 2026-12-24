@@ -158,7 +158,7 @@ int main(int argc, char **argv)
         uk_exit_t event = uk_resume(vm);
         if (event.kind == UK_EXIT_HALT) {
             printf("halt=%d\n", event.exit_code);
-            ok = !event.exit_code && (uintptr_t)console.arena > UK_MAX_MEMORY_BYTES &&
+            ok = !event.exit_code && (uintptr_t)console.arena > 0x100000000ULL &&
                  uk_irq_word_offset(vm) >= console.rw && uk_linux_banner(vm) &&
                  strstr(console.log, "canary OK") &&
                  (!smp || strstr(console.log, "Brought up 1 node, 2 CPUs"));

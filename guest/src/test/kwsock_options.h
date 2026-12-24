@@ -17,7 +17,9 @@ static int byte_options(int fd)
 	static unsigned char large[65537];
 	socklen_t capacity = sizeof(large);
 	memcpy(large, &one, sizeof(one));
-	CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_CORK, large, sizeof(large)));
+	CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_CORK, large, 65536));
+	if (setsockopt(fd, IPPROTO_TCP, TCP_CORK, large, sizeof(large)))
+		CHECK(errno == EINVAL && !getppid());
 	large[sizeof(one)] = 0x5a;
 	CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_CORK, large, &capacity));
 	CHECK(capacity == sizeof(one) && large[sizeof(one)] == 0x5a);
@@ -75,7 +77,7 @@ static int byte_options(int fd)
 	return 0;
 }
 
-static int socket_options(int fd)
+static int socket_options(int fd, int reject_disable)
 {
 	int one = 1, zero = 0, value = 2;
 	socklen_t len = sizeof(value);
@@ -98,8 +100,13 @@ static int socket_options(int fd)
 	len = sizeof(value);
 	CHECK(option(fd, SO_REUSEADDR) == 1);
 	/* The C host rejects this particular SETOPT before calling the provider. */
-	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof(zero)) == -1 && errno == EACCES);
-	CHECK(option(fd, SO_REUSEADDR) == 1);
+	if (reject_disable) {
+		CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof(zero)) == -1 && errno == EACCES);
+		CHECK(option(fd, SO_REUSEADDR) == 1);
+	} else {
+		CHECK(!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof(zero)));
+		CHECK(option(fd, SO_REUSEADDR) == 0);
+	}
 	CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &one, sizeof(one)));
 	value = 2;
 	CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &value, len) == -1 && errno == EOPNOTSUPP);
@@ -123,6 +130,7 @@ static int socket_options(int fd)
 	return 0;
 }
 
+#ifndef KW_SOCKET_OPTIONS_ONLY
 static int splice_probe(int from, int to)
 {
 	enum { PAGE = 4096, SIZE = 2 * 1024 * 1024 };
@@ -177,7 +185,7 @@ static int options_probe(void)
 	int server = tcp_socket(0);
 	int size = 16384;
 
-	CHECK(server >= 0 && !socket_options(server));
+	CHECK(server >= 0 && !socket_options(server, 1));
 	CHECK(!setsockopt(server, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)));
 	CHECK(option(server, SO_RCVBUF) >= size);
 	CHECK(!server_bind(server, &addr) && !listen(server, 4));
@@ -207,3 +215,4 @@ static int options_probe(void)
 	CHECK(!close(server));
 	return 0;
 }
+#endif

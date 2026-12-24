@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 unkernel contributors
+export PATH=/bin
+mount -t proc proc /proc
+mkdir -p /rx
+mount -t kwfilefs -o ro kwfile:1 /rx
+if [ "$proxytest" = closed ]; then
+    "$proxyapp" <&- >/tmp/out 2>/tmp/err
+elif [ "$proxytest" != normal ] && [ "$proxytest" != missing ]; then
+    mkfifo /tmp/input
+    exec 3<>/tmp/input
+    "$proxyapp" <&3 3>&- >/tmp/out 2>/tmp/err
+else
+    (sleep 0.1; printf 'guest-inputab') | "$proxyapp" >/tmp/out 2>/tmp/err
+fi
+status=$?
+echo "GUEST status=$status out=[$(cat /tmp/out)] err=[$(cat /tmp/err)]"
+poweroff -f

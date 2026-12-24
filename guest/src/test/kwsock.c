@@ -685,7 +685,7 @@ static int probe(const char *name)
 	}
 	CHECK(!network_setup());
 	if (!strcmp(name, "interfaces"))
-		return interfaces_probe();
+		return interfaces_probe(AF_UNIX);
 	if (!strcmp(name, "dns"))
 		return dns_probe();
 	if (!strcmp(name, "ipv6"))

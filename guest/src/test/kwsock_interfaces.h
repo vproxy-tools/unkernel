@@ -104,7 +104,7 @@ static int interfaces_view(int fd, const struct sockaddr_in *addr, const struct 
 	return 0;
 }
 
-static int interfaces_probe(void)
+static int interfaces_probe(int control_family)
 {
 	struct sockaddr_in addr = {.sin_family = AF_INET}, mask = {.sin_family = AF_INET};
 	struct sockaddr_in loop = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -118,7 +118,7 @@ static int interfaces_probe(void)
 	CHECK(!bind(local, (void *)&addr, sizeof(addr)));
 
 	CHECK(!enter_hostnet());
-	int ctl = socket(AF_UNIX, SOCK_DGRAM, 0);
+	int ctl = socket(control_family, SOCK_DGRAM, 0);
 	CHECK(ctl >= 0 && !interfaces_setup(ctl, &addr) && !close(ctl));
 	int denied = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(denied >= 0 && bind(denied, (void *)&addr, sizeof(addr)) == -1 && errno == EADDRNOTAVAIL);

@@ -22,7 +22,7 @@ static struct {
     void *ctx;
     const char *mode, *reply;
     uint32_t groups, stage;
-    int blocked, ack, progress;
+    int blocked, ack, progress, proxy;
     uk_atomic_i32_t held, attached, stopped, detached;
     uk_atomic_i32_t notices, file_irqs, socket_irqs;
     uk_atomic_i32_t submitted, sent, received, would_block;
@@ -38,7 +38,8 @@ static struct {
 } test;
 
 static int is_mode(const char *name) { return !strcmp(test.mode, name); }
-static int socket_probe(void) { return is_mode("fault") || is_mode("alloc"); }
+static int socket_fault(void) { return !test.proxy && is_mode("fault"); }
+static int socket_probe(void) { return socket_fault() || is_mode("alloc"); }
 static int metric(uint32_t id) { return test.inspect(test.ctx, id); }
 
 static int completed(void)
@@ -252,11 +253,28 @@ static void check_held(void)
     CHECK(!completed());
 }
 
+/* Native mounts require the built-in attach, file and teardown callbacks
+ * for token validation. Observe the same provider through a UDP socket
+ * created by the emulated init before the first file submission. */
+static int64_t proxy_create(void *ctx, uk_syscall_req_t *req)
+{
+    if (!test.ctx) {
+        test.ctx = ctx;
+        CHECK(!metric(UK_FILE_STARTS) && !metric(UK_FILE_OUTSTANDING));
+        if (is_mode("full") || is_mode("cancel")) {
+            CHECK(!test.gate(ctx, UK_FILE_TEST_PRESSURE));
+            CHECK(metric(UK_FILE_CAPACITY) == 8 && metric(UK_FILE_WORKER_LIMIT) == 2);
+        }
+    }
+    CHECK(ctx == test.ctx);
+    return test.host.socket->create(ctx, req);
+}
+
 static int64_t trace_udp(void *ctx, uk_syscall_req_t *req)
 {
     CHECK(ctx == test.ctx && req->group == UK_SYSCALL_SOCKET);
     CHECK(req->op == UK_HOST_SOCKET_OP_SEND || req->op == UK_HOST_SOCKET_OP_RECV);
-    if (test.stage && !mixed())
+    if (test.stage && !mixed() && !is_mode("ring"))
         check_held();
     int send = req->op == UK_HOST_SOCKET_OP_SEND;
     int64_t rc = (send ? test.host.socket->send : test.host.socket->recv)(ctx, req);
@@ -266,7 +284,7 @@ static int64_t trace_udp(void *ctx, uk_syscall_req_t *req)
         uk_a_inc_i32(&test.would_block);
     if (rc > 0) {
         const void *data = send ? req->input : req->output;
-        if (is_mode("fault") && rc == 8)
+        if (socket_fault() && rc == 8)
             CHECK(!memcmp(data, "kw-fault", 8));
         else
             CHECK(rc == 4 && !memcmp(data, "file", 4));
@@ -311,15 +329,49 @@ static int64_t input(void *unused, uint64_t dst, uint64_t len)
     return (int64_t)n;
 }
 
+/* A single withheld IRQ leaves the real producer and consumer indices
+ * intact. Confirm both completed reads lose cancellation before waking
+ * the guest, including the one waiting for space beyond the last slot. */
+static int ring_barrier(void)
+{
+    static const char *markers[] = {"kwfile fillers", "kwfile last-slot", "kwfile backlog"};
+    if (test.ack < 3) {
+        if (!strstr(test.log, markers[test.ack]))
+            return 0;
+        int wanted = UK_RING_CAPACITY - 1 + test.ack;
+        if (metric(UK_FILE_DONE) < wanted)
+            return 1;
+        CHECK(metric(UK_FILE_DONE) == wanted && metric(UK_FILE_OUTSTANDING) == wanted);
+        CHECK(metric(UK_FILE_BACKLOG) == (test.ack == 2));
+        test.ack++;
+        test.reply = "ok\n";
+    } else if (strstr(test.log, "kwfile progress")) {
+        if (metric(UK_FILE_CANCEL_LATE) < 2)
+            return 1;
+        CHECK(metric(UK_FILE_CANCEL_LATE) == 2 && !metric(UK_FILE_CANCELED));
+        CHECK(metric(UK_FILE_DONE) == UK_RING_CAPACITY + 1 && metric(UK_FILE_BACKLOG) == 1);
+        CHECK(uk_a_load_i32(&test.sent) == 1 && uk_a_load_i32(&test.received) == 1);
+        printf("file ring=%u backlog=%d late-cancel=%d\n", UK_RING_CAPACITY,
+               metric(UK_FILE_BACKLOG), metric(UK_FILE_CANCEL_LATE));
+        test.progress = 1;
+        release_gate();
+    }
+    return 0;
+}
+
 /* A worker entering the test gate deliberately raises no IRQ. Only while
  * waiting to acknowledge a console barrier do we sample the gate state. */
 static int advance(void)
 {
     if (!test.ack && !uk_a_load_i32(&test.held) && strstr(test.log, "kwfile ready")) {
+        if (test.proxy)
+            CHECK(test.ctx && !metric(UK_FILE_OUTSTANDING));
         CHECK(!test.gate(test.ctx, test.stage));
         uk_a_xchg_i32(&test.held, 1);
         test.reply = "ok\n";
     }
+    if (is_mode("ring"))
+        return ring_barrier();
     if (!test.ack) {
         const char *marker = is_mode("full") ? "kwfile full" :
                              is_mode("cancel") ? "kwfile gate 2" : "kwfile gate 1";
@@ -396,7 +448,7 @@ static void drive(uk_vm_t *vm, unsigned cpus, const char *probe)
         }
         CHECK(e.kind == UK_EXIT_IDLE || e.kind == UK_EXIT_YIELD);
         int sampling = !test.progress && (benchmark() ? perf_barrier() :
-                       is_mode("fault") ? fault_barrier() : path_mode() ? path_barrier() :
+                       socket_fault() ? fault_barrier() : path_mode() ? path_barrier() :
                        with_fixture() ? mixed_barrier() : test.stage && advance());
         if (forced_stop() && test.progress) {
             uk_request_stop(vm);
@@ -446,16 +498,28 @@ static void verify_quiet(int notices, int file, int net)
 
 static void verify_cleanup(uk_config_t cfg)
 {
-    CHECK(uk_a_load_i32(&test.stopped) == 1 && uk_a_load_i32(&test.detached) == 1);
     int notices = uk_a_load_i32(&test.notices);
     int file = uk_a_load_i32(&test.file_irqs), net = uk_a_load_i32(&test.socket_irqs);
+    if (test.proxy) {
+        CHECK(test.progress && uk_a_load_i32(&test.sent) == 1 && uk_a_load_i32(&test.received) == 1);
+        if (forced_stop()) {
+            CHECK(test.contexts() == 1 && metric(UK_FILE_GATED) == 1);
+            uk_host_ops_t empty = {0};
+            cfg.ops = &empty;
+            uk_destroy(create(&cfg, NULL));
+            release_gate();
+        }
+        verify_quiet(notices, file, net);
+        return;
+    }
+    CHECK(uk_a_load_i32(&test.stopped) == 1 && uk_a_load_i32(&test.detached) == 1);
     if (benchmark()) {
         CHECK((file > 0) == bench_file() && (net > 0) == bench_net());
         verify_quiet(notices, file, net);
         perf_report(cfg.nr_cpus);
         return;
     }
-    int udp = is_mode("fault") ? 2 :
+    int udp = socket_fault() ? 2 :
               test.stage || is_mode("both") || mixed() || is_mode("alloc") || is_mode("no-read");
     int jobs = is_mode("full") ? 9 : is_mode("cancel") ? 3 :
                is_mode("disabled") || is_mode("irq-fail") || socket_probe() ? 0 : 1;
@@ -465,7 +529,7 @@ static void verify_cleanup(uk_config_t cfg)
     CHECK(uk_a_load_i32(&test.submitted) == jobs && test.consumed == results);
     CHECK((file > 0) == (results + test.setup > 0) && (net > 0) == (udp > 0));
     CHECK(uk_a_load_i32(&test.sent) == udp && uk_a_load_i32(&test.received) == udp);
-    CHECK(test.progress == (with_fixture() || test.stage || is_mode("fault")));
+    CHECK(test.progress == (with_fixture() || test.stage || socket_fault()));
     if (forced_stop()) {
         CHECK(test.contexts() == 1 && metric(UK_FILE_GATED) == 1 && metric(UK_FILE_STARTS) >= 1);
         uk_host_ops_t empty = {0};
@@ -512,6 +576,9 @@ static int64_t setup_cwd(void *ctx, uk_syscall_req_t *req)
 void check_file(const char *image, const char *initrd, unsigned cpus, const char *mode)
 {
     memset(&test, 0, sizeof(test));
+    test.proxy = !strncmp(mode, "native-", 7);
+    if (test.proxy)
+        mode += 7;
     int primary = !strncmp(mode, "cpu0-", 5);
     test.mode = primary ? mode + 5 : mode;
     test.reply = "";
@@ -525,9 +592,12 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
         test.stage = UK_FILE_BEFORE_CLOSE;
     else if (is_mode("mix-append") || is_mode("mix-stop"))
         test.stage = UK_FILE_AFTER_APPEND;
+    else if (is_mode("ring"))
+        test.stage = UK_FILE_HOLD_IRQ;
     else if (is_mode("delivery") || is_mode("stop"))
         test.stage = UK_FILE_BEFORE_DELIVERY;
-    else if (is_mode("wait") || is_mode("cancel") || is_mode("full"))
+    else if (is_mode("wait") || is_mode("cancel") || is_mode("full") ||
+             (test.proxy && is_mode("fault")))
         test.stage = UK_FILE_BEFORE_IO;
     test.blocked = is_mode("cancel") || is_mode("full") ? 2 : 1;
     init_host();
@@ -540,8 +610,10 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
             .close = test.host.file->close, .cancel = test.host.file->cancel
         };
     net.send = net.recv = trace_udp;
-    file.getcwd = is_mode("disabled") ? NULL : trace_getcwd;
-    file.ring = trace_ring;
+    if (!test.proxy) {
+        file.getcwd = is_mode("disabled") ? NULL : trace_getcwd;
+        file.ring = trace_ring;
+    }
     if (benchmark()) {
         perf_setup(&net, &file);
     } else if (mixed() || is_mode("inherit") || is_mode("loader")) {
@@ -599,16 +671,22 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
     }
 #endif
     uk_file_export_t export_dir = {.id = 1, .host_path = root};
+    if (test.proxy) {
+        net.create = proxy_create;
+        export_dir.read_only = UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC;
+    }
     file.export_count = 1;
     file.exports = &export_dir;
-    test.open = file.open;
-    file.open = open_export;
-    if (!directory)
-        file.chdir = setup_cwd;
     uk_syscall_table_t table = test.host;
-    table.attach = trace_attach;
-    table.request_stop = trace_stop;
-    table.detach = trace_detach;
+    if (!test.proxy) {
+        test.open = file.open;
+        file.open = open_export;
+        if (!directory)
+            file.chdir = setup_cwd;
+        table.attach = trace_attach;
+        table.request_stop = trace_stop;
+        table.detach = trace_detach;
+    }
     table.socket = test.groups & UK_SYSCALL_SOCKET ? &net : NULL;
     table.file = &file;
     uk_host_ops_t ops = {
@@ -622,6 +700,8 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
              probe, cpus,
              directory ? " /kwfile-fixture" : "",
              attrs_mode() || move_mode() ? " " : "", attrs_mode() || move_mode() ? attrs_platform() : "");
+    if (test.proxy)
+        snprintf(cmdline, sizeof(cmdline), "console=hvc0 rdinit=/hold-init -- %s %u", probe, cpus);
     uk_config_t cfg = {
         .abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = cpus, .memory_bytes = 512ULL << 20,
         .kernel_path = image, .initrd_path = initrd, .cmdline = cmdline, .ops = &ops
@@ -629,7 +709,7 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
     init_event(&test.wake);
     init_event(&test.finished);
     uk_vm_t *vm = create(&cfg, &table);
-    CHECK(uk_a_load_i32(&test.attached) == 1 && test.contexts() == 1);
+    CHECK(uk_a_load_i32(&test.attached) == !test.proxy && test.contexts() == 1);
     memset(&table, 0, sizeof(table));
     memset(&net, 0, sizeof(net));
     memset(&file, 0, sizeof(file));
@@ -658,7 +738,10 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
 #endif
     finish(&test.finished);
     finish(&test.wake);
-    printf("PASS file cpus=%u mode=%s\n", cpus, mode);
+    /* Forced stop may interrupt the Guest console mid-line. */
+    if (test.proxy && forced_stop())
+        putchar('\n');
+    printf("PASS %sfile cpus=%u mode=%s\n", test.proxy ? "native " : "", cpus, mode);
     fflush(stdout);
 }
 
@@ -672,7 +755,7 @@ int main(int argc, char **argv)
     const char *modes[] = {
         "bench-udp", "bench-tcp", "bench-read", "bench-write", "loader",
         "alloc", "fault", "cpu0-fault", "large", "fallback",
-        "file", "disabled", "both", "wait", "delivery", "full", "cancel", "stop", "early", "irq-fail",
+        "file", "disabled", "both", "wait", "delivery", "full", "cancel", "stop", "ring", "early", "irq-fail",
         "paths", "no-chdir", "no-open", "read", "stat-only", "no-read", "no-stat",
         "readdir", "no-readdir", "copy", "append", "write-errors", "no-write", "no-create", "no-truncate",
         "attrs", "no-chmod", "no-chown", "move", "no-mkdir", "no-unlink", "no-rename",
@@ -683,15 +766,25 @@ int main(int argc, char **argv)
 #endif
     };
     int ran = 0;
+    /* These tests need the optional Linux module and a host-ABI ELF
+     * in the working directory. Keep them out of the default matrix. */
+    int proxy = argc >= 6 && !strncmp(argv[5], "native-", 7);
     for (unsigned cpus = 1; cpus <= 2; ++cpus) {
         if (argc == 7 && cpus != (unsigned)(argv[6][0] - '0'))
             continue;
         for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             const char *mode = modes[i];
+            if (!proxy && !strcmp(mode, "ring"))
+                continue;
             /* The loader probe needs the extra distro files in dns.cpio. */
             if (argc < 6 && !strcmp(mode, "loader"))
                 continue;
-            if (argc >= 6 && strcmp(argv[5], mode))
+            if (argc >= 6 && strcmp(argv[5] + (proxy ? 7 : 0), mode))
+                continue;
+            if (proxy && strcmp(mode, "wait") && strcmp(mode, "delivery") &&
+                strcmp(mode, "cpu0-wait") && strcmp(mode, "cpu0-delivery") &&
+                strcmp(mode, "full") && strcmp(mode, "cancel") && strcmp(mode, "stop") &&
+                strcmp(mode, "ring") && strcmp(mode, "fault"))
                 continue;
             int special = !strcmp(mode, "early") || !strcmp(mode, "irq-fail") ||
                           !strcmp(mode, "alloc") || !strcmp(mode, "fallback");
@@ -699,7 +792,7 @@ int main(int argc, char **argv)
                 continue;
             if (cpus == 1 && !strncmp(mode, "cpu0-", 5))
                 continue;
-            check_file(argv[special ? 4 : cpus], argv[3], cpus, mode);
+            check_file(argv[special ? 4 : cpus], argv[3], cpus, proxy ? argv[5] : mode);
             ++ran;
         }
     }
