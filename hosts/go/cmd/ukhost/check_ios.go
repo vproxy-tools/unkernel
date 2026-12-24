@@ -122,9 +122,10 @@ func check(cfg uk.Config, mode string) error {
 	defer cancel()
 	fmt.Printf("VM ram=%d cpus=%d mode=%s\n", cfg.MemoryMiB, cfg.CPUs, mode)
 	var link *testLink
-	if mode == "public" || mode == "allow" || mode == "deny" {
+	if mode == "public" || mode == "allow" || mode == "deny" || mode == "ipv6-allow" || mode == "ipv6-deny" {
 		opts := *cfg.NAT
-		opts.AllowHostLoopback = mode == "allow"
+		opts.AllowHostLoopback = mode == "allow" || mode == "ipv6-allow"
+		opts.IPv6 = mode == "ipv6-allow" || mode == "ipv6-deny"
 		dev, err := nat.New(opts)
 		if err != nil {
 			return err
@@ -176,7 +177,7 @@ func check(cfg uk.Config, mode string) error {
 		if err = run(ctx, vm, "echo ios-persistent >/data/ios-check && sync"); err != nil {
 			return err
 		}
-	} else {
+	} else if mode != "ipv6-allow" && mode != "ipv6-deny" {
 		if err = run(ctx, vm, "cat /data/ios-check", "ios-persistent"); err != nil {
 			return err
 		}
@@ -186,6 +187,11 @@ func check(cfg uk.Config, mode string) error {
 	}
 	if mode == "allow" || mode == "deny" {
 		if err = controlled(ctx, vm, link, mode == "allow"); err != nil {
+			return err
+		}
+	}
+	if mode == "ipv6-allow" || mode == "ipv6-deny" {
+		if err = controlledIPv6(ctx, vm, link, mode == "ipv6-allow"); err != nil {
 			return err
 		}
 	}
@@ -283,6 +289,113 @@ func controlled(ctx context.Context, vm *uk.VM, link *testLink, allow bool) erro
 	}()
 	_, port, _ = net.SplitHostPort(u.LocalAddr().String())
 	return run(ctx, vm, "echo UDP_OK | nc -u -w 2 10.0.2.2 "+port+"; true", "UDP_OK")
+}
+
+func findHostIPv6() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var ula string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil || ipNet.IP.To4() != nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			ln, lerr := net.Listen("tcp6", net.JoinHostPort(ip.String(), "0"))
+			if lerr != nil {
+				continue
+			}
+			_ = ln.Close()
+			if ip[0]&0xe0 == 0x20 {
+				return ip.String()
+			}
+			if ula == "" {
+				ula = ip.String()
+			}
+		}
+	}
+	return ula
+}
+
+func controlledIPv6(ctx context.Context, vm *uk.VM, link *testLink, allow bool) error {
+	wait := "for i in $(seq 1 60); do " +
+		"if ip addr show dev eth0 | grep -q 'fd00:10:0:2:' && " +
+		"! ip addr show dev eth0 | grep -q 'tentative' && " +
+		"ip -6 route | grep -q '^default '; then ip addr show dev eth0; ip -6 route; exit 0; fi; " +
+		"sleep 0.2; done; ip addr show dev eth0; ip -6 route; exit 1"
+	if err := run(ctx, vm, wait, "fd00:10:0:2:"); err != nil {
+		return err
+	}
+	if err := run(ctx, vm, "ping -6 -c 2 -W 2 fd00:10:0:2::2", "0% packet loss"); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "TCP6_LOOP_OK") })}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close(); _ = ln.Close() }()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	loopCmd := "wget -T 4 -qO- 'http://[fd00:10:0:2::2]:" + port + "/'"
+
+	if concrete := findHostIPv6(); concrete != "" {
+		cLn, err := net.Listen("tcp6", net.JoinHostPort(concrete, "0"))
+		if err != nil {
+			return err
+		}
+		cSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "TCP6_CONCRETE_OK") })}
+		go func() { _ = cSrv.Serve(cLn) }()
+		defer func() { _ = cSrv.Close(); _ = cLn.Close() }()
+		_, cPort, _ := net.SplitHostPort(cLn.Addr().String())
+		fmt.Println("HOST IPV6 CONCRETE", concrete, cPort)
+		if err := run(ctx, vm, "wget -T 5 -qO- 'http://["+concrete+"]:"+cPort+"/'", "TCP6_CONCRETE_OK"); err != nil {
+			return err
+		}
+	}
+
+	if !allow {
+		if err := run(ctx, vm, "! "+loopCmd); err != nil {
+			return err
+		}
+		if link.Stats().BlockedLoopback == 0 {
+			return fmt.Errorf("no blocked IPv6 loopback request")
+		}
+		return nil
+	}
+	if err := run(ctx, vm, loopCmd, "TCP6_LOOP_OK"); err != nil {
+		return err
+	}
+	if err := run(ctx, vm, "nslookup -type=AAAA host.unkernel.internal fd00:10:0:2::3", "fd00:10:0:2::2"); err != nil {
+		return err
+	}
+	u, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		return err
+	}
+	defer u.Close()
+	go func() {
+		b := make([]byte, 128)
+		n, a, err := u.ReadFrom(b)
+		if err == nil {
+			u.WriteTo(b[:n], a)
+		}
+	}()
+	_, uPort, _ := net.SplitHostPort(u.LocalAddr().String())
+	return run(ctx, vm, "echo UDP6_LOOP_OK | nc -u -w 2 fd00:10:0:2::2 "+uPort+"; true", "UDP6_LOOP_OK")
 }
 
 func internet(ctx context.Context, vm *uk.VM, s *shell, link *testLink) error {

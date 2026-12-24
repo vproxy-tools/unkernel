@@ -183,7 +183,7 @@ func TestG2b_NATExternalInternetAccess(t *testing.T) {
 		}
 	}()
 
-	// Default AllowHostLoopback=false: verify real external DNS + HTTPS via apk update!
+	// Exercise the NAT resolver independently of the Alpine mirror.
 	vm, err := Start(context.Background(), Config{
 		Distro:    "alpine",
 		MemoryMiB: 512,
@@ -199,21 +199,41 @@ func TestG2b_NATExternalInternetAccess(t *testing.T) {
 
 	waitGuestDHCP(t, ctx, vm)
 
-	host, update, err := testnet.Alpine()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Alpine HTTPS host: %s", host)
-	res, err := vm.Exec(ctx, "sh", []string{"-c", update}, ExecOptions{User: "root"})
-	if err != nil || res.ExitCode != 0 {
-		t.Fatalf("apk update failed: err=%v exit=%d\nstdout:\n%s\nstderr:\n%s",
-			err, res.ExitCode, string(res.Stdout), string(res.Stderr))
-	}
-	out := string(res.Stdout)
-	if !strings.Contains(out, "OK:") {
-		t.Fatalf("expected apk update OK, got:\n%s", out)
-	}
-	t.Logf("apk update output:\n%s", strings.TrimSpace(out))
+	t.Run("DNS", func(t *testing.T) {
+		const domain = "www.bing.com"
+		const resolver = "10.0.2.3"
+		res, err := vm.Exec(ctx, "timeout", []string{"15", "nslookup", "-type=A", domain, resolver})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("nslookup %s failed: err=%v exit=%d\nstdout:\n%s\nstderr:\n%s",
+				domain, err, res.ExitCode, res.Stdout, res.Stderr)
+		}
+		// BusyBox also prints the resolver's own address before the answer.
+		for _, field := range strings.Fields(string(res.Stdout)) {
+			if ip := net.ParseIP(field); ip.To4() != nil && field != resolver {
+				t.Logf("%s resolved to %s", domain, ip)
+				return
+			}
+		}
+		t.Fatalf("no IPv4 answer for %s:\n%s", domain, res.Stdout)
+	})
+
+	t.Run("AlpineHTTPS", func(t *testing.T) {
+		host, update, err := testnet.Alpine()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Alpine HTTPS host: %s", host)
+		res, err := vm.Exec(ctx, "sh", []string{"-c", update}, ExecOptions{User: "root"})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("apk update failed: err=%v exit=%d\nstdout:\n%s\nstderr:\n%s",
+				err, res.ExitCode, string(res.Stdout), string(res.Stderr))
+		}
+		out := string(res.Stdout)
+		if !strings.Contains(out, "OK:") {
+			t.Fatalf("expected apk update OK, got:\n%s", out)
+		}
+		t.Logf("apk update output:\n%s", strings.TrimSpace(out))
+	})
 
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelShut()
@@ -318,4 +338,277 @@ func TestG2b_NAT20RoundsZeroLeakHardGate(t *testing.T) {
 	if memDelta > 64 {
 		t.Fatalf("G2b memory leak: delta=%.2f MiB (before=%.2f after=%.2f)", memDelta, before.PrivateMiB, after.PrivateMiB)
 	}
+}
+
+func findHostNonLoopbackIPv6() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var ula string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipNet.IP
+			if ip == nil || ip.To4() != nil {
+				continue
+			}
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			// Verify we can actually bind+dial this IPv6 address locally.
+			ln, lerr := net.Listen("tcp6", net.JoinHostPort(ip.String(), "0"))
+			if lerr != nil {
+				continue
+			}
+			_ = ln.Close()
+			if ip[0]&0xe0 == 0x20 {
+				return ip.String() // prefer global unicast (2000::/3)
+			}
+			if ula == "" {
+				ula = ip.String()
+			}
+		}
+	}
+	return ula
+}
+
+func waitGuestIPv6SLAAC(t *testing.T, ctx context.Context, vm *VM) {
+	t.Helper()
+	res, err := vm.Exec(ctx, "sh", []string{"-c",
+		"for i in $(seq 1 60); do " +
+			"if ip addr show dev eth0 | grep -q 'fd00:10:0:2:' && " +
+			"! ip addr show dev eth0 | grep -q 'tentative' && " +
+			"ip -6 route | grep -q '^default '; then exit 0; fi; " +
+			"sleep 0.2; done; ip addr show dev eth0; ip -6 route; exit 1",
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("guest eth0 never acquired SLAAC IPv6: err=%v exit=%d stdout=%s stderr=%s",
+			err, res.ExitCode, string(res.Stdout), string(res.Stderr))
+	}
+}
+
+func TestG2b_NATIPv6(t *testing.T) {
+	defer func() {
+		if err := goleak.Find(); err != nil {
+			dumpGoroutineProfile(t)
+			t.Fatalf("goroutine leak after IPv6 NAT test: %v", err)
+		}
+	}()
+
+	// 1. Verify IPv6 is disabled by default (no SLAAC fd00:10:0:2::/64).
+	t.Run("disabled_by_default", func(t *testing.T) {
+		vm, err := Start(context.Background(), Config{
+			Distro:    "alpine",
+			MemoryMiB: 512,
+			NAT:       &NATConfig{},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer vm.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		waitGuestDHCP(t, ctx, vm)
+		res, err := vm.Exec(ctx, "sh", []string{"-c", "ip addr show dev eth0"})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("ip -6 addr failed: err=%v exit=%d", err, res.ExitCode)
+		}
+		if strings.Contains(string(res.Stdout), "fd00:10:0:2:") {
+			t.Fatalf("unexpected SLAAC IPv6 when IPv6=false: %s", string(res.Stdout))
+		}
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelShut()
+		_, _ = vm.Shutdown(shutCtx)
+	})
+
+	// Start IPv6 loopback HTTP + UDP servers on [::1]:0.
+	loopLn, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("listen tcp6 [::1]:0: %v", err)
+	}
+	loopSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "HOST_V6_LOOPBACK:%s", r.URL.Path)
+	})}
+	go func() { _ = loopSrv.Serve(loopLn) }()
+	defer func() { _ = loopSrv.Close(); _ = loopLn.Close() }()
+	_, loopPort, _ := net.SplitHostPort(loopLn.Addr().String())
+
+	loopUDP, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("listen udp6 [::1]:0: %v", err)
+	}
+	defer loopUDP.Close()
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, addr, err := loopUDP.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = loopUDP.WriteTo(buf[:n], addr)
+		}
+	}()
+	_, loopUDPPort, _ := net.SplitHostPort(loopUDP.LocalAddr().String())
+
+	// Also start concrete non-loopback IPv6 HTTP + UDP servers if host has one.
+	concreteIP := findHostNonLoopbackIPv6()
+	var concretePort, concreteUDPPort string
+	if concreteIP != "" {
+		t.Logf("using concrete host IPv6 address: %s", concreteIP)
+		cLn, err := net.Listen("tcp6", net.JoinHostPort(concreteIP, "0"))
+		if err != nil {
+			t.Fatalf("listen tcp6 [%s]:0: %v", concreteIP, err)
+		}
+		cSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = fmt.Fprintf(w, "HOST_V6_CONCRETE:%s", r.URL.Path)
+		})}
+		go func() { _ = cSrv.Serve(cLn) }()
+		defer func() { _ = cSrv.Close(); _ = cLn.Close() }()
+		_, concretePort, _ = net.SplitHostPort(cLn.Addr().String())
+
+		cUDP, err := net.ListenPacket("udp6", net.JoinHostPort(concreteIP, "0"))
+		if err != nil {
+			t.Fatalf("listen udp6 [%s]:0: %v", concreteIP, err)
+		}
+		defer cUDP.Close()
+		go func() {
+			buf := make([]byte, 256)
+			for {
+				n, addr, err := cUDP.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = cUDP.WriteTo(buf[:n], addr)
+			}
+		}()
+		_, concreteUDPPort, _ = net.SplitHostPort(cUDP.LocalAddr().String())
+	} else {
+		t.Log("no non-loopback host IPv6 address found; skipping concrete IPv6 subcheck")
+	}
+
+	// 2. IPv6 enabled, AllowHostLoopback=false: loopback denied, concrete IPv6 allowed!
+	t.Run("deny_loopback_allow_concrete", func(t *testing.T) {
+		vm, err := Start(context.Background(), Config{
+			Distro:    "alpine",
+			MemoryMiB: 512,
+			NAT: &NATConfig{
+				IPv6:              true,
+				AllowHostLoopback: false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer vm.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		waitGuestDHCP(t, ctx, vm)
+		waitGuestIPv6SLAAC(t, ctx, vm)
+
+		// Gateway ICMPv6 echo must work.
+		res, err := vm.Exec(ctx, "ping", []string{"-6", "-c", "2", "-W", "2", "fd00:10:0:2::2"})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("ping6 fd00:10:0:2::2 failed: err=%v exit=%d out=%s err=%s", err, res.ExitCode, res.Stdout, res.Stderr)
+		}
+
+		// Host IPv6 loopback alias MUST be blocked by default.
+		blocked, err := vm.Exec(ctx, "sh", []string{"-c",
+			fmt.Sprintf("wget -T 3 -qO- 'http://[fd00:10:0:2::2]:%s/secret'", loopPort),
+		})
+		if err == nil && blocked.ExitCode == 0 && strings.Contains(string(blocked.Stdout), "HOST_V6_LOOPBACK") {
+			t.Fatalf("SECURITY FAILURE: IPv6 host loopback was NOT blocked! out=%q", string(blocked.Stdout))
+		}
+		if vm.natDev.Stats().BlockedLoopback == 0 {
+			t.Fatalf("expected BlockedLoopback > 0, got %+v", vm.natDev.Stats())
+		}
+
+		// Concrete non-loopback IPv6 TCP + UDP MUST succeed even with AllowHostLoopback=false.
+		if concreteIP != "" {
+			cRes, err := vm.Exec(ctx, "sh", []string{"-c",
+				fmt.Sprintf("wget -T 5 -qO- 'http://[%s]:%s/v6tcp'", concreteIP, concretePort),
+			})
+			if err != nil || cRes.ExitCode != 0 || !strings.Contains(string(cRes.Stdout), "HOST_V6_CONCRETE:/v6tcp") {
+				t.Fatalf("concrete IPv6 TCP failed: err=%v exit=%d out=%q err=%q", err, cRes.ExitCode, cRes.Stdout, cRes.Stderr)
+			}
+			uRes, err := vm.Exec(ctx, "sh", []string{"-c",
+				fmt.Sprintf("echo UDP6_CONCRETE_OK | nc -u -w 2 %s %s; true", concreteIP, concreteUDPPort),
+			})
+			if err != nil || !strings.Contains(string(uRes.Stdout), "UDP6_CONCRETE_OK") {
+				t.Fatalf("concrete IPv6 UDP failed: err=%v exit=%d out=%q err=%q", err, uRes.ExitCode, uRes.Stdout, uRes.Stderr)
+			}
+
+			// Wait past Linux's 5s NUD DELAY->PROBE cycle to ensure unicast NS probes
+			// receive a Neighbor Advertisement with R=1 (keeping default route alive).
+			nudRes, err := vm.Exec(ctx, "sh", []string{"-c",
+				fmt.Sprintf("sleep 7 && ip -6 route && echo '---NEIGH---' && ip -6 neigh && wget -T 5 -qO- 'http://[%s]:%s/after_nud'", concreteIP, concretePort),
+			})
+			if err != nil || nudRes.ExitCode != 0 ||
+				!strings.Contains(string(nudRes.Stdout), "default via fe80::5054:ff:fe12:3402") ||
+				!strings.Contains(string(nudRes.Stdout), "router") ||
+				!strings.Contains(string(nudRes.Stdout), "HOST_V6_CONCRETE:/after_nud") {
+				t.Fatalf("IPv6 default route lost after NUD probe: err=%v exit=%d out=%q err=%q", err, nudRes.ExitCode, nudRes.Stdout, nudRes.Stderr)
+			}
+		}
+
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelShut()
+		_, _ = vm.Shutdown(shutCtx)
+	})
+
+	// 3. IPv6 enabled, AllowHostLoopback=true: loopback TCP6 + UDP6 + AAAA DNS all work!
+	t.Run("allow_host_loopback_v6", func(t *testing.T) {
+		vm, err := Start(context.Background(), Config{
+			Distro:    "alpine",
+			MemoryMiB: 512,
+			NAT: &NATConfig{
+				IPv6:              true,
+				AllowHostLoopback: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer vm.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		waitGuestDHCP(t, ctx, vm)
+		waitGuestIPv6SLAAC(t, ctx, vm)
+
+		res, err := vm.Exec(ctx, "sh", []string{"-c",
+			fmt.Sprintf("nslookup -type=AAAA host.unkernel.internal 10.0.2.3 && "+
+				"wget -T 5 -qO- 'http://[fd00:10:0:2::2]:%s/v6loop' && echo '' && "+
+				"echo UDP6_LOOP_OK | nc -u -w 2 fd00:10:0:2::2 %s; true",
+				loopPort, loopUDPPort),
+		})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("IPv6 loopback test failed: err=%v exit=%d out=%q err=%q", err, res.ExitCode, res.Stdout, res.Stderr)
+		}
+		out := string(res.Stdout)
+		if !strings.Contains(out, "fd00:10:0:2::2") ||
+			!strings.Contains(out, "HOST_V6_LOOPBACK:/v6loop") ||
+			!strings.Contains(out, "UDP6_LOOP_OK") {
+			t.Fatalf("unexpected IPv6 loopback output: %q", out)
+		}
+
+		// Also verify DNS over IPv6 ([fd00:10:0:2::3]:53).
+		dns6, err := vm.Exec(ctx, "nslookup", []string{"-type=AAAA", "host.unkernel.internal", "fd00:10:0:2::3"})
+		if err != nil || dns6.ExitCode != 0 || !strings.Contains(string(dns6.Stdout), "fd00:10:0:2::2") {
+			t.Fatalf("DNS over IPv6 failed: err=%v exit=%d out=%q err=%q", err, dns6.ExitCode, dns6.Stdout, dns6.Stderr)
+		}
+
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelShut()
+		_, _ = vm.Shutdown(shutCtx)
+	})
 }

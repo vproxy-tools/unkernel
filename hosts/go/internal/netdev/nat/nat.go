@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -37,6 +38,7 @@ const (
 	tcpRecvBufSize int         = 256 * 1024
 	udpIdleTimeout             = 30 * time.Second
 	dialTimeout                = 10 * time.Second
+	maxDNSInFlight             = 64
 )
 
 var (
@@ -66,8 +68,16 @@ type Options struct {
 	// GuestIP overrides the IPv4 address handed out by DHCP (default "10.0.2.15").
 	GuestIP string
 	// AllowHostLoopback controls whether the guest can reach host loopback
-	// (10.0.2.2, 127.0.0.0/8, ::1). Defaults to false (blocked with TCP RST / drop).
+	// (10.0.2.2, 127.0.0.0/8, ::1, and fd00:10:0:2::2 when IPv6 is enabled).
+	// Defaults to false (blocked with TCP RST / drop).
 	AllowHostLoopback bool
+	// IPv6 enables SLAAC IPv6 (fd00:10:0:2::/64), TCPv6/UDPv6 NAT66, ICMPv6
+	// gateway echo, and DNS AAAA resolution. Defaults to false.
+	IPv6 bool
+	// GatewayIPv6 optionally overrides the virtual IPv6 gateway (default "fd00:10:0:2::2").
+	GatewayIPv6 string
+	// DNSIPv6 optionally overrides the virtual IPv6 DNS server (default "fd00:10:0:2::3").
+	DNSIPv6 string
 	// PortForwards exposes guest TCP services on host addresses.
 	PortForwards []PortForward
 	// Log receives optional diagnostic messages.
@@ -99,6 +109,11 @@ type Device struct {
 	gwIP              [4]byte
 	dnsIP             [4]byte
 	guestIP           [4]byte
+	ipv6              bool
+	gwLLIP6           [16]byte
+	gwIP6             [16]byte
+	dnsIP6            [16]byte
+	prefixIP6         [16]byte
 	allowHostLoopback bool
 	logFn             func(string, ...any)
 
@@ -113,7 +128,8 @@ type Device struct {
 	deliverMu sync.RWMutex
 	deliver   func([]byte)
 
-	txCh chan []byte
+	txCh   chan []byte
+	dnsSem chan struct{}
 
 	// Lifecycle tracking: mu guards closed, conns, listeners, and wg.Add so Close()
 	// can never race with spawning new goroutines.
@@ -153,17 +169,28 @@ func New(opts Options) (*Device, error) {
 	gwIP := parseIPv4OrDefault(opts.GatewayIP, defaultGatewayIP)
 	dnsIP := parseIPv4OrDefault(opts.DNSIP, defaultDNSIP)
 	guestIP := parseIPv4OrDefault(opts.GuestIP, defaultGuestIP)
+	gwLLIP6 := macToLinkLocalIPv6(gatewayMAC)
+	gwIP6 := parseIPv6OrDefault(opts.GatewayIPv6, defaultGatewayIPv6)
+	dnsIP6 := parseIPv6OrDefault(opts.DNSIPv6, defaultDNSIPv6)
+	var prefixIP6 [16]byte
+	copy(prefixIP6[:8], gwIP6[:8])
 
+	netProtos := []stack.NetworkProtocolFactory{
+		arp.NewProtocol,
+		ipv4.NewProtocol,
+	}
+	transProtos := []stack.TransportProtocolFactory{
+		tcp.NewProtocol,
+		udp.NewProtocol,
+		icmp.NewProtocol4,
+	}
+	if opts.IPv6 {
+		netProtos = append(netProtos, ipv6.NewProtocol)
+		transProtos = append(transProtos, icmp.NewProtocol6)
+	}
 	s := stack.New(stack.Options{
-		NetworkProtocols: []stack.NetworkProtocolFactory{
-			arp.NewProtocol,
-			ipv4.NewProtocol,
-		},
-		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
-			udp.NewProtocol,
-			icmp.NewProtocol4,
-		},
+		NetworkProtocols:   netProtos,
+		TransportProtocols: transProtos,
 	})
 
 	chEP := channel.New(2048, mtu, tcpip.LinkAddress(gatewayMAC[:]))
@@ -204,6 +231,24 @@ func New(opts Options) (*Device, error) {
 		}
 	}
 
+	if opts.IPv6 {
+		for _, ip6 := range [][16]byte{gwLLIP6, gwIP6, dnsIP6} {
+			pa := tcpip.ProtocolAddress{
+				Protocol: ipv6.ProtocolNumber,
+				AddressWithPrefix: tcpip.AddressWithPrefix{
+					Address:   tcpip.AddrFrom16(ip6),
+					PrefixLen: 64,
+				},
+			}
+			if err := s.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
+				chEP.Close()
+				s.Close()
+				s.Wait()
+				return nil, fmt.Errorf("nat: AddProtocolAddress6(%v): %v", net.IP(ip6[:]), err)
+			}
+		}
+	}
+
 	// Enable promiscuous + spoofing so gVisor intercepts all guest outbound IPs.
 	if err := s.SetPromiscuousMode(nicID, true); err != nil {
 		chEP.Close()
@@ -218,12 +263,19 @@ func New(opts Options) (*Device, error) {
 		return nil, fmt.Errorf("nat: SetSpoofing: %v", err)
 	}
 
-	s.SetRouteTable([]tcpip.Route{
+	routes := []tcpip.Route{
 		{
 			Destination: header.IPv4EmptySubnet,
 			NIC:         nicID,
 		},
-	})
+	}
+	if opts.IPv6 {
+		routes = append(routes, tcpip.Route{
+			Destination: header.IPv6EmptySubnet,
+			NIC:         nicID,
+		})
+	}
+	s.SetRouteTable(routes)
 
 	// Bind configured Host -> Guest TCP port forward listeners early so errors surface immediately.
 	var listeners []forwardListener
@@ -262,6 +314,11 @@ func New(opts Options) (*Device, error) {
 		gwIP:              gwIP,
 		dnsIP:             dnsIP,
 		guestIP:           guestIP,
+		ipv6:              opts.IPv6,
+		gwLLIP6:           gwLLIP6,
+		gwIP6:             gwIP6,
+		dnsIP6:            dnsIP6,
+		prefixIP6:         prefixIP6,
 		allowHostLoopback: opts.AllowHostLoopback,
 		logFn:             opts.Log,
 		stack:             s,
@@ -269,6 +326,7 @@ func New(opts Options) (*Device, error) {
 		ctx:               ctx,
 		cancel:            cancel,
 		txCh:              make(chan []byte, 2048),
+		dnsSem:            make(chan struct{}, maxDNSInFlight),
 		conns:             make(map[io.Closer]struct{}),
 		listeners:         listeners,
 		proxyToReal:       make(map[[4]byte][4]byte),
@@ -418,17 +476,47 @@ func (d *Device) deliverToGuest(frame []byte) {
 }
 
 func (d *Device) txLoop() {
+	var raCh <-chan time.Time
+	if d.ipv6 {
+		// RFC 4861 periodic unsolicited Router Advertisement (600s = 1/3 of 1800s lifetime)
+		// keeps the guest's default IPv6 route refreshed in long-running VMs.
+		raTicker := time.NewTicker(600 * time.Second)
+		defer raTicker.Stop()
+		raCh = raTicker.C
+	}
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
+		case <-raCh:
+			ra := buildRouterAdvertisementFrame(allNodesMAC, gatewayMAC, d.gwLLIP6, allNodesIPv6, d.prefixIP6, d.dnsIP6, d.mtu)
+			d.deliverToGuest(ra)
 		case frame := <-d.txCh:
 			d.txFrames.Add(1)
 			// Fast-path L2 DHCPv4 server (avoids 0.0.0.0 -> 255.255.255.255 gVisor routing edge cases).
 			if reply, ok := tryHandleDHCP(frame, gatewayMAC, d.gwIP, d.dnsIP, d.guestIP, uint16(d.mtu)); ok {
 				d.dhcpReplies.Add(1)
 				d.deliverToGuest(reply)
+				if d.ipv6 {
+					// Send an unsolicited Router Advertisement right after DHCP so
+					// SLAAC converges immediately even if an early RS was missed.
+					ra := buildRouterAdvertisementFrame(allNodesMAC, gatewayMAC, d.gwLLIP6, allNodesIPv6, d.prefixIP6, d.dnsIP6, d.mtu)
+					d.deliverToGuest(ra)
+				}
 				continue
+			}
+			// Fast-path L2 ICMPv6 NDP (RS -> RA, NS -> NA with R=1 for router, guest DAD drop).
+			if d.ipv6 {
+				if reply, ok := tryHandleRouterSolicitation(frame, gatewayMAC, d.gwLLIP6, d.prefixIP6, d.dnsIP6, d.mtu); ok {
+					d.deliverToGuest(reply)
+					continue
+				}
+				if reply, handled := tryHandleNeighborSolicitation(frame, gatewayMAC, d.gwLLIP6, d.gwIP6, d.dnsIP6); handled {
+					if reply != nil {
+						d.deliverToGuest(reply)
+					}
+					continue
+				}
 			}
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 				Payload: buffer.MakeWithData(frame),
@@ -502,16 +590,57 @@ func (d *Device) resolveTarget(ip4 [4]byte) (targetIP net.IP, allowed bool) {
 	return net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3]), true
 }
 
+// resolveTarget6 applies the AllowHostLoopback access policy to a guest-requested IPv6 address.
+// Returns the host destination IP, the Go dial network suffix ("4" or "6"), and whether allowed.
+func (d *Device) resolveTarget6(ip6 [16]byte) (targetIP net.IP, suffix string, allowed bool) {
+	if ip4, mapped := isIPv4MappedIPv6(ip6); mapped {
+		ip, ok := d.resolveTarget(ip4)
+		if !ok {
+			return nil, "", false
+		}
+		return ip, "4", true
+	}
+	// Block link-local and multicast outbound dials (unscoped host link-local is unsafe).
+	if isLinkLocalIPv6(ip6) || ip6[0] == 0xff {
+		return nil, "", false
+	}
+	isHostAlias := ip6 == d.gwIP6
+	isLoopback := isLoopbackIPv6(ip6) || isZeroIPv6(ip6)
+	if isHostAlias || isLoopback {
+		if !d.allowHostLoopback {
+			d.blockedLoopback.Add(1)
+			return nil, "", false
+		}
+		return net.IPv6loopback, "6", true
+	}
+	out := make(net.IP, 16)
+	copy(out, ip6[:])
+	return out, "6", true
+}
+
 func (d *Device) handleTCPForward(r *tcp.ForwarderRequest) {
 	id := r.ID()
-	if id.LocalAddress.Len() != 4 {
+	var (
+		targetIP net.IP
+		suffix   string
+		allowed  bool
+	)
+	switch id.LocalAddress.Len() {
+	case 4:
+		targetIP, allowed = d.resolveTarget(id.LocalAddress.As4())
+		suffix = "4"
+	case 16:
+		if !d.ipv6 {
+			r.Complete(true)
+			return
+		}
+		targetIP, suffix, allowed = d.resolveTarget6(id.LocalAddress.As16())
+	default:
 		r.Complete(true)
 		return
 	}
-	dstIP4 := id.LocalAddress.As4()
 	dstPort := id.LocalPort
 
-	targetIP, allowed := d.resolveTarget(dstIP4)
 	if !allowed {
 		r.Complete(true) // immediate TCP RST
 		return
@@ -521,7 +650,7 @@ func (d *Device) handleTCPForward(r *tcp.ForwarderRequest) {
 		d.tcpConns.Add(1)
 		targetAddr := net.JoinHostPort(targetIP.String(), strconv.Itoa(int(dstPort)))
 		dialer := net.Dialer{Timeout: dialTimeout}
-		hostConn, err := dialer.DialContext(d.ctx, "tcp4", targetAddr)
+		hostConn, err := dialer.DialContext(d.ctx, "tcp"+suffix, targetAddr)
 		if err != nil {
 			r.Complete(true)
 			return
@@ -561,21 +690,51 @@ func (d *Device) handleTCPForward(r *tcp.ForwarderRequest) {
 
 func (d *Device) handleUDPForward(r *udp.ForwarderRequest) bool {
 	id := r.ID()
-	if id.LocalAddress.Len() != 4 {
+	dstPort := id.LocalPort
+	var (
+		isBuiltInDNS bool
+		targetIP     net.IP
+		suffix       string
+		allowed      bool
+	)
+	switch id.LocalAddress.Len() {
+	case 4:
+		dstIP4 := id.LocalAddress.As4()
+		isBuiltInDNS = dstPort == 53 && (dstIP4 == d.dnsIP || dstIP4 == d.gwIP)
+		if !isBuiltInDNS {
+			targetIP, allowed = d.resolveTarget(dstIP4)
+			suffix = "4"
+		}
+	case 16:
+		if !d.ipv6 {
+			return false
+		}
+		dstIP6 := id.LocalAddress.As16()
+		isBuiltInDNS = dstPort == 53 && (dstIP6 == d.dnsIP6 || dstIP6 == d.gwIP6 || dstIP6 == d.gwLLIP6)
+		if !isBuiltInDNS {
+			targetIP, suffix, allowed = d.resolveTarget6(dstIP6)
+		}
+	default:
 		return false
 	}
-	dstIP4 := id.LocalAddress.As4()
-	dstPort := id.LocalPort
 
-	// Built-in DNS proxy on 10.0.2.3:53 and 10.0.2.2:53.
-	if dstPort == 53 && (dstIP4 == d.dnsIP || dstIP4 == d.gwIP) {
+	// Built-in DNS proxy on 10.0.2.3:53 / 10.0.2.2:53 (and IPv6 equivalents when enabled).
+	if isBuiltInDNS {
+		select {
+		case d.dnsSem <- struct{}{}:
+		default:
+			// Drop when saturated; let the guest resolver retry on its own.
+			return true
+		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
+			<-d.dnsSem
 			return true
 		}
 		guestUDP := gonet.NewUDPConn(&wq, ep)
 		if !d.spawn(func() {
+			defer func() { <-d.dnsSem }()
 			if !d.trackConn(guestUDP) {
 				return
 			}
@@ -593,17 +752,17 @@ func (d *Device) handleUDPForward(r *udp.ForwarderRequest) bool {
 					return
 				}
 				d.dnsQueries.Add(1)
-				if reply, ok := handleDNSQuery(d.ctx, buf[:n], d.gwIP, d.allowHostLoopback, d.mapTransparentProxyIP); ok {
+				if reply, ok := handleDNSQuery(d.ctx, buf[:n], d.gwIP, d.gwIP6, d.ipv6, d.allowHostLoopback, d.mapTransparentProxyIP); ok {
 					_, _ = guestUDP.Write(reply)
 				}
 			}
 		}) {
 			_ = guestUDP.Close()
+			<-d.dnsSem
 		}
 		return true
 	}
 
-	targetIP, allowed := d.resolveTarget(dstIP4)
 	if !allowed {
 		return true
 	}
@@ -627,7 +786,7 @@ func (d *Device) handleUDPForward(r *udp.ForwarderRequest) bool {
 
 		targetAddr := net.JoinHostPort(targetIP.String(), strconv.Itoa(int(dstPort)))
 		dialer := net.Dialer{Timeout: dialTimeout}
-		hostUDP, err := dialer.DialContext(d.ctx, "udp4", targetAddr)
+		hostUDP, err := dialer.DialContext(d.ctx, "udp"+suffix, targetAddr)
 		if err != nil {
 			return
 		}

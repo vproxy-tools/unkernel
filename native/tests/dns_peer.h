@@ -246,14 +246,14 @@ static peer_fd_t dns_bind(int type, struct sockaddr_in *addr)
     return fd;
 }
 
-static void dns_start(void)
+static void dns_start(uint32_t loopback)
 {
     memset(&dns_peer, 0, sizeof(dns_peer));
 #ifdef _WIN32
     WSADATA data;
     SOCK_CHECK(!WSAStartup(MAKEWORD(2, 2), &data));
 #endif
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(loopback)};
 #ifdef __APPLE__
     addr.sin_len = sizeof(addr);
 #endif
@@ -269,6 +269,8 @@ static void dns_start(void)
         SOCK_CHECK(!PEER_CLOSE(dns_peer.listener));
     }
     dns_peer.addr = addr;
+    /* The HTTP origin must bind the A record returned by dns_answer(). */
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     dns_peer.http = dns_bind(SOCK_STREAM, &addr);
     SOCK_CHECK(dns_peer.http != PEER_INVALID);

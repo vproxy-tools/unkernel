@@ -12,16 +12,16 @@ import (
 	"github.com/miekg/dns"
 )
 
-const dnsQueryTimeout = 5 * time.Second
+const dnsQueryTimeout = 2 * time.Second
 
-// handleDNSQuery resolves a single raw DNS query packet using the host's
-// net.DefaultResolver (supporting Windows split DNS / VPN / hosts files) and
-// returns the wire-encoded DNS reply.
+// handleDNSQuery resolves a single raw DNS query packet using a single-attempt
+// host resolver (no internal retries or cgo fallback; retries belong to the guest)
+// and returns the wire-encoded DNS reply.
 // If mapProxyIP is non-nil and host DNS returns a transparent-proxy fake IP
 // in 127.0.0.0/8 (other than 127.0.0.1), it is translated to a routable
 // virtual IPv4 address (198.18.x.y) so guest Linux routes it through eth0
 // instead of its own loopback interface.
-func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, allowHostLoopback bool, mapProxyIP func([4]byte) [4]byte) ([]byte, bool) {
+func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, gwIP6 [16]byte, ipv6Enabled, allowHostLoopback bool, mapProxyIP func([4]byte) [4]byte) ([]byte, bool) {
 	req := new(dns.Msg)
 	if err := req.Unpack(raw); err != nil {
 		return nil, false
@@ -39,17 +39,29 @@ func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, allowHo
 	ctx, cancel := context.WithTimeout(parentCtx, dnsQueryTimeout)
 	defer cancel()
 
-	resolver := net.DefaultResolver
+	resolver := newDNSResolver()
 	q := req.Question[0]
 	name := strings.TrimSuffix(q.Name, ".")
 
 	// Built-in host alias if AllowHostLoopback is enabled.
 	if strings.EqualFold(name, "host.unkernel.internal") || strings.EqualFold(name, "host.docker.internal") {
-		if q.Qtype == dns.TypeA && allowHostLoopback {
-			resp.Answer = append(resp.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.IPv4(gwIP[0], gwIP[1], gwIP[2], gwIP[3]),
-			})
+		if allowHostLoopback {
+			switch q.Qtype {
+			case dns.TypeA:
+				resp.Answer = append(resp.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(gwIP[0], gwIP[1], gwIP[2], gwIP[3]),
+				})
+			case dns.TypeAAAA:
+				if ipv6Enabled {
+					ip6 := make(net.IP, 16)
+					copy(ip6, gwIP6[:])
+					resp.Answer = append(resp.Answer, &dns.AAAA{
+						Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+						AAAA: ip6,
+					})
+				}
+			}
 		}
 		out, err := resp.Pack()
 		return out, err == nil
@@ -57,19 +69,36 @@ func handleDNSQuery(parentCtx context.Context, raw []byte, gwIP [4]byte, allowHo
 
 	switch q.Qtype {
 	case dns.TypeAAAA:
-		// IPv4-only NAT stack: return NOERROR with empty AAAA answer so guests
-		// immediately use IPv4 A records instead of attempting unreachable IPv6.
-		out, err := resp.Pack()
-		return out, err == nil
+		if !ipv6Enabled {
+			// IPv4-only NAT stack: return NOERROR with empty AAAA answer so guests
+			// immediately use IPv4 A records instead of attempting unreachable IPv6.
+			out, err := resp.Pack()
+			return out, err == nil
+		}
+		ips, err := resolver.LookupIP(ctx, "ip6", name)
+		if err != nil {
+			var dnsErr *net.DNSError
+			if ok := isNotFoundDNS(err, &dnsErr); ok {
+				resp.Rcode = dns.RcodeNameError
+			} else {
+				resp.Rcode = dns.RcodeServerFailure
+			}
+		} else {
+			for _, ip := range ips {
+				if ip.To4() != nil {
+					continue
+				}
+				if ip16 := ip.To16(); ip16 != nil {
+					resp.Answer = append(resp.Answer, &dns.AAAA{
+						Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+						AAAA: ip16,
+					})
+				}
+			}
+		}
 
 	case dns.TypeA:
 		ips, err := resolver.LookupIP(ctx, "ip4", name)
-		if err != nil || len(ips) == 0 {
-			if fbIPs, ok := lookupIPv4Fallback(name); ok && len(fbIPs) > 0 {
-				ips = fbIPs
-				err = nil
-			}
-		}
 		if err != nil {
 			var dnsErr *net.DNSError
 			if ok := isNotFoundDNS(err, &dnsErr); ok {

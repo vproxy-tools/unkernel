@@ -402,7 +402,7 @@ static void kwsock_register(uk_syscall_table_t *table, const uk_socket_syscalls_
     sockets.net.arm = kwsock_arm;
     sockets.net.ring = kwsock_ring;
     if (sockets.dns) {
-        dns_start();
+        dns_start(INADDR_LOOPBACK);
         snprintf(sockets.http_port, sizeof(sockets.http_port), "%u\n", http_port());
         sockets.net.connect = sockets.net.send = sockets.net.recv = sockets.net.getname = dns_call;
     }
