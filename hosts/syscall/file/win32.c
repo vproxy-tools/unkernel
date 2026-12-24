@@ -628,10 +628,15 @@ bool uk_iocp_file_packet(struct file_queue *q, const OVERLAPPED_ENTRY *entry)
 {
     if (!q)
         return false;
-    for (unsigned i = 0; i < FILE_SLOTS; ++i) {
-        if (entry->lpOverlapped == &q->slots[i].ov) {
-            file_complete(q, &q->slots[i], io_result(entry));
-            return true;
+    for (unsigned c = 0; c < FILE_MAX_CHUNKS; ++c) {
+        struct file_job *chunk = q->slot_chunks[c];
+        if (!chunk)
+            break;
+        for (unsigned i = 0; i < FILE_CHUNK_SLOTS; ++i) {
+            if (entry->lpOverlapped == &chunk[i].ov) {
+                file_complete(q, &chunk[i], io_result(entry));
+                return true;
+            }
         }
     }
     return false;

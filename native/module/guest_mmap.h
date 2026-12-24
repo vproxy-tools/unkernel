@@ -1,0 +1,231 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 unkernel contributors */
+#ifndef UKN_GUEST_MMAP_H
+#define UKN_GUEST_MMAP_H
+
+/* File release may run during teardown after the last binding is gone.
+ * Do not wait for a guest response, allocate, or touch a task slot here.
+ * A queued notification belongs to the session until read or stopped.
+ */
+static void drop_mapping(struct guest_mapping *map)
+{
+	struct session *s = map->session;
+
+	spin_lock(&s->lock);
+	if (s->stopped) {
+		free_mapping(map);
+	} else {
+		map->event.req = (struct ukn_request) {
+			.id = atomic64_inc_return(&next_id), .arch = APP_ARCH,
+			.type = UKN_DROP_MAP, .result = map->token,
+		};
+		queue_event(s, &map->event, false);
+	}
+	spin_unlock(&s->lock);
+	wake_up_all(&s->readable);
+	kref_put(&s->refs, free_session);
+}
+
+static int mapping_release(struct inode *inode, struct file *file)
+{
+	drop_mapping(file->private_data);
+	return 0;
+}
+
+/* vmf->pgoff includes the original offset even after a VMA split or
+ * mremap. On a private write fault Linux copies the returned page into
+ * its own anonymous COW page. On a read the PTE owns our page reference.
+ * No extra cache survives MADV_DONTNEED or unmapping.
+ */
+static vm_fault_t mapping_fault(struct vm_fault *vmf)
+{
+	struct guest_mapping *map = vmf->vma->vm_file->private_data;
+	struct session *s = map->session;
+	struct ukn_response resp;
+	struct binding *b;
+	struct page *page;
+	int err;
+
+	if (vmf->vma->vm_mm != current->mm || fatal_signal_pending(current) ||
+	    vmf->pgoff > MAX_LFS_FILESIZE >> PAGE_SHIFT)
+		return VM_FAULT_SIGBUS;
+	rcu_read_lock();
+	b = lookup(current);
+	rcu_read_unlock();
+	if (!b || READ_ONCE(b->state) != BIND_ACTIVE || b->session != s ||
+	    READ_ONCE(s->stopped))
+		return VM_FAULT_SIGBUS;
+
+	/* The fault owns its destination page. A nested transfer never
+	 * borrows or overwrites the outer call's metadata or payload.
+	 */
+	if (b->fault)
+		return VM_FAULT_SIGBUS;
+	page = alloc_page(GFP_USER | __GFP_ACCOUNT);
+	if (!page)
+		return VM_FAULT_OOM;
+	account_private(s, PAGE_SIZE);
+	b->fault = page;
+	atomic_inc(&nr_guest_faults);
+	err = exchange_fault(b, vmf->pgoff << PAGE_SHIFT, map->token, &resp);
+	b->fault = NULL;
+	unaccount_private(s, PAGE_SIZE);
+	if (err || resp.result) {
+		__free_page(page);
+		return VM_FAULT_SIGBUS;
+	}
+	flush_dcache_page(page);
+	vmf->page = page;
+	return 0;
+}
+
+static const struct vm_operations_struct mapping_vm_ops = {
+	.fault = mapping_fault,
+};
+
+static int mapping_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct guest_mapping *map = file->private_data;
+
+	if (vma->vm_flags & VM_MAYSHARE)
+		return -ENODEV;
+	if (map->noexec) {
+		if (vma->vm_flags & VM_EXEC)
+			return -EPERM;
+		vm_flags_clear(vma, VM_MAYEXEC);
+	}
+	vma->vm_ops = &mapping_vm_ops;
+	return 0;
+}
+
+static const struct file_operations mapping_fops = {
+	.owner = THIS_MODULE,
+	.mmap = mapping_mmap,
+	.release = mapping_release,
+};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+/* Linux 6.13+ marks anon_inodefs with SB_I_NOEXEC, which blocks PROT_EXEC on
+ * private mappings of guest executable files (e.g. dlopen of a guest .so).
+ * Back guest mappings with an internal pseudo-fs mount without SB_I_NOEXEC
+ * so mapping_mmap() enforces the guest mount's own noexec policy.
+ */
+static int map_fs_init_context(struct fs_context *fc)
+{
+	struct pseudo_fs_context *ctx = init_pseudo(fc, 0x756b6d70UL);
+
+	if (!ctx)
+		return -ENOMEM;
+	fc->s_iflags &= ~SB_I_NOEXEC;
+	return 0;
+}
+
+static struct file_system_type map_fs_type = {
+	.name = "unkernel_map",
+	.init_fs_context = map_fs_init_context,
+	.kill_sb = kill_anon_super,
+};
+
+static struct vfsmount *map_mnt;
+static struct inode *map_inode;
+
+static int init_guest_map_fs(void)
+{
+	map_mnt = kern_mount(&map_fs_type);
+	if (IS_ERR(map_mnt)) {
+		int err = PTR_ERR(map_mnt);
+
+		map_mnt = NULL;
+		return err;
+	}
+	map_inode = new_inode(map_mnt->mnt_sb);
+	if (!map_inode) {
+		kern_unmount(map_mnt);
+		map_mnt = NULL;
+		return -ENOMEM;
+	}
+	map_inode->i_ino = get_next_ino();
+	map_inode->i_mode = S_IFREG | 0555;
+	map_inode->i_flags |= S_PRIVATE;
+	return 0;
+}
+
+static void exit_guest_map_fs(void)
+{
+	flush_delayed_fput();
+	iput(map_inode);
+	map_inode = NULL;
+	kern_unmount(map_mnt);
+	map_mnt = NULL;
+}
+
+static struct file *alloc_mapping_file(struct guest_mapping *map)
+{
+	struct file *file;
+
+	if (!fops_get(&mapping_fops))
+		return ERR_PTR(-ENOENT);
+	ihold(map_inode);
+	file = alloc_file_pseudo(map_inode, map_mnt, "[unkernel-map]", O_RDONLY, &mapping_fops);
+	if (IS_ERR(file)) {
+		iput(map_inode);
+		fops_put(&mapping_fops);
+		return file;
+	}
+	file->private_data = map;
+	return file;
+}
+#else
+static int init_guest_map_fs(void) { return 0; }
+static void exit_guest_map_fs(void) {}
+
+static struct file *alloc_mapping_file(struct guest_mapping *map)
+{
+	return anon_inode_getfile("[unkernel-map]", &mapping_fops, map, O_RDONLY);
+}
+#endif
+
+/* Each accepted token gets its own anonymous file, never installed in
+ * the task's FD table. VMA splits and moves retain the file independently
+ * of close, unlink, or reuse of the original guest descriptor.
+ * Caller retains io->placeholder across this call.
+ */
+static long guest_mmap(struct binding *b, const unsigned long *args)
+{
+	unsigned long flags = args[3] & ~(MAP_DENYWRITE | MAP_EXECUTABLE);
+	struct file *file;
+	struct ukn_response resp;
+	struct guest_mapping *map;
+	long result;
+	int err;
+
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
+	err = exchange_pull(b, UKN_SYSCALL, __NR_mmap, 0, 0, &resp);
+	if (err || resp.result < 0) {
+		kfree(map);
+		return err ?: resp.result;
+	}
+	map->session = b->session;
+	map->token = resp.result;
+	map->noexec = resp.arg;
+	kref_get(&map->session->refs);
+	atomic_inc(&nr_guest_maps);
+	atomic_inc(&nr_active_maps);
+	if ((flags & MAP_TYPE) != MAP_PRIVATE || flags & MAP_HUGETLB ||
+	    (map->noexec && (args[2] & PROT_EXEC))) {
+		result = map->noexec && (args[2] & PROT_EXEC) ? -EPERM : -ENODEV;
+		drop_mapping(map);
+		return result;
+	}
+	file = alloc_mapping_file(map);
+	if (IS_ERR(file)) {
+		drop_mapping(map);
+		return PTR_ERR(file);
+	}
+	result = vm_mmap(file, args[0], args[1], args[2], flags, args[5]);
+	fput(file);
+	return result;
+}
+#endif

@@ -38,6 +38,7 @@
 
 /* Windows export requests a resolved target type for SYMLINK. */
 #define UK_FILE_TYPED_LINK  0x40000U
+#define UK_FILE_NATIVE_EXEC 0x80000U /* OPEN completion, export permits native exec */
 
 enum uk_host_file_target_kind {
     UK_HOST_FILE_TARGET_PATH = 1,

@@ -122,8 +122,8 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
         return NULL;
     }
     if (size > UK_MAX_MEMORY_BYTES) {
-        uk_set_err(err, err_cap, "arena size exceeds 4 GiB per-VM limit (%llu bytes)",
-                   (unsigned long long)size);
+        uk_set_err(err, err_cap, "arena size exceeds %llu GiB per-VM limit (%llu bytes)",
+                   (unsigned long long)(UK_MAX_MEMORY_BYTES >> 30), (unsigned long long)size);
         return NULL;
     }
     if (min_align < 65536ULL)

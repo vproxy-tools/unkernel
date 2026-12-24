@@ -17,5 +17,10 @@ else()
         target_sources(libunkernel PRIVATE socket/kqueue.c)
     else()
         target_sources(libunkernel PRIVATE socket/epoll.c)
+        # Link the provider directly to exercise the private runtime interface.
+        add_executable(uk_native_file_test EXCLUDE_FROM_ALL tests/native_exec.c
+            ${host_sources} socket/posix.c file/posix.c socket/epoll.c)
+        target_include_directories(uk_native_file_test PRIVATE ../../include)
+        target_link_libraries(uk_native_file_test PRIVATE Threads::Threads)
     endif()
 endif()

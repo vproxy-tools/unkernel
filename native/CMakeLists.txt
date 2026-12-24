@@ -50,6 +50,9 @@ add_library(libunkernel SHARED
 )
 
 target_compile_definitions(libunkernel PRIVATE UK_BUILD_DLL)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(libunkernel PRIVATE runtime/native_spawn.c)
+endif()
 target_include_directories(libunkernel
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"

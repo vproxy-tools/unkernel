@@ -14,6 +14,12 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
 #endif
 #include <unistd.h>
 #ifdef __APPLE__

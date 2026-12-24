@@ -205,7 +205,7 @@ typedef struct uk_arena {
     struct uk_arena *next;
 } uk_arena_t;
 
-#define UK_MAX_CPUS 32U
+#define UK_MAX_CPUS 64U
 
 typedef struct uk_vcpu {
     uk_vcpu_ctx_t    ctx;          /* MUST be offset 0 (aliased as uk_vcpu_ctx_t*) */
@@ -230,14 +230,19 @@ typedef enum uk_vm_state {
 
 struct uk_vm {
     uk_arena_t      *arena;
+#ifdef __linux__
+    struct uk_native *native;
+#endif
     struct uk_syscalls *syscalls;
     uk_atomic_i32_t  refs; /* destroy/resume owner plus active external callbacks */
-    uk_vcpu_t        vcpus[UK_MAX_CPUS];
+    uk_vcpu_t       *vcpus;
     uint32_t         nr_cpus;
     uint32_t         image_flags;
+    uint32_t         cfg_flags;
     uk_host_ops_t    ops;
     uk_atomic_i32_t  state;
     uk_atomic_i32_t  stop_requested;
+    uk_atomic_i32_t  sec_io_pending;
     uk_atomic_i64_t  sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
     uk_atomic_i64_t  host_irqs_gpa;
     uint64_t         linux_banner_gpa;
@@ -258,6 +263,14 @@ struct uk_vm {
 };
 
 /* Runtime ownership and syscall dispatch. */
+#ifdef __linux__
+int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req);
+int vm_native_mount(uk_vm_t *vm);
+int vm_native_exec_fd(uk_vm_t *vm, uint64_t token);
+void vm_native_stop(uk_vm_t *vm);
+void vm_native_join(uk_vm_t *vm);
+void vm_native_free(uk_vm_t *vm);
+#endif
 void vm_release(uk_vm_t *vm);
 int vm_begin_notify(uk_vm_t *vm);
 void vm_end_notify(uk_vm_t *vm);

@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 unkernel contributors */
+#pragma once
+#include "uk_syscall.h"
+
+/* Private runtime interface. Keep the attached context alive for the call.
+ * The caller owns the returned CLOEXEC fd (>= 3). Errors are negative errno. */
+int uk_host_native_provider(const uk_syscall_table_t *table);
+int uk_host_native_exec_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token);

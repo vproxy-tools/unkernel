@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
+#include "../native.h"
+#ifdef __linux__
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -189,12 +196,21 @@ int host_file_attach(struct host_context *ctx)
     for (uint32_t i = 0; i < env->export_count; ++i) {
         const uk_file_export_t *item = &env->exports[i];
         rc = -22;
-        if (!item->id || !item->host_path || !*item->host_path || item->read_only > 1)
+        if (!item->id || !item->host_path || !*item->host_path ||
+            (item->read_only & ~UK_FILE_EXPORT_MASK))
             goto fail;
         for (uint32_t j = 0; j < i; ++j)
             if (q->exports[j].id == item->id)
                 goto fail;
         struct file_export *root = &q->exports[i];
+        root->read_only = (item->read_only & UK_FILE_EXPORT_READ_ONLY) != 0;
+        root->native_exec = (item->read_only & UK_FILE_EXPORT_NATIVE_EXEC) != 0;
+#ifndef __linux__
+        if (root->native_exec) {
+            rc = -95;
+            goto fail;
+        }
+#endif
         uint64_t generation;
         rc = host_reserve(ctx, 1, &generation);
         if (rc)
@@ -205,7 +221,6 @@ int host_file_attach(struct host_context *ctx)
             goto fail;
         }
         root->id = item->id;
-        root->read_only = item->read_only != 0;
         ++q->export_count;
     }
     rc = -12;
@@ -244,10 +259,15 @@ void host_file_destroy(struct host_context *ctx)
     struct file_queue *q = ctx->files;
     if (!q)
         return;
-    for (unsigned i = 0; i < FILE_SLOTS; ++i) {
-        free(q->buffers[i]);
-        if (q->slots[i].op == UK_HOST_FILE_OP_RENAME || q->slots[i].op == UK_HOST_FILE_OP_SYMLINK)
-            free(q->slots[i].data);
+    for (unsigned c = 0; c < q->chunk_count; ++c) {
+        for (unsigned i = 0; i < FILE_CHUNK_SLOTS; ++i) {
+            free(q->buffer_chunks[c][i]);
+            if (q->slot_chunks[c][i].op == UK_HOST_FILE_OP_RENAME ||
+                q->slot_chunks[c][i].op == UK_HOST_FILE_OP_SYMLINK)
+                free(q->slot_chunks[c][i].data);
+        }
+        free(q->buffer_chunks[c]);
+        free(q->slot_chunks[c]);
     }
 #ifndef _WIN32
     pthread_cond_destroy(&q->changed);
@@ -264,7 +284,7 @@ void host_file_destroy(struct host_context *ctx)
  * detaches this VM. Retain the queue through the last callback return. */
 static void notify_and_unlock(struct file_queue *q)
 {
-    if (!q->pending || q->stopping) {
+    if (!q->pending || q->stopping || q->gate == UK_FILE_HOLD_IRQ) {
         host_unlock(&q->lock);
         return;
     }
@@ -506,28 +526,30 @@ bool file_take_irq(struct host_context *ctx)
  * success or ERROR_NOT_FOUND until the original packet has arrived. */
 static bool service_io(struct file_queue *q)
 {
-    for (unsigned i = 0; i < FILE_SLOTS; ++i) {
-        struct file_job *job = &q->slots[i];
-        if (!job->outstanding || job->submitting || job->canceling)
-            continue;
-        if (job->held && q->gate != UK_FILE_BEFORE_DELIVERY) {
-            job->held = false;
-            --q->gated;
-        } else if (!job->arrived && !job->canceled && (job->cancel_requested || q->stopping)) {
-            job->canceling = job->canceled = true;
-            if (q->cancellations < INT32_MAX)
-                ++q->cancellations;
-            host_unlock(&q->lock);
-            file_cancel_io(q, job);
+    for (unsigned c = 0; c < q->chunk_count; ++c) {
+        for (unsigned i = 0; i < FILE_CHUNK_SLOTS; ++i) {
+            struct file_job *job = &q->slot_chunks[c][i];
+            if (!job->outstanding || job->submitting || job->canceling)
+                continue;
+            if (job->held && q->gate != UK_FILE_BEFORE_DELIVERY) {
+                job->held = false;
+                --q->gated;
+            } else if (!job->arrived && !job->canceled && (job->cancel_requested || q->stopping)) {
+                job->canceling = job->canceled = true;
+                if (q->cancellations < INT32_MAX)
+                    ++q->cancellations;
+                host_unlock(&q->lock);
+                file_cancel_io(q, job);
+                host_lock(&q->lock);
+                job->canceling = false;
+            } else {
+                continue;
+            }
+            finish_io(q, job, false);
+            notify_and_unlock(q);
             host_lock(&q->lock);
-            job->canceling = false;
-        } else {
-            continue;
+            return true;
         }
-        finish_io(q, job, false);
-        notify_and_unlock(q);
-        host_lock(&q->lock);
-        return true;
     }
     return false;
 }
@@ -658,6 +680,53 @@ static struct file_object *lookup(struct file_queue *q, uint64_t token)
     return o && !o->closing && o->published ? o : NULL;
 }
 
+int uk_host_native_exec_fd(const uk_syscall_table_t *table, void *opaque, uint64_t token)
+{
+#ifdef __linux__
+    if (!uk_host_native_provider(table))
+        return -EOPNOTSUPP;
+    struct host_context *ctx = opaque;
+    if (!ctx || !ctx->files)
+        return -EBADF;
+    struct file_queue *q = ctx->files;
+    /* Serialize duplication with CLOSE. The duplicate pins the very same
+     * open file even if its name is replaced or the token is retired. */
+    host_lock(&q->lock);
+    int fd;
+    struct file_object *o;
+    if (q->stopping || host_stopping(ctx))
+        fd = -ESHUTDOWN;
+    else if (!(o = lookup(q, token)))
+        fd = -EBADF;
+    else if (!o->root->native_exec || o->directory)
+        fd = -EACCES;
+    else if (o->flags & (UK_FILE_WRITE | UK_FILE_RDWR))
+        fd = -ETXTBSY;
+    else if ((fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3)) < 0)
+        fd = -errno;
+    host_unlock(&q->lock);
+    if (fd < 0)
+        return fd;
+
+    struct stat st;
+    if (fstat(fd, &st)) {
+        int rc = -errno;
+        close(fd);
+        return rc;
+    }
+    if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) {
+        close(fd);
+        return -EACCES;
+    }
+    return fd;
+#else
+    (void)table;
+    (void)opaque;
+    (void)token;
+    return -95;
+#endif
+}
+
 static bool mutating(const uk_syscall_req_t *req)
 {
     switch (req->op) {
@@ -747,19 +816,38 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         return 0;
     }
     unsigned capacity = q->pressure ? FILE_TEST_SLOTS : FILE_SLOTS;
+    unsigned allocated = q->chunk_count * FILE_CHUNK_SLOTS;
+    if (allocated > capacity)
+        allocated = capacity;
     unsigned slot = 0;
-    while (slot < capacity && q->slots[slot].result.request_id)
+    while (slot < allocated &&
+           q->slot_chunks[slot / FILE_CHUNK_SLOTS][slot % FILE_CHUNK_SLOTS].result.request_id)
         ++slot;
-    if (slot == capacity) {
-        q->need_space = true;
-        if (q->full < INT32_MAX)
-            ++q->full;
-        return -11;
+    if (slot == allocated) {
+        if (slot >= capacity) {
+            q->need_space = true;
+            if (q->full < INT32_MAX)
+                ++q->full;
+            return -11;
+        }
+        unsigned chunk = q->chunk_count;
+        struct file_job *jobs = calloc(FILE_CHUNK_SLOTS, sizeof(*jobs));
+        char **bufs = calloc(FILE_CHUNK_SLOTS, sizeof(*bufs));
+        if (!jobs || !bufs) {
+            free(jobs);
+            free(bufs);
+            return -12;
+        }
+        q->buffer_chunks[chunk] = bufs;
+        q->slot_chunks[chunk] = jobs;
+        q->chunk_count = chunk + 1;
     }
     int rc = join_pool(q);
     if (rc)
         return rc;
-    char *data = q->buffers[slot];
+    unsigned chunk = slot / FILE_CHUNK_SLOTS;
+    unsigned offset = slot % FILE_CHUNK_SLOTS;
+    char *data = q->buffer_chunks[chunk][offset];
     if (req->op == UK_HOST_FILE_OP_READ || req->op == UK_HOST_FILE_OP_READDIR) {
         data = req->output;
     } else if (req->op == UK_HOST_FILE_OP_WRITE) {
@@ -769,11 +857,11 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         if (!data)
             return -12;
     } else if (!data) {
-        data = q->buffers[slot] = malloc(UK_FILE_MAX_INLINE);
+        data = q->buffer_chunks[chunk][offset] = malloc(UK_FILE_MAX_INLINE);
         if (!data)
             return -12;
     }
-    struct file_job *job = &q->slots[slot];
+    struct file_job *job = &q->slot_chunks[chunk][offset];
     *job = (struct file_job){
         .op = req->op, .result.request_id = id, .ref = o, .ref2 = other,
         .flags = req->args.file.flags, .mode = req->args.file.mode,
@@ -841,6 +929,8 @@ int file_cancel(struct file_queue *q, uint64_t id)
         schedule(q);
     }
 #endif
+    if (rc == -114 && q->late < INT32_MAX)
+        ++q->late;
     notify_and_unlock(q);
     return rc;
 }
@@ -871,8 +961,12 @@ int file_ring(struct file_queue *q, const uk_syscall_req_t *req)
 int32_t uk_host_file_gate(void *opaque, uint32_t mode)
 {
     struct host_context *ctx = opaque;
-    if (!ctx || !ctx->files || mode > UK_FILE_TEST_PRESSURE)
+    if (!ctx || !ctx->files || mode > UK_FILE_HOLD_IRQ)
         return -22;
+#ifndef __linux__
+    if (mode == UK_FILE_HOLD_IRQ)
+        return -95;
+#endif
 #ifndef _WIN32
     if (mode == UK_FILE_AFTER_SUBMISSION)
         return -95;
@@ -897,9 +991,13 @@ int32_t uk_host_file_gate(void *opaque, uint32_t mode)
         q->service = true;
         schedule(q);
     }
+    bool flush = q->gate == UK_FILE_HOLD_IRQ && mode != q->gate;
     q->gate = mode;
     wake(q);
-    host_unlock(&q->lock);
+    if (flush)
+        notify_and_unlock(q);
+    else
+        host_unlock(&q->lock);
     if (release)
         host_put(ctx);
     return 0;
@@ -924,7 +1022,7 @@ int32_t uk_host_file_inspect(void *opaque, uint32_t metric)
     struct host_context *ctx = opaque;
     if (ctx && metric == UK_FILE_HANDLE_PEAK)
         return host_handle_peak(ctx);
-    if (!ctx || metric > UK_FILE_PACKETS)
+    if (!ctx || metric > UK_FILE_CANCEL_LATE)
         return -22;
     struct file_queue *q = ctx->files;
     if (!q)
@@ -938,7 +1036,8 @@ int32_t uk_host_file_inspect(void *opaque, uint32_t metric)
         q->pressure ? FILE_TEST_THREADS : FILE_TOTAL_WORKERS,
         (int32_t)(q->queued.count + q->running + done + q->deferred),
         (int32_t)q->workers, (int32_t)q->live, (int32_t)q->closing, (int32_t)q->inflight,
-        q->early, q->cancellations, q->packets
+        q->early, q->cancellations, q->packets,
+        [UK_FILE_BACKLOG] = (int32_t)q->done.count, [UK_FILE_CANCEL_LATE] = q->late
     };
     host_unlock(&q->lock);
     return values[metric];

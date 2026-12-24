@@ -1,0 +1,384 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 unkernel contributors */
+/* Linux native application transport. Task indices never name shared pages. */
+#pragma once
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/string.h>
+#else
+#include <string.h>
+#endif
+
+#define UKN_VERSION 9U
+#define UKN_MAX_TASKS 262144U
+#define UKN_MAX_CPUS 64U
+struct ukn_config {
+    __u32 version, task_limit, queue_limit, reserved;
+};
+
+struct ukn_memory {
+    __u64 pool_bytes, private_bytes, peak_private_bytes;
+};
+
+#define UKN_CREATE _IOW('U', 0x90, struct ukn_config) /* returns a session fd */
+#define UKN_TRANSFER _IOW('U', 0x91, struct ukn_transfer) /* direct user-buffer slice transfer */
+#define UKN_PAUSE_SUBMISSIONS _IO('U', 0x92) /* session owner, 0/1 for queue tests */
+#define UKN_FAIL_NEXT_ALLOC _IO('U', 0x93) /* session owner, one-shot test failure */
+#define UKN_FAIL_REQUEST 1U
+#define UKN_FAIL_BIND 2U
+#define UKN_MEMORY _IOR('U', 0x94, struct ukn_memory)
+#define UKN_EXCHANGE _IOWR('U', 0x95, struct ukn_exchange)
+#define UKN_PROVIDE_EXEC _IOW('U', 0x96, struct ukn_provide_exec)
+/* Deprecated ioctl numbers 0x81, 0x83, 0x85, 0x87, 0x88, 0x8c must not be reused. */
+#define UKN_STOP       _IO('U', 0x82)
+#define UKN_BIND_SLOT  _IOW('U', 0x84, struct ukn_bind)
+#define UKN_SLOT_STATE _IOWR('U', 0x86, __u32) /* slot -> free (0), bound (1), exec (2) */
+#define UKN_STAGE_EXEC _IOW('U', 0x8a, struct ukn_stage_exec)
+#define UKN_SIGNAL     _IOW('U', 0x8e, struct ukn_signal)
+
+struct ukn_provide_exec {
+    __u64 task, id;
+    __u32 slot, generation;
+    __s32 fd; /* >= 0: executable FD in caller process; < 0: -errno rejection */
+    __u32 reserved;
+};
+
+#define UKN_SIGNAL_FORCE 1U /* SIGKILL by stable task or waiter id */
+struct ukn_signal {
+    __u64 task;
+    __u32 sig, flags;
+};
+
+struct ukn_bind {
+    __u32 slot, generation, streams;
+    __s32 image_fd;
+};
+
+#define UKN_STREAM(fd) (1U << (fd)) /* Guest FD 0, 1 or 2 is open */
+#define UKN_STREAMS_MASK (UKN_STREAM(0) | UKN_STREAM(1) | UKN_STREAM(2))
+
+#define UKN_X86_64  1U
+#define UKN_AARCH64 2U
+#define UKN_DATA_SIZE 65536U
+#define UKN_PAGE_SIZE 4096U
+#define UKN_SLOT_SIZE (UKN_PAGE_SIZE + UKN_DATA_SIZE)
+#define UKN_WINDOW_SIZE UKN_SLOT_SIZE
+#define UKN_IRQ 17U
+#define UKN_EXIT_GROUP 1U /* UKN_EXIT.nr: result is the group exit code */
+
+/* Only canonical interpreter names for the executable's ABI. Ordinary
+ * shared objects cannot be selected as a program interpreter. */
+static inline int ukn_interpreter(unsigned int arch, const char *path)
+{
+    if (arch == UKN_X86_64)
+        return !strcmp(path, "/lib64/ld-linux-x86-64.so.2") ||
+               !strcmp(path, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2") ||
+               !strcmp(path, "/lib/ld-musl-x86_64.so.1");
+    if (arch == UKN_AARCH64)
+        return !strcmp(path, "/lib/ld-linux-aarch64.so.1") ||
+               !strcmp(path, "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1") ||
+               !strcmp(path, "/lib/ld-musl-aarch64.so.1");
+    return 0;
+}
+
+/* The Guest checks the requested name. The Host repeats this check on
+ * both its immutable snapshot and the resolved, pinned file. Restrict
+ * search to the system library directories, never the caller's cwd. */
+static inline int ukn_runtime_path(unsigned int arch, const char *path)
+{
+    const char *gnu, *musl, *so;
+
+    if (arch != UKN_X86_64 && arch != UKN_AARCH64)
+        return 0;
+    if (!strcmp(path, "/etc/ld.so.cache") || ukn_interpreter(arch, path))
+        return 1;
+    if (!strncmp(path, "/usr/", 5))
+        path += 4;
+    if (!strncmp(path, "/lib/", 5))
+        path += 5;
+    else if (!strncmp(path, "/lib64/", 7))
+        path += 7;
+    else
+        return 0;
+    gnu = arch == UKN_X86_64 ? "x86_64-linux-gnu/" : "aarch64-linux-gnu/";
+    musl = arch == UKN_X86_64 ? "x86_64-linux-musl/" : "aarch64-linux-musl/";
+    if (!strncmp(path, gnu, strlen(gnu)))
+        path += strlen(gnu);
+    else if (!strncmp(path, musl, strlen(musl)))
+        path += strlen(musl);
+    if (strchr(path, '/'))
+        return 0;
+    if (!strcmp(path, arch == UKN_X86_64 ? "ld-linux-x86-64.so.2" : "ld-linux-aarch64.so.1"))
+        return 1;
+    if (strncmp(path, "lib", 3))
+        return 0;
+    so = strstr(path + 3, ".so");
+    if (!so || so == path + 3)
+        return 0;
+    for (so += 3; *so; ) {
+        if (*so++ != '.' || *so < '0' || *so > '9')
+            return 0;
+        while (*so >= '0' && *so <= '9')
+            so++;
+    }
+    return 1;
+}
+
+enum ukn_event {
+    UKN_EXEC = 1, UKN_SYSCALL, UKN_COPIED, UKN_EXIT,
+    UKN_LAUNCH_FAILED, /* runtime only, no binding, result = -errno */
+    UKN_CREATE_TASK,   /* child slot, result = Host TID */
+    UKN_HOST_RESULT,   /* parent slot, result = Host syscall return value */
+    UKN_CANCEL_SYSCALL, /* notification, result = interrupted request id */
+    UKN_FAULT,          /* req.map_id, result = absolute file byte offset */
+    UKN_DROP_MAP,       /* asynchronous, result = map token, no task */
+    UKN_STAGED,         /* runtime only, same task and id, result = 0 or -errno */
+    UKN_EMU_WAIT,       /* child installed the waiter, nr = exec syscall, result = 0 */
+    UKN_RESOLVE_EXEC,   /* nr = Guest FD to validate (:rx) and provide via UKN_PROVIDE_EXEC */
+};
+
+/* Guest -> runtime. The packed bytes contain argc then envc NUL-terminated
+ * strings in order, without native pointers or a trailing sentinel. */
+#define UKN_ARG_MAX (2U * 1024 * 1024)
+#define UKN_EXEC_LAUNCH  1U
+#define UKN_EXEC_REPLACE 2U
+#define UKN_EXEC_RESOLVE 3U
+struct ukn_exec {
+    __u64 token, strings_gpa;
+    __u32 slot, generation, argc, envc, bytes, kind;
+    union {
+        struct {
+            __u32 streams, reserved;
+            __u64 blocked, ignored; /* Linux signal bitmaps for the initial launcher */
+        } launch;
+        struct {
+            __u64 task, id;
+            __u32 arch, nr;
+        } replace;
+    };
+};
+
+/* For execve and execveat, SYSCALL.result is the total input length, or
+ * -errno. The first UKN_DATA_SIZE bytes start with this header followed by
+ * the pathname (including NUL) and packed argument/environment strings.
+ * Each EXEC_MORE asks for the next chunk of the original snapshot. */
+struct ukn_exec_input {
+    __s32 dirfd;
+    __u32 flags, path_bytes, argc, envc, bytes;
+    __u64 blocked, ignored; /* preserved across a return to emulation */
+};
+
+/* Runtime -> module, only for the matching outstanding request. Both
+ * fd and strings are in the session owner's context. The ioctl captures
+ * the authorized file and the final strings after Guest shebang handling. */
+struct ukn_stage_exec {
+    __u64 task, id, strings;
+    __u32 slot, generation, fd, argc, envc, bytes;
+};
+
+/* EXEC, CREATE_TASK and EXIT are notifications. EXIT carries Linux wait status.
+ * For fork/vfork/clone/clone3, SYSCALL.result is the validated legacy
+ * clone flags (including the exit signal) or -errno. For kill targeting
+ * a waiting child, result is the stable task ID, args[0] target slot,
+ * args[1] the signal and args[2] target generation.
+ * For vector I/O it is the byte capacity of the captured iovecs or -errno.
+ * Open calls report 0 on valid snapshot (or -errno) and carry prefix + path
+ * length (including NUL) in input_len. openat2 prefixes a 24-byte open_how.
+ * Other path calls place names at 0 and PATH_MAX in argument order and
+ * utimensat places two optional timespecs at 2 * PATH_MAX. NULL is
+ * indicated by a zero argument. For copy_file_range and splice the first
+ * two s64 values are offsets for arguments 1 and 3, in that order.
+ * For splice, positive result bits 0 and 1 flag unreadable input and
+ * output offsets respectively, so the Guest can check pipe offsets first.
+ * For sendfile the first s64 is the optional input offset (argument 2).
+ * For close, descriptor duplication and F_SETFD, 1 denotes a registered
+ * runtime source descriptor. Zero denotes a Guest descriptor.
+ * SYSCALL.result reports an invalid native address range before clamping.
+ * COPIED reports the accessible byte count or -errno from COPY_IN or
+ * CHECK_OUT. Each round trip has a fresh id. The reservation (slot,
+ * generation) predates task assignment. call_id spans continuations.
+ * UKN_REQ_PULL is set iff Host populated slot metadata/data for this round. */
+#define UKN_REQ_PULL 1U
+struct ukn_request {
+    __u64 id, task, call_id;
+    __u32 slot, generation;
+    __s64 result;
+    __u8 type, arch, flags, pad;
+    __u32 nr;
+    union {
+        struct {
+            __u32 prepared, input_len;
+        };
+        __u64 map_id;
+    };
+};
+
+/* Keep the socket address separate from send/receive payloads. Preserve
+ * the full result length even for a caller with a smaller address buffer. */
+struct ukn_sock {
+    __s32 addrlen;
+    __u8 addr[128];
+};
+
+/* Wait calls use a relative timeout. Only the host changes the caller's
+ * signal mask. ppoll and pselect6 return the remaining interval here. */
+struct ukn_wait {
+    __s64 sec, nsec;
+    __u32 timed, pad;
+};
+
+/* x86-64 packs epoll_event to 12 bytes. On the wire, use a 16-byte
+ * record with explicit padding, preserving all bits of user data. */
+struct ukn_epoll_event {
+    __u32 events, pad;
+    __u64 data;
+};
+
+#define UKN_POLL_MAX   (UKN_DATA_SIZE / 8U)
+#define UKN_SELECT_MAX 65536U
+#define UKN_EPOLL_MAX  (UKN_DATA_SIZE / (unsigned int)sizeof(struct ukn_epoll_event))
+
+static inline int ukn_poll_bytes(__u64 nfds, __u32 *bytes)
+{
+    if (nfds > UKN_POLL_MAX)
+        return 0;
+    *bytes = (__u32)nfds * 8U;
+    return 1;
+}
+
+static inline int ukn_select_bytes(__s32 count, __u32 *set_bytes, __u32 *total_bytes)
+{
+    __u32 b;
+
+    if (count < 0 || (__u32)count > UKN_SELECT_MAX)
+        return 0;
+    b = (((__u32)count + 63U) / 64U) * 8U;
+    if (set_bytes)
+        *set_bytes = b;
+    if (total_bytes)
+        *total_bytes = b * 3U;
+    return 1;
+}
+
+static inline int ukn_epoll_bytes(__s32 count, __u32 user_stride,
+                                  __u32 *clamped, __u32 *wire_bytes)
+{
+    __u32 c;
+
+    if (count <= 0 || !user_stride || (__u32)count > 0x7fffffffU / user_stride)
+        return 0;
+    c = (__u32)count;
+    if (c > UKN_EPOLL_MAX)
+        c = UKN_EPOLL_MAX;
+    if (clamped)
+        *clamped = c;
+    if (wire_bytes)
+        *wire_bytes = c * (__u32)sizeof(struct ukn_epoll_event);
+    return 1;
+}
+
+/* One message at a time, with the Guest holding the socket for the entire
+ * batch. The Host keeps the original iovecs private. A missing msg_name
+ * has addrlen -1. size is the total iovec capacity, result the return
+ * length (possibly larger with MSG_TRUNC), copied the actual output. */
+struct ukn_msg {
+    struct ukn_wait timeout;
+    __u64 size;
+    __s64 result;
+    __u32 flags, copied, control_len;
+    __s32 addrlen;
+    __u8 addr[128], control[2048];
+};
+
+/* Direct user-buffer slice transfer [offset, offset + len) of a slot
+ * between kernel private storage and user buffer addr.
+ * Invariant: len <= UKN_DATA_SIZE and offset + len <= UKN_SLOT_SIZE. */
+#define UKN_PULL 1U /* Host request -> Guest */
+#define UKN_PUSH 2U /* Guest -> Host request */
+struct ukn_transfer {
+    __u64 id, task, call_id;
+    __u64 addr;
+    __u32 slot, generation, direction, offset;
+    __u32 len, reserved;
+};
+
+struct ukn_slot {
+    __u64 args[6];
+    union {
+        struct ukn_sock sock;
+        struct ukn_wait wait;
+        struct ukn_msg msg;
+        struct ukn_config config;
+    };
+    __u8 reserved[UKN_PAGE_SIZE - 6 * 8 - sizeof(struct ukn_msg)];
+    __u8 data[UKN_DATA_SIZE];
+};
+
+/* Prepared scalar calls use only the arguments and socket address.
+ * Include the same prefix on both sides, including on short receives. */
+static inline unsigned int ukn_metadata_size(const struct ukn_request *req)
+{
+    return req->prepared ? __builtin_offsetof(struct ukn_slot, sock) + sizeof(struct ukn_sock) :
+                           __builtin_offsetof(struct ukn_slot, reserved);
+}
+
+enum ukn_action {
+    UKN_RETURN = 1, UKN_COPY_IN, UKN_CHECK_OUT,
+    UKN_CONTINUE_REPORT, /* clone: arg = child slot. File lifecycle: arg = 0. */
+    UKN_INSTALL_FD, /* reserve Guest placeholder(s) and report number(s) before publication */
+    UKN_COPY_ADDR, /* accept: write back the peer address before publishing its FD */
+    UKN_MSG_IN,  /* arg = index. HOST_RESULT supplies accessible bytes or -errno */
+    UKN_MSG_OUT, /* arg = index. HOST_RESULT confirms writeback or gives -errno */
+    UKN_PAIR_OUT, /* HOST_RESULT confirms socketpair/pipe numbers or gives -errno */
+    UKN_EXEC_MORE, /* result = byte offset. HOST_RESULT gives the next chunk length. */
+    UKN_SWITCH_EMU, /* Request Host confirmation to switch from Native to EMU. */
+    UKN_DELEGATE_SESSION, /* Approve UKN_CREATE and delegate real Host session FD */
+};
+
+/* COPY_IN reads len bytes from args[arg] into slot.data. CHECK_OUT faults
+ * in the destination without modifying it. RETURN copies len bytes back
+ * to args[arg] first, then returns result. Vector I/O uses arg 1 and the
+ * saved segments in order. Stat and ioctl output use RETURN directly.
+ * File mmap returns a positive token and arg = 1 for a noexec mapping.
+ * FAULT transfers a single page to the nested request's private buffer.
+ * EMU_WAIT returns the final Linux wait status of the emulated group. */
+struct ukn_response {
+    __u64 id;
+    __s64 result;
+    __u32 action, arg, len, slot;
+    __u32 generation, pad; /* child reservation for clone, zero otherwise */
+};
+
+/* Combined reply + push + recv + inline-pull ioctl (ABI v9). */
+#define UKN_EX_REPLY       (1U << 0)
+#define UKN_EX_RECV        (1U << 1)
+#define UKN_EX_NONBLOCK    (1U << 2)
+#define UKN_EX_PUSH_DATA   (1U << 3)
+#define UKN_EX_PULL_INLINE (1U << 4)
+#define UKN_EX_FLAGS_MASK  (UKN_EX_REPLY | UKN_EX_RECV | UKN_EX_NONBLOCK | \
+                            UKN_EX_PUSH_DATA | UKN_EX_PULL_INLINE)
+
+#define UKN_EX_GOT_REQ     (1U << 0)
+#define UKN_EX_PULLED      (1U << 1)
+#define UKN_EX_STOPPED     (1U << 2)
+
+struct ukn_exchange {
+    __u32 flags, out_flags;
+    struct ukn_response resp;
+    __u64 push_addr;
+    __u32 push_offset, push_len;
+    struct ukn_request req;
+    __u64 pull_addr;
+    __u32 pull_cap, pull_offset, pull_len, reserved;
+};
+
+/* Guest -> Runtime yield argument for UK_YIELD_NATIVE_REPLY. */
+#define UKN_REPLY_DEFER    (1U << 0)
+struct ukn_reply_arg {
+    struct ukn_response resp;
+    __u64 task, call_id;
+    __u64 push_gpa;
+    __u32 generation, push_offset, push_len, flags;
+};

@@ -3,7 +3,12 @@
 #pragma once
 #include "../internal.h"
 
-enum { FILE_TOTAL_WORKERS = 128, FILE_SLOTS = FILE_TOTAL_WORKERS + 8 };
+enum {
+    FILE_TOTAL_WORKERS = 128,
+    FILE_CHUNK_SLOTS = 128,
+    FILE_MAX_CHUNKS = 32,
+    FILE_SLOTS = FILE_CHUNK_SLOTS * FILE_MAX_CHUNKS
+};
 
 #ifdef _WIN32
 typedef HANDLE host_file_t;
@@ -16,7 +21,7 @@ typedef int host_file_t;
 struct file_export {
     uint64_t id;
     host_file_t fd;
-    bool read_only;
+    bool read_only, native_exec;
 };
 
 /* A zero request ID indicates a free slot. READ/WRITE/READDIR borrow only the
@@ -73,8 +78,9 @@ struct file_queue {
     host_mutex_t lock;
     host_cond_t changed;
     bool stopping, pending, batch_pending, need_space;
-    struct file_job slots[FILE_SLOTS];
-    char *buffers[FILE_SLOTS];
+    struct file_job *slot_chunks[FILE_MAX_CHUNKS];
+    char **buffer_chunks[FILE_MAX_CHUNKS];
+    unsigned chunk_count;
     struct file_queue *ready_next;
     unsigned tickets, assigned;
     bool joined, service, pressure;
@@ -86,7 +92,7 @@ struct file_queue {
     int32_t early, cancellations, packets;
     struct file_export *exports;
     uint32_t export_count;
-    int32_t starts, fail_start, full, canceled, discarded;
+    int32_t starts, fail_start, full, canceled, discarded, late;
     uint32_t gate, gated;
 };
 

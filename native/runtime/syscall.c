@@ -2,6 +2,10 @@
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
 #include "uk_syscall.h"
+#ifdef __linux__
+#include "../../hosts/syscall/native.h"
+#include <errno.h>
+#endif
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +111,23 @@ static void raise_irq(void *cookie, uint32_t mask)
     vm_release(vm);
 }
 
+#ifdef __linux__
+int vm_native_exec_fd(uk_vm_t *vm, uint64_t token)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    uk_mutex_lock(&s->lock);
+    if (s->state != ATTACHED) {
+        uk_mutex_unlock(&s->lock);
+        return -ESHUTDOWN;
+    }
+    ++s->active;
+    uk_mutex_unlock(&s->lock);
+    int fd = uk_host_native_exec_fd(&s->table, s->ctx, token);
+    leave_callback(s);
+    return fd;
+}
+#endif
+
 int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_boot_info *boot,
                        char *err, uint64_t cap)
 {
@@ -172,14 +193,17 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
     s->table.socket = net ? &s->socket : NULL;
     s->table.file = file ? &s->file : NULL;
     vm->syscalls = s;
+    bool native = false;
     if (file) {
         s->exports = calloc(file->export_count, sizeof(*s->exports));
         if (!s->exports)
             goto bad_exports;
         for (uint32_t i = 0; i < file->export_count; ++i) {
             uk_file_export_t item = file->exports[i];
-            if (!item.id || !item.host_path || !*item.host_path || item.read_only > 1)
+            if (!item.id || !item.host_path || !*item.host_path ||
+                (item.read_only & ~UK_FILE_EXPORT_MASK))
                 goto bad_exports;
+            native |= !!(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC);
             for (uint32_t j = 0; j < i; ++j)
                 if (s->exports[j].id == item.id)
                     goto bad_exports;
@@ -215,6 +239,19 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
     uk_mutex_lock(&s->lock);
     s->state = ATTACHED;
     uk_mutex_unlock(&s->lock);
+    if (native) {
+#ifdef __linux__
+        if (uk_host_native_provider(&s->table)) {
+            rc = vm_native_mount(vm);
+            if (!rc)
+                return 0;
+            uk_set_err(err, cap, "cannot enable native mount execution (%d)", (int)rc);
+            return -1;
+        }
+#endif
+        uk_set_err(err, cap, "native execution requires the Linux host file provider");
+        return -1;
+    }
     return 0;
 
 bad_exports:

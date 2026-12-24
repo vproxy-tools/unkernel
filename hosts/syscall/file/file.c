@@ -296,6 +296,8 @@ static int open_object(struct file_queue *q, struct file_job *job, host_file_t b
         o->enumerable = o->directory && job->op == UK_HOST_FILE_OP_OPEN;
         ++q->live;
         job->result.token = o->token;
+        if (o->root->native_exec)
+            job->result.flags |= UK_FILE_NATIVE_EXEC;
     }
     host_unlock(&q->lock);
     return rc;

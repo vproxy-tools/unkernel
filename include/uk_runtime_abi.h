@@ -26,11 +26,14 @@
 #define UK_IMG_FLAG_PAGE_REPORTING (1U << 3)
 #define UK_IMG_FLAG_HOST_SOCKET    (1U << 6)
 #define UK_IMG_FLAG_HOST_FILE      (1U << 7)
+/* Bits 8..11 used incompatible per-thread pools. */
+#define UK_IMG_FLAG_NATIVE         (1U << 12)
 
 #define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)
 #define UK_BOOT_FLAG_HOST_SOCKET    (1U << 1)
 #define UK_BOOT_FLAG_HOST_FILE      (1U << 2)
 #define UK_BOOT_FLAG_WIDE_INO       (1U << 3)
+#define UK_BOOT_FLAG_NATIVE         (1U << 4)
 
 struct uk_host_socket_req {
     uint32_t size, op, reserved;
@@ -97,6 +100,15 @@ enum uk_yield_kind {
     UK_YIELD_REPORT_FREE = 16, /* a0: uk_free_range[] GPA, a1: count, synchronous */
     UK_YIELD_HOST_SOCKET = 17, /* a0: request GPA, a1: size, a2: zero */
     UK_YIELD_HOST_FILE   = 18,
+    /* Yield 19 (NATIVE_READY) and 23 (NATIVE_KILL) were removed in v7. */
+    UK_YIELD_NATIVE_RECV  = 20, /* a0: ukn_request GPA, -EAGAIN if empty */
+    UK_YIELD_NATIVE_SEND  = 21, /* a0: ukn_response GPA */
+    UK_YIELD_NATIVE_EXEC  = 22, /* a0: ukn_exec GPA, a1: size */
+    UK_YIELD_NATIVE_SIGNAL = 24, /* a0: stable task/process id, a1: signal, a2: flags */
+    UK_YIELD_NATIVE_CONFIG = 25, /* a0: version, a1: window size, a2: vCPUs -> task limit */
+    UK_YIELD_NATIVE_TRANSFER = 26, /* a0: ukn_transfer GPA, synchronous */
+    UK_YIELD_NATIVE_REPLY = 27, /* a0: ukn_reply_arg GPA (resp + optional inline push) */
+    UK_YIELD_NATIVE_TAKE_FRAME = 28, /* a0: req_id, a1: frame GPA (0=discard), a2: meta_len */
 };
 
 struct uk_kernel_reg {

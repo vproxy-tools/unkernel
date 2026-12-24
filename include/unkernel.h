@@ -64,7 +64,7 @@ typedef struct uk_host_ops {
     int32_t  (*device_call)(void *ud, uk_device_req_t *req);
 } uk_host_ops_t;
 
-#define UK_MAX_MEMORY_BYTES   (4ULL * 1024ULL * 1024ULL * 1024ULL) /* 4 GiB per-VM cap */
+#define UK_MAX_MEMORY_BYTES   (64ULL * 1024ULL * 1024ULL * 1024ULL) /* 64 GiB per-VM cap */
 
 typedef struct uk_config {
     uint32_t             abi_version;
@@ -81,8 +81,9 @@ typedef struct uk_config {
 } uk_config_t;
 
 /* Config flags */
+#define UK_CFG_FLAG_FORCE_HIGH_ARENA  (1U << 0) /* Require arena_base > 4 GiB (test/audit) */
 #define UK_CFG_FLAG_NO_PAGE_REPORTING (1U << 1) /* Disable iOS free-page reporting */
-#define UK_CFG_FLAG_FORCE_HIGH_ARENA (1U << 0) /* Require arena_base > 4 GiB (test/audit) */
+#define UK_CFG_FLAG_C_IDLE_WAIT       (1U << 2) /* Sleep CPU 0 in C futex_wait on UK_YIELD_IDLE */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,

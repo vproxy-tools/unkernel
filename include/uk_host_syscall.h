@@ -46,14 +46,17 @@ enum uk_host_file_metric {
     UK_FILE_INFLIGHT, UK_FILE_EARLY_PACKETS, UK_FILE_CANCEL_IO, UK_FILE_PACKETS,
     /* Peak simultaneous I/O handle reservations in this VM, including
      * temporary handles and control slots. Also valid for sockets alone. */
-    UK_FILE_HANDLE_PEAK
+    UK_FILE_HANDLE_PEAK,
+    UK_FILE_BACKLOG, UK_FILE_CANCEL_LATE
 };
 enum uk_host_file_gate_stage {
     UK_FILE_RELEASE, UK_FILE_BEFORE_IO, UK_FILE_BEFORE_DELIVERY, UK_FILE_AFTER_SUBMISSION,
     UK_FILE_AFTER_APPEND, UK_FILE_BEFORE_CLOSE,
     /* Test only, before first submission. Simulate two available
      * workers and eight request slots for queue and cancellation tests. */
-    UK_FILE_TEST_PRESSURE
+    UK_FILE_TEST_PRESSURE,
+    /* Linux test only. Publish completions but delay the file IRQ. */
+    UK_FILE_HOLD_IRQ
 };
 UK_API int32_t uk_host_file_gate(void *ctx, uint32_t mode);
 UK_API int32_t uk_host_file_inspect(void *ctx, uint32_t metric);

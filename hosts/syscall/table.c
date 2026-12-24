@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
+#include "native.h"
 #ifdef _WIN32
 #include "iocp.h"
 #endif
 #include <stdlib.h>
+#include <string.h>
 
 /* Chaining lets a reserved CLOSE enter the request index even if a
  * resize fails. The live list is independent of peak bucket capacity. */
@@ -267,6 +269,25 @@ int32_t uk_host_syscalls_init_all(uk_syscall_table_t *out)
     out->socket = uk_host_socket_ops();
     out->file = uk_host_file_ops();
     return 0;
+}
+
+int uk_host_native_provider(const uk_syscall_table_t *table)
+{
+#ifdef __linux__
+    if (!table || table->struct_size != sizeof(*table) || table->attach != attach ||
+        table->request_stop != request_stop || table->detach != detach ||
+        !table->file || table->file->struct_size != sizeof(*table->file))
+        return 0;
+    /* The runtime copies the group and fills its exports. Require the
+     * built-in callbacks before interpreting its opaque context or tokens. */
+    uk_file_syscalls_t expected = *uk_host_file_ops();
+    expected.exports = table->file->exports;
+    expected.export_count = table->file->export_count;
+    return !memcmp(table->file, &expected, sizeof(expected));
+#else
+    (void)table;
+    return 0;
+#endif
 }
 
 const uk_socket_syscalls_t *uk_host_socket_ops(void)

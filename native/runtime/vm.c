@@ -125,6 +125,11 @@ static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
         ms = 1;
     WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), ms);
 }
+
+static void uk_futex_wait_inf(void *addr, uint32_t expected)
+{
+    WaitOnAddress((volatile VOID *)addr, &expected, sizeof(uint32_t), 50);
+}
 #else
 static uint64_t native_clock_monotonic_ns(void)
 {
@@ -179,6 +184,11 @@ static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
     os_sync_wait_on_address_with_timeout(addr, expected, sizeof(expected),
         OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns);
 }
+
+static void uk_futex_wait_inf(void *addr, uint32_t expected)
+{
+    uk_futex_wait_ns(addr, expected, 50000000ULL);
+}
 #else
 static void uk_futex_wake_all(void *addr)
 {
@@ -191,6 +201,11 @@ static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
     ts.tv_sec  = (time_t)(timeout_ns / 1000000000ULL);
     ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+}
+
+static void uk_futex_wait_inf(void *addr, uint32_t expected)
+{
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
 }
 #endif
 #endif
@@ -249,7 +264,7 @@ static void vm_kick_secondaries(uk_vm_t *vm)
     if (!a)
         return;
 
-    for (uint32_t i = 1; i < UK_MAX_CPUS; i++) {
+    for (uint32_t i = 1; i < vm->nr_cpus; i++) {
         uk_vcpu_t *vc = &vm->vcpus[i];
         /* A concurrent CPU_START publishes the slot only after filling
          * its IRQ address and creating the thread. */
@@ -271,8 +286,11 @@ static void vm_kick_secondaries(uk_vm_t *vm)
     if (wa0)
         uk_futex_wake_all(wa0);
     uint64_t irq = uk_irq_word_offset(vm);
-    if (irq)
-        uk_futex_wake_all(a->base + irq);
+    if (irq) {
+        void *w0 = a->base + irq;
+        uk_a_or_u32(w0, UK_KW_IPI_STOP_BIT);
+        uk_futex_wake_all(w0);
+    }
 }
 
 /* A secondary that inherited final release from its own callback only
@@ -282,7 +300,7 @@ static void vm_stop_secondaries(uk_vm_t *vm)
     uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_kick_secondaries(vm);
 
-    for (uint32_t i = 1; i < UK_MAX_CPUS; i++) {
+    for (uint32_t i = 1; i < vm->nr_cpus; i++) {
         if (uk_a_load_i32(&vm->vcpus[i].thread_active)) {
             /* Re-kick in case a thread entered futex wait right before stop_requested */
             vm_kick_secondaries(vm);
@@ -340,6 +358,10 @@ static void sec_io_append(uk_vm_t *vm, uint8_t **bufp, size_t *lenp, size_t *cap
         }
     }
     uk_mutex_unlock(&vm->sec_io_lock);
+    uk_a_xchg_i32(&vm->sec_io_pending, 1);
+    uint64_t irq = uk_irq_word_offset(vm);
+    if (irq && vm->arena)
+        uk_futex_wake_all(vm->arena->base + irq);
 }
 
 /* Drain buffered secondary CPU console & panic output on CPU 0's Central Stack. */
@@ -351,6 +373,7 @@ static void vm_flush_sec_io(uk_vm_t *vm)
         return;
     if (!validate_rw_range(a, vm->host_stage_gpa, vm->host_stage_size))
         return;
+    uk_a_xchg_i32(&vm->sec_io_pending, 0);
 
     /* Flush console output first */
     if (ops->console_write) {
@@ -451,7 +474,7 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
         return -14; /* -EFAULT */
 
     uk_futex_wake_all(a->base + word_gpa);
-    if (word_gpa == uk_irq_word_offset(vm))
+    if (word_gpa == uk_irq_word_offset(vm) && !(vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT))
         vm_notify(vm);
     return 0;
 }
@@ -492,6 +515,18 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)vc->ctx.active_req;
 
         switch (req->kind) {
+#ifdef __linux__
+        case UK_YIELD_NATIVE_EXEC:
+        case UK_YIELD_NATIVE_SIGNAL:
+        case UK_YIELD_NATIVE_RECV:
+        case UK_YIELD_NATIVE_SEND:
+        case UK_YIELD_NATIVE_CONFIG:
+        case UK_YIELD_NATIVE_TRANSFER:
+        case UK_YIELD_NATIVE_REPLY:
+        case UK_YIELD_NATIVE_TAKE_FRAME:
+            req->basic.ret = vc->ctx.yield_ret = vm_native_call(vm, vc->cpu_id, req);
+            continue;
+#endif
         case UK_YIELD_HOST_SOCKET:
         case UK_YIELD_HOST_FILE:
             vm_handle_syscall(vm, vc, req);
@@ -668,6 +703,9 @@ static void vm_finalize_free(uk_vm_t *vm)
     vm_stop_secondaries(vm);
     vm_detach_syscalls(vm);
     vm_free_syscalls(vm);
+#ifdef __linux__
+    vm_native_free(vm);
+#endif
     uk_mutex_destroy(&vm->sec_io_lock);
     free(vm->sec_con_buf);
     free(vm->sec_panic_buf);
@@ -678,6 +716,7 @@ static void vm_finalize_free(uk_vm_t *vm)
     uk_a_dec_i32(&a->vcpus);
 #endif
     vm->arena = NULL;
+    free(vm->vcpus);
     free(vm);
     uk_arena_unref(a);
 }
@@ -736,9 +775,16 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
         uk_set_err(err_buf, err_cap, "out of memory allocating uk_vm_t");
         return NULL;
     }
+    vm->vcpus = (uk_vcpu_t *)calloc(nr_cpus, sizeof(*vm->vcpus));
+    if (!vm->vcpus) {
+        free(vm);
+        uk_set_err(err_buf, err_cap, "out of memory allocating %u vcpus", nr_cpus);
+        return NULL;
+    }
 
     uk_mutex_init(&vm->sec_io_lock);
     vm->nr_cpus = nr_cpus;
+    vm->cfg_flags = cfg->flags;
     vm->vcpus[0].vm = vm;
     vm->vcpus[0].cpu_id = 0;
 
@@ -749,6 +795,7 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
     memset(&loaded, 0, sizeof(loaded));
     if (uk_load_image(cfg, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0) {
         uk_mutex_destroy(&vm->sec_io_lock);
+        free(vm->vcpus);
         free(vm);
         return NULL;
     }
@@ -778,6 +825,9 @@ UK_API void uk_request_stop(uk_vm_t *vm)
         return;
     uk_a_inc_i32(&vm->refs);
     if (!uk_a_xchg_i32(&vm->stop_requested, 1)) {
+#ifdef __linux__
+        vm_native_stop(vm);
+#endif
         vm_stop_syscalls(vm);
         vm_kick_secondaries(vm);
         vm_notify(vm);
@@ -791,6 +841,10 @@ UK_API void uk_destroy(uk_vm_t *vm)
         return;
     uk_a_xchg_i32(&vm->stop_requested, 1);
     vm_close_notifications(vm);
+#ifdef __linux__
+    vm_native_stop(vm);
+    vm_native_join(vm);
+#endif
     vm_stop_syscalls(vm);
     vm_kick_secondaries(vm);
 
@@ -901,6 +955,8 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask)
         void *word = vm->arena->base + irq;
         uk_a_or_u32(word, irq_mask);
         uk_futex_wake_all(word);
+        if (vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT)
+            return;
     }
     vm_notify(vm);
 }
@@ -1012,6 +1068,18 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)cpu0->ctx.active_req;
 
         switch (req->kind) {
+#ifdef __linux__
+        case UK_YIELD_NATIVE_EXEC:
+        case UK_YIELD_NATIVE_SIGNAL:
+        case UK_YIELD_NATIVE_RECV:
+        case UK_YIELD_NATIVE_SEND:
+        case UK_YIELD_NATIVE_CONFIG:
+        case UK_YIELD_NATIVE_TRANSFER:
+        case UK_YIELD_NATIVE_REPLY:
+        case UK_YIELD_NATIVE_TAKE_FRAME:
+            req->basic.ret = cpu0->ctx.yield_ret = vm_native_call(vm, 0, req);
+            continue;
+#endif
         case UK_YIELD_HOST_SOCKET:
         case UK_YIELD_HOST_FILE:
             vm_handle_syscall(vm, cpu0, req);
@@ -1179,14 +1247,51 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             vm_flush_sec_io(vm);
             /* Fast re-entry if a secondary CPU or host set an IRQ bit right before idle */
             uint64_t irq = uk_irq_word_offset(vm);
+            int64_t timeout = (int64_t)req->basic.a0;
             if (irq && uk_a_load_acq_u32(a->base + irq) != 0) {
+                req->basic.ret = 0;
+                cpu0->ctx.yield_ret = 0;
+                continue;
+            }
+            if ((vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT) && irq) {
+                if (timeout == 0) {
+                    req->basic.ret = 0;
+                    cpu0->ctx.yield_ret = 0;
+                    continue;
+                }
+                void *word = a->base + irq;
+                if (timeout < 0) {
+                    while (uk_a_load_i32(&vm->stop_requested) == 0 &&
+                           uk_a_load_i64(&vm->sec_halt_state) == 0 &&
+                           uk_a_load_acq_u32(word) == 0) {
+                        if (uk_a_load_i32(&vm->sec_io_pending) != 0) {
+                            vm_flush_sec_io(vm);
+                            continue;
+                        }
+                        if (vm->nr_cpus > 1)
+                            uk_futex_wait_ns(word, 0, 50000000ULL);
+                        else
+                            uk_futex_wait_inf(word, 0);
+                    }
+                } else {
+                    uint64_t wait_ns = (uint64_t)timeout;
+                    if (vm->nr_cpus > 1 && wait_ns > 50000000ULL)
+                        wait_ns = 50000000ULL;
+                    if (uk_a_load_i32(&vm->stop_requested) == 0 &&
+                        uk_a_load_i64(&vm->sec_halt_state) == 0 &&
+                        uk_a_load_acq_u32(word) == 0 &&
+                        uk_a_load_i32(&vm->sec_io_pending) == 0) {
+                        uk_futex_wait_ns(word, 0, wait_ns);
+                    }
+                }
+                vm_flush_sec_io(vm);
                 req->basic.ret = 0;
                 cpu0->ctx.yield_ret = 0;
                 continue;
             }
             out.kind       = UK_EXIT_IDLE;
             out.exit_code  = 0;
-            out.timeout_ns = (int64_t)req->basic.a0;
+            out.timeout_ns = timeout;
             req->basic.ret = 0;
             cpu0->ctx.yield_ret = 0;
             goto leave;
@@ -1229,6 +1334,9 @@ leave:
 #endif
     if (halted) {
         vm_close_notifications(vm);
+#ifdef __linux__
+        vm_native_stop(vm);
+#endif
         vm_stop_syscalls(vm);
         vm_stop_secondaries(vm);
         vm_flush_sec_io(vm);

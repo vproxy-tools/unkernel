@@ -7,10 +7,16 @@
 extern "C" {
 #endif
 
+/* Keep the original read_only field and values. Old runtimes reject the
+ * additional execution bit, so they cannot silently fall back to emulation. */
+#define UK_FILE_EXPORT_READ_ONLY   1U
+#define UK_FILE_EXPORT_NATIVE_EXEC 2U
+#define UK_FILE_EXPORT_MASK (UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC)
+
 typedef struct uk_file_export {
     uint64_t id;
     const char *host_path;
-    uint32_t read_only;
+    uint32_t read_only; /* UK_FILE_EXPORT_* bitmask */
 } uk_file_export_t;
 
 typedef struct uk_syscall_env {
@@ -94,6 +100,7 @@ typedef struct uk_syscall_table {
     const uk_file_syscalls_t *file;
 } uk_syscall_table_t;
 
+UK_STATIC_ASSERT(sizeof(uk_file_export_t) == 24, "file export ABI");
 UK_STATIC_ASSERT(sizeof(uk_syscall_env_t) == 48, "environment ABI");
 UK_STATIC_ASSERT(sizeof(uk_syscall_req_t) == 224, "callback request ABI");
 UK_STATIC_ASSERT(offsetof(uk_syscall_req_t, result) == 160, "callback result offset");
