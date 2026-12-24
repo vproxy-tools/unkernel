@@ -156,7 +156,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 		opts.MemoryBytes = 256 * 1024 * 1024
 	}
 	if opts.MemoryBytes > abi.MaxMemoryBytes {
-		return nil, fmt.Errorf("unkernel: memory %d exceeds 4 GiB limit", opts.MemoryBytes)
+		return nil, fmt.Errorf("unkernel: memory %d exceeds %d GiB limit", opts.MemoryBytes, abi.MaxMemoryBytes>>30)
 	}
 	if opts.CPUs == 0 {
 		opts.CPUs = 1
@@ -199,7 +199,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	vm.vmID = abi.RegisterHandler(vm)
 	ops := abi.DefaultHostOps(vm.vmID)
 
-	var flags uint32
+	var flags uint32 = abi.CfgFlagCIdleWait
 	if opts.ForceHighArena {
 		flags |= abi.CfgFlagForceHighArena
 	}

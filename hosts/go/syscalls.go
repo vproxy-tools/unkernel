@@ -40,7 +40,9 @@ func prepareSyscalls(cfg Config) (abi.Syscalls, []MountConfig, error) {
 		if err != nil {
 			return calls, nil, err
 		}
-		calls.Exports = append(calls.Exports, abi.Export{ID: uint64(i + 1), Path: source, ReadOnly: m.ReadOnly})
+		calls.Exports = append(calls.Exports, abi.Export{
+			ID: uint64(i + 1), Path: source, ReadOnly: m.ReadOnly, NativeExec: m.NativeExec,
+		})
 	}
 	for i, m := range append(direct[:len(direct):len(direct)], cfg.Mounts...) {
 		target, err := normalizeGuestMountPath(m.GuestPath)

@@ -101,22 +101,35 @@ func parsePortForwardSpec(spec string) (unkernel.PortForward, error) {
 	return unkernel.PortForward{HostAddr: hostPart, GuestPort: uint16(gport)}, nil
 }
 
+const syscallMountSpec = "HOST_DIR:/guest/path[:rw|ro|r|rx|x|rwx]"
+
 func parseMountSpec(option, spec string) (unkernel.MountConfig, error) {
-	ro := false
-	rest := spec
-	if strings.HasSuffix(rest, ":ro") {
-		ro = true
-		rest = strings.TrimSuffix(rest, ":ro")
-	}
-	idx := strings.LastIndex(rest, ":/")
+	idx := strings.LastIndex(spec, ":/")
 	if idx <= 0 {
-		return unkernel.MountConfig{}, fmt.Errorf("invalid --%s %q (expected HOST_DIR:/guest/path[:ro])", option, spec)
+		expected := "HOST_DIR:/guest/path[:ro]"
+		if option == "syscall-mount" {
+			expected = syscallMountSpec
+		}
+		return unkernel.MountConfig{}, fmt.Errorf("invalid --%s %q (expected %s)", option, spec, expected)
 	}
-	return unkernel.MountConfig{
-		HostPath:  rest[:idx],
-		GuestPath: rest[idx+1:],
-		ReadOnly:  ro,
-	}, nil
+	m := unkernel.MountConfig{HostPath: spec[:idx], GuestPath: spec[idx+1:]}
+	if option == "mount" {
+		m.GuestPath, m.ReadOnly = strings.CutSuffix(m.GuestPath, ":ro")
+	} else if path, mode, ok := strings.Cut(m.GuestPath, ":"); ok {
+		m.GuestPath = path
+		switch mode {
+		case "rw":
+		case "ro", "r":
+			m.ReadOnly = true
+		case "rx":
+			m.ReadOnly, m.NativeExec = true, true
+		case "x", "rwx":
+			m.NativeExec = true
+		default:
+			return unkernel.MountConfig{}, fmt.Errorf("invalid --%s %q (expected %s)", option, spec, syscallMountSpec)
+		}
+	}
+	return m, nil
 }
 
 func main() {
@@ -133,7 +146,7 @@ func run(args []string) int {
 		dataDisk              = fs.String("data", "", "persistent ext4 data disk image path")
 		dataTemplate          = fs.String("data-template", "", "optional kwsparse.gz template for new data disk")
 		cpus                  = fs.Uint("cpus", 1, "number of guest vCPUs")
-		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 4096)")
+		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
 		user                  = fs.String("user", "", "guest user for PTY / exec sessions")
 		execCmd               = fs.String("exec", "", "run a command via kwtty sh -c and exit")
@@ -144,6 +157,7 @@ func run(args []string) int {
 		wtHash                = fs.String("wt-hash", "", "SHA-256 cert hash for self-signed WebTransport server (base64 or hex)")
 		wtInsecure            = fs.Bool("wt-insecure", false, "skip TLS verification for WebTransport server (dev only)")
 		noNet                 = fs.Bool("no-net", false, "disable networking (otherwise defaults to pure-Go NAT unless --wt is set)")
+		ipv6                  = fs.Bool("ipv6", false, "enable IPv6 SLAAC + NAT66 + AAAA DNS (default false)")
 		allowLoop             = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
 		disks                 multiFlag
 		ports                 multiFlag
@@ -159,7 +173,7 @@ func run(args []string) int {
 		syscallNetNS = name
 		return nil
 	})
-	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: HOST_DIR:/guest/path[:ro] (repeatable)")
+	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: "+syscallMountSpec+" (x enables native execution, repeatable)")
 	fs.Var(&mounts, "mount", "mount host directory into guest via 9P: HOST_DIR:/guest/path[:ro] (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
@@ -211,6 +225,7 @@ func run(args []string) int {
 		}
 		natCfg = &unkernel.NATConfig{
 			AllowHostLoopback: *allowLoop,
+			IPv6:              *ipv6,
 			PortForwards:      pfs,
 		}
 	}

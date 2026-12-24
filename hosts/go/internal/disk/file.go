@@ -36,7 +36,7 @@ const (
 )
 
 const (
-	maxDevices = 16
+	MaxDevices = 16
 	reqStatus  = 28
 	reqSegs    = 32
 )
@@ -316,8 +316,8 @@ type Host struct {
 
 // NewHost attaches disks (index i -> /dev/wd('a'+i)) to vm and starts one FIFO worker per disk.
 func NewHost(vm *runtime.VM, disks []BlockDevice) *Host {
-	if len(disks) > maxDevices {
-		disks = disks[:maxDevices]
+	if len(disks) > MaxDevices {
+		disks = disks[:MaxDevices]
 	}
 	h := &Host{
 		vm:      vm,

@@ -583,6 +583,9 @@ func (l *Library) createSyscalls(cfg *Config, calls Syscalls, errBuf []byte) (ui
 		files := *table.file
 		exports := make([]fileExport, len(calls.Exports))
 		for i, item := range calls.Exports {
+			if item.NativeExec {
+				return 0, errors.New("native execution requires a Linux host")
+			}
 			exports[i] = fileExport{id: item.ID, path: &cStringBytes(item.Path)[0]}
 			if item.ReadOnly {
 				exports[i].readOnly = 1

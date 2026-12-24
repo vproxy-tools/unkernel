@@ -31,6 +31,27 @@ func (s *safeBuf) String() string {
 	return s.buf.String()
 }
 
+func TestSyscallMountExports(t *testing.T) {
+	root := t.TempDir()
+	mounts := []MountConfig{
+		{HostPath: root, GuestPath: "/emu"},
+		{HostPath: root, GuestPath: "/ro", ReadOnly: true},
+		{HostPath: root, GuestPath: "/rx", ReadOnly: true, NativeExec: true},
+		{HostPath: root, GuestPath: "/x", NativeExec: true},
+	}
+	calls, direct, err := prepareSyscalls(Config{SyscallMounts: mounts})
+	if err != nil || len(calls.Exports) != len(mounts) || len(direct) != len(mounts) {
+		t.Fatalf("prepare mounts: %+v %+v %v", calls, direct, err)
+	}
+	for i, m := range mounts {
+		exp := calls.Exports[i]
+		if direct[i] != m || exp.ID != uint64(i+1) || exp.Path != root ||
+			exp.ReadOnly != m.ReadOnly || exp.NativeExec != m.NativeExec {
+			t.Errorf("mount %+v became %+v, export %+v", m, direct[i], exp)
+		}
+	}
+}
+
 func TestPublicSDKSmoke(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

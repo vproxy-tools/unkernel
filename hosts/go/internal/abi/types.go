@@ -4,9 +4,10 @@
 package abi
 
 type Export struct {
-	ID       uint64
-	Path     string
-	ReadOnly bool
+	ID         uint64
+	Path       string
+	ReadOnly   bool
+	NativeExec bool
 }
 
 type Syscalls struct {
@@ -75,9 +76,10 @@ type Config struct {
 
 // Memory and config flag constants from include/unkernel.h.
 const (
-	MaxMemoryBytes         uint64 = 4 * 1024 * 1024 * 1024
+	MaxMemoryBytes         uint64 = 64 * 1024 * 1024 * 1024
 	CfgFlagForceHighArena  uint32 = 1 << 0
 	CfgFlagNoPageReporting uint32 = 1 << 1
+	CfgFlagCIdleWait       uint32 = 1 << 2
 )
 
 // Linux negative errno values returned across the device/host ABI.

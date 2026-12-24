@@ -80,18 +80,19 @@ type DiskConfig struct {
 	ReadOnly bool
 }
 
-// MountConfig mounts a host directory into the guest via 9P2000.L over kwvsock:564
-// using a Go 1.26 os.Root sandbox.
+// MountConfig exports a host directory via 9P or kwfilefs.
 type MountConfig struct {
 	HostPath  string
 	GuestPath string
 	ReadOnly  bool
+	// NativeExec permits native ELF execution from a trusted SyscallMounts export.
+	NativeExec bool
 }
 
 // DefaultCmdline is the default Linux kernel command line when Config.Cmdline is empty.
 // It matches the bundled WASM kernel command line and disables fallback virtual/tunnel
 // interfaces (bond0, ifb0/1, tunl0, gre0, sit0, ip6tnl0, etc.).
-const DefaultCmdline = "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
+const DefaultCmdline = "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none unkernel.uid=1000 unkernel.gid=1000 unkernel.mode=0600"
 
 // Config configures a native unkernel VM instance.
 type Config struct {
@@ -128,7 +129,7 @@ type Config struct {
 	DisableVsock bool
 	// Cmdline is the Linux kernel command line (default DefaultCmdline).
 	Cmdline string
-	// MemoryMiB sets guest RAM size in MiB (default 256, max 4096).
+	// MemoryMiB sets guest RAM size in MiB (default 256, max 65536).
 	MemoryMiB uint64
 	// CPUs sets guest vCPU count (default 1; > 1 selects vmlinux-smp.elf when KernelPath is empty).
 	CPUs uint32

@@ -190,6 +190,10 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		}
 		openedDisks = append(openedDisks, d)
 	}
+	if len(openedDisks) > disk.MaxDevices {
+		closeOpened()
+		return nil, fmt.Errorf("unkernel: too many disks (%d > max %d)", len(openedDisks), disk.MaxDevices)
+	}
 
 	netDevice := cfg.NetDevice
 	var natDev *nat.Device
@@ -342,6 +346,9 @@ func normalizeGuestMountPath(p string) (string, error) {
 // Mount exposes a host directory inside the guest at cfg.GuestPath via 9P2000.L
 // over kwvsock:564 using a Go 1.26 os.Root sandbox.
 func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
+	if cfg.NativeExec {
+		return nil, errors.New("unkernel: NativeExec requires SyscallMounts")
+	}
 	if v.rt.IsClosing() {
 		return nil, ErrVMClosed
 	}

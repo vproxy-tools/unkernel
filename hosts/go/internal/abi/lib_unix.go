@@ -326,7 +326,10 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 				list[i].host_path = C.CString(exp.Path)
 				defer C.free(unsafe.Pointer(list[i].host_path))
 				if exp.ReadOnly {
-					list[i].read_only = 1
+					list[i].read_only = C.UK_FILE_EXPORT_READ_ONLY
+				}
+				if exp.NativeExec {
+					list[i].read_only |= C.UK_FILE_EXPORT_NATIVE_EXEC
 				}
 			}
 		}
