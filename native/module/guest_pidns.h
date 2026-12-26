@@ -202,29 +202,27 @@ static struct file *open_child_pidns_file(pid_t outer_pid)
 	return f;
 }
 
-static struct file *setup_pid1_shmem(size_t size)
+static struct file *setup_image_shmem(const char *name, size_t size)
 {
 #ifdef EMPTY_VMA_FLAGS
 	if (__same_type(typeof(&shmem_file_setup),
 			struct file *(*)(const char *, loff_t, unsigned long))) {
 		struct file *(*fn)(const char *, loff_t, unsigned long) =
 			(void *)shmem_file_setup;
-		return fn("uk-pid1", size, 0);
+		return fn(name, size, 0);
 	} else {
 		struct file *(*fn)(const char *, loff_t, vma_flags_t) =
 			(void *)shmem_file_setup;
-		return fn("uk-pid1", size, EMPTY_VMA_FLAGS);
+		return fn(name, size, EMPTY_VMA_FLAGS);
 	}
 #else
-	return shmem_file_setup("uk-pid1", size, 0);
+	return shmem_file_setup(name, size, 0);
 #endif
 }
 
-/* Upload libunkernel.so's embedded static uk-pid1 ELF into root->pid1_image.
- * Returns 1 for the root session (telling U0 to start its Spawner thread) and
- * 0 for delegated nested sessions (which share root->pid1_image and U0's Spawner).
- */
-static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user *uarg)
+static int upload_static_image(struct session *s, const struct ukn_pid1_image __user *uarg,
+			       const char *name, u32 max_len, struct file **slot,
+			       int root_ok_ret)
 {
 	struct ukn_root *root = s->root;
 	struct ukn_pid1_image img;
@@ -238,11 +236,11 @@ static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user 
 		return 0;
 	if (copy_from_user(&img, uarg, sizeof(img)))
 		return -EFAULT;
-	if (img.reserved || !img.addr || !img.len || img.len > 65536U)
+	if (img.reserved || !img.addr || !img.len || img.len > max_len)
 		return -EINVAL;
 	if (READ_ONCE(root->stopped))
 		return -ESHUTDOWN;
-	if (READ_ONCE(root->pid1_image))
+	if (READ_ONCE(*slot))
 		return -EALREADY;
 
 	buf = kvmalloc(img.len, GFP_KERNEL);
@@ -252,7 +250,7 @@ static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user 
 		kvfree(buf);
 		return -EFAULT;
 	}
-	f = setup_pid1_shmem(img.len);
+	f = setup_image_shmem(name, img.len);
 	if (IS_ERR(f)) {
 		kvfree(buf);
 		return PTR_ERR(f);
@@ -277,16 +275,123 @@ static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user 
 	spin_lock(&root->spawn_lock);
 	if (root->stopped) {
 		err = -ESHUTDOWN;
-	} else if (root->pid1_image) {
+	} else if (*slot) {
 		err = -EALREADY;
 	} else {
-		root->pid1_image = ro;
+		*slot = ro;
 		ro = NULL;
-		err = 1;
+		err = root_ok_ret;
 	}
 	spin_unlock(&root->spawn_lock);
 	if (ro)
 		fput(ro);
+	return err;
+}
+
+/* Upload libunkernel.so's embedded static uk-pid1 ELF into root->pid1_image.
+ * Returns 1 for the root session (telling U0 to start its Spawner thread) and
+ * 0 for delegated nested sessions (which share root->pid1_image and U0's Spawner).
+ */
+static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user *uarg)
+{
+	return upload_static_image(s, uarg, "uk-pid1", 65536U, &s->root->pid1_image, 1);
+}
+
+/* Upload libunkernel.so's embedded static Native-Only kwbox ELF into root->kwbox_image. */
+static int set_kwbox_image(struct session *s, const struct ukn_pid1_image __user *uarg)
+{
+	return upload_static_image(s, uarg, "uk-kwbox", 4U * 1024U * 1024U,
+				   &s->root->kwbox_image, 0);
+}
+
+/* Stage an ELF executable from the session owner's memory (e.g. Guest tmpfs or
+ * memfd_create() image) into a read-only Host shmem file validated with
+ * ukn_check_image_ex(). Returns an opaque handle consumed once by
+ * UKN_LAUNCH_NATIVE or UKN_STAGE_EXEC, working identically across nesting.
+ */
+static int stage_memfd_ioctl(struct session *s, struct ukn_stage_memfd __user *uarg)
+{
+	struct ukn_stage_memfd sm;
+	struct file *f = NULL, *ro = NULL;
+	void *chunk = NULL;
+	loff_t pos = 0;
+	u32 remaining, id = 0;
+	int err;
+
+	if (copy_from_user(&sm, uarg, sizeof(sm)))
+		return -EFAULT;
+	if (sm.reserved || (sm.flags & ~UKN_MEMFD_F_DROP))
+		return -EINVAL;
+	if (sm.flags & UKN_MEMFD_F_DROP) {
+		struct file *old = NULL;
+
+		if (take_staged_memfd(s, sm.handle, &old) == 0)
+			fput(old);
+		return 0;
+	}
+	if (!sm.addr || !sm.len || sm.len > UKN_MEMFD_MAX_SIZE)
+		return -EINVAL;
+	if (READ_ONCE(s->stopped) || READ_ONCE(s->root->stopped))
+		return -ESHUTDOWN;
+
+	chunk = kmalloc(65536U, GFP_KERNEL);
+	if (!chunk)
+		return -ENOMEM;
+	f = setup_image_shmem("uk-memexec", sm.len);
+	if (IS_ERR(f)) {
+		kfree(chunk);
+		return PTR_ERR(f);
+	}
+	remaining = sm.len;
+	while (remaining) {
+		u32 step = min_t(u32, remaining, 65536U);
+		ssize_t wrote;
+
+		if (copy_from_user(chunk, u64_to_user_ptr(sm.addr + pos), step)) {
+			err = -EFAULT;
+			goto err_f;
+		}
+		wrote = kernel_write(f, chunk, step, &pos);
+		if (wrote != step) {
+			err = wrote < 0 ? (int)wrote : -EIO;
+			goto err_f;
+		}
+		remaining -= step;
+	}
+	kfree(chunk);
+	chunk = NULL;
+
+	file_inode(f)->i_mode = S_IFREG | 0555;
+	ro = dentry_open(&f->f_path, O_RDONLY, current_cred());
+	fput(f);
+	f = NULL;
+	if (IS_ERR(ro))
+		return PTR_ERR(ro);
+	err = ukn_check_image_ex(ro, true, s->has_rootfs);
+	if (err) {
+		fput(ro);
+		return err;
+	}
+	err = xa_alloc(&s->staged_memfds, &id, ro,
+		       XA_LIMIT(0, UKN_MEMFD_MAX_SLOTS - 1), GFP_KERNEL);
+	if (err) {
+		fput(ro);
+		return err;
+	}
+	sm.handle = UKN_MEMFD_HANDLE_BASE + id;
+	if (copy_to_user(uarg, &sm, sizeof(sm))) {
+		struct file *old = xa_erase(&s->staged_memfds, id);
+
+		if (old)
+			fput(old);
+		return -EFAULT;
+	}
+	return 0;
+
+err_f:
+	kfree(chunk);
+	if (f)
+		fput(f);
 	return err;
 }
 
@@ -352,31 +457,56 @@ static int launch_native(struct session *s, const struct ukn_launch_native __use
 	    !ln.guest_pidns_id || !ln.target_pid || ln.target_pid >= PID_MAX_LIMIT ||
 	    !ln.argc || !ln.bytes || ln.bytes > UKN_ARG_MAX ||
 	    (u64)ln.argc + ln.envc > min_t(u32, ln.bytes, UKN_ARG_MAX / sizeof(char *)) ||
-	    !ln.strings || ln.exe_fd < 0)
+	    !ln.strings || (ln.exe_fd < 0 && ln.exe_fd != UKN_LAUNCH_KWBOX))
 		return -EINVAL;
 	if (READ_ONCE(s->stopped) || READ_ONCE(root->stopped))
 		return -ESHUTDOWN;
 	if (!READ_ONCE(root->pid1_image))
 		return -ENODEV;
 
-	/* Phase 1: resolve executable FD through outer sessions (if nested). */
-	err = resolve_exec_file(ln.exe_fd, &exe_file);
-	if (err)
-		return err;
-	if (!S_ISREG(file_inode(exe_file)->i_mode) ||
-	    !(exe_file->f_mode & FMODE_READ) || (exe_file->f_mode & FMODE_WRITE)) {
-		fput(exe_file);
-		return -EACCES;
-	}
-	err = deny_write_access(exe_file);
-	if (err) {
-		fput(exe_file);
-		return err;
-	}
-	err = ukn_check_image(exe_file, true);
-	if (err) {
-		ukn_unpin_image(&exe_file);
-		return err;
+	/* Phase 1: resolve executable FD through outer sessions (if nested),
+	 * or use the pre-validated read-only embedded kwbox shmem image.
+	 */
+	if (ln.exe_fd == UKN_LAUNCH_KWBOX) {
+		spin_lock_irqsave(&root->spawn_lock, flags);
+		if (root->kwbox_image)
+			exe_file = get_file(root->kwbox_image);
+		spin_unlock_irqrestore(&root->spawn_lock, flags);
+		if (!exe_file)
+			return -ENODEV;
+		err = deny_write_access(exe_file);
+		if (err) {
+			fput(exe_file);
+			return err;
+		}
+	} else if (ln.exe_fd >= 0 && is_staged_memfd_handle((u32)ln.exe_fd)) {
+		err = take_staged_memfd(s, (u32)ln.exe_fd, &exe_file);
+		if (err)
+			return err;
+		err = deny_write_access(exe_file);
+		if (err) {
+			fput(exe_file);
+			return err;
+		}
+	} else {
+		err = resolve_exec_file(ln.exe_fd, &exe_file);
+		if (err)
+			return err;
+		if (!S_ISREG(file_inode(exe_file)->i_mode) ||
+		    !(exe_file->f_mode & FMODE_READ) || (exe_file->f_mode & FMODE_WRITE)) {
+			fput(exe_file);
+			return -EACCES;
+		}
+		err = deny_write_access(exe_file);
+		if (err) {
+			fput(exe_file);
+			return err;
+		}
+		err = ukn_check_image_ex(exe_file, true, s->has_rootfs);
+		if (err) {
+			ukn_unpin_image(&exe_file);
+			return err;
+		}
 	}
 
 	strings = kvmalloc(ln.bytes, GFP_KERNEL);
@@ -1048,6 +1178,7 @@ static int spawn_setup(struct session *s, u64 work_id)
 		atomic_dec(&nr_bindings);
 		kref_put(&b->session->refs, free_session);
 		module_put(THIS_MODULE);
+		restore_owner_rootfs(root);
 		return 0;
 	}
 
@@ -1112,6 +1243,13 @@ static int spawn_setup(struct session *s, u64 work_id)
 			close_fd(2);
 			return err;
 		}
+		err = apply_session_rootfs(ts);
+		if (err) {
+			close_fd(0);
+			close_fd(1);
+			close_fd(2);
+			return err;
+		}
 		return 0;
 	}
 
@@ -1119,6 +1257,9 @@ static int spawn_setup(struct session *s, u64 work_id)
 	if (!b || b != w->binding || b->state != BIND_RESERVED || b->is_takeover)
 		return -EPERM;
 	err = install_streams(b, w->streams);
+	if (err)
+		return err;
+	err = apply_session_rootfs(b->session);
 	if (err)
 		return err;
 

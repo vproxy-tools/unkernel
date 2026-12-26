@@ -5,6 +5,7 @@
 #ifdef __linux__
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -182,8 +183,22 @@ static void wait_change(struct file_queue *q)
 
 static void release_exports(struct file_queue *q)
 {
-    for (uint32_t i = 0; i < q->export_count; ++i)
+    for (uint32_t i = 0; i < q->export_count; ++i) {
         file_close(q->exports[i].fd);
+#ifndef _WIN32
+        if (q->exports[i].cred_lock_init) {
+            for (unsigned b = 0; b < ROOTLESS_CRED_BUCKETS; ++b) {
+                struct rootless_cred_entry *e = q->exports[i].cred_buckets[b];
+                while (e) {
+                    struct rootless_cred_entry *next = e->next;
+                    free(e);
+                    e = next;
+                }
+            }
+            host_mutex_destroy(&q->exports[i].cred_lock);
+        }
+#endif
+    }
     if (q->export_count)
         host_release(q->ctx, q->export_count);
     free(q->exports);
@@ -216,19 +231,42 @@ int host_file_attach(struct host_context *ctx)
         struct file_export *root = &q->exports[i];
         root->read_only = (item->read_only & UK_FILE_EXPORT_READ_ONLY) != 0;
         root->native_exec = (item->read_only & UK_FILE_EXPORT_NATIVE_EXEC) != 0;
+        root->rootless_map = (item->read_only & UK_FILE_EXPORT_ROOTLESS_MAP) != 0;
 #ifndef __linux__
         if (root->native_exec) {
             rc = -95;
             goto fail;
         }
 #endif
+#ifndef _WIN32
+        if (root->rootless_map) {
+            if (host_mutex_init(&root->cred_lock)) {
+                rc = -12;
+                goto fail;
+            }
+            root->cred_lock_init = true;
+        }
+#endif
         uint64_t generation;
         rc = host_reserve(ctx, 1, &generation);
-        if (rc)
+        if (rc) {
+#ifndef _WIN32
+            if (root->cred_lock_init) {
+                host_mutex_destroy(&root->cred_lock);
+                root->cred_lock_init = false;
+            }
+#endif
             goto fail;
+        }
         rc = file_open_root(item->host_path, &root->fd);
         if (rc) {
             host_release(ctx, 1);
+#ifndef _WIN32
+            if (root->cred_lock_init) {
+                host_mutex_destroy(&root->cred_lock);
+                root->cred_lock_init = false;
+            }
+#endif
             goto fail;
         }
         root->id = item->id;
@@ -274,7 +312,8 @@ void host_file_destroy(struct host_context *ctx)
         for (unsigned i = 0; i < FILE_CHUNK_SLOTS; ++i) {
             free(q->buffer_chunks[c][i]);
             if (q->slot_chunks[c][i].op == UK_HOST_FILE_OP_RENAME ||
-                q->slot_chunks[c][i].op == UK_HOST_FILE_OP_SYMLINK)
+                q->slot_chunks[c][i].op == UK_HOST_FILE_OP_SYMLINK ||
+                q->slot_chunks[c][i].op == UK_HOST_FILE_OP_LINK)
                 free(q->slot_chunks[c][i].data);
         }
         free(q->buffer_chunks[c]);
@@ -441,7 +480,8 @@ static bool release_slot(struct file_queue *q, struct file_job *job)
         struct file_object *o = host_find(&q->objects, job->result.token);
         o->published = true;
     }
-    if (job->op == UK_HOST_FILE_OP_RENAME || job->op == UK_HOST_FILE_OP_SYMLINK) {
+    if (job->op == UK_HOST_FILE_OP_RENAME || job->op == UK_HOST_FILE_OP_SYMLINK ||
+        job->op == UK_HOST_FILE_OP_LINK) {
         free(job->data);
         job->data = NULL;
     }
@@ -767,6 +807,154 @@ int uk_host_native_exec_fd(const uk_syscall_table_t *table, void *opaque, uint64
 #endif
 }
 
+int uk_host_native_resolve_fd(const uk_syscall_table_t *table, void *opaque, uint64_t token)
+{
+#ifdef __linux__
+    if (!uk_host_native_provider(table))
+        return -EOPNOTSUPP;
+    struct host_context *ctx = opaque;
+    if (!ctx || !ctx->files)
+        return -EBADF;
+    struct file_queue *q = ctx->files;
+    host_lock(&q->lock);
+    int fd;
+    bool is_dir = false;
+    struct file_object *o;
+    if (q->stopping || host_stopping(ctx))
+        fd = -ESHUTDOWN;
+    else if (!(o = lookup(q, token)))
+        fd = -EBADF;
+    else if (!o->root->native_exec)
+        fd = -EACCES;
+    else if (!o->directory && (o->flags & (UK_FILE_WRITE | UK_FILE_RDWR)))
+        fd = -ETXTBSY;
+    else if ((fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3)) < 0)
+        fd = -errno;
+    else
+        is_dir = o->directory;
+    host_unlock(&q->lock);
+    if (fd < 0)
+        return fd;
+
+    struct stat st;
+    if (fstat(fd, &st)) {
+        int rc = -errno;
+        close(fd);
+        return rc;
+    }
+    if (is_dir) {
+        if (!S_ISDIR(st.st_mode)) {
+            close(fd);
+            return -ENOTDIR;
+        }
+        return fd;
+    }
+    if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) {
+        close(fd);
+        return -EACCES;
+    }
+    return fd;
+#else
+    (void)table;
+    (void)opaque;
+    (void)token;
+    return -95;
+#endif
+}
+
+int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *opaque, uint64_t token,
+                           int require_exec)
+{
+#ifdef __linux__
+    if (!uk_host_native_provider(table))
+        return -EOPNOTSUPP;
+    struct host_context *ctx = opaque;
+    if (!ctx || !ctx->files)
+        return -EBADF;
+    struct file_queue *q = ctx->files;
+    host_lock(&q->lock);
+    int fd;
+    struct file_object *o;
+    if (q->stopping || host_stopping(ctx)) {
+        fd = -ESHUTDOWN;
+    } else if (!(o = lookup(q, token))) {
+        fd = -EBADF;
+    } else if (o->directory || (require_exec && !o->root->native_exec)) {
+        fd = -EACCES;
+    } else if (o->flags & (UK_FILE_WRITE | UK_FILE_RDWR)) {
+        char link[64];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", o->fd);
+        int ro = open(link, O_RDONLY | O_CLOEXEC);
+        if (ro < 0) {
+            fd = -errno;
+        } else if (ro < 3) {
+            fd = fcntl(ro, F_DUPFD_CLOEXEC, 3);
+            if (fd < 0)
+                fd = -errno;
+            close(ro);
+        } else {
+            fd = ro;
+        }
+    } else if ((fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3)) < 0) {
+        fd = -errno;
+    }
+    host_unlock(&q->lock);
+    if (fd < 0)
+        return fd;
+
+    struct stat st;
+    if (fstat(fd, &st)) {
+        int rc = -errno;
+        close(fd);
+        return rc;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -ENODEV;
+    }
+    return fd;
+#else
+    (void)table;
+    (void)opaque;
+    (void)token;
+    (void)require_exec;
+    return -95;
+#endif
+}
+
+int uk_host_native_export_dir_fd(const uk_syscall_table_t *table, void *opaque, uint64_t export_id)
+{
+#ifdef __linux__
+    if (!uk_host_native_provider(table))
+        return -EOPNOTSUPP;
+    struct host_context *ctx = opaque;
+    if (!ctx || !ctx->files)
+        return -EBADF;
+    struct file_queue *q = ctx->files;
+    host_lock(&q->lock);
+    int fd = -ENOENT;
+    if (q->stopping || host_stopping(ctx)) {
+        fd = -ESHUTDOWN;
+    } else {
+        for (uint32_t i = 0; i < q->export_count; ++i) {
+            if (q->exports[i].id == export_id) {
+                fd = fcntl(q->exports[i].fd, F_DUPFD_CLOEXEC, 3);
+                if (fd < 0)
+                    fd = -errno;
+                break;
+            }
+        }
+    }
+    host_unlock(&q->lock);
+    return fd;
+#else
+    (void)table;
+    (void)opaque;
+    (void)export_id;
+    return -95;
+#endif
+}
+
 static bool mutating(const uk_syscall_req_t *req)
 {
     switch (req->op) {
@@ -777,6 +965,7 @@ static bool mutating(const uk_syscall_req_t *req)
     case UK_HOST_FILE_OP_CREATE: case UK_HOST_FILE_OP_WRITE: case UK_HOST_FILE_OP_TRUNCATE:
     case UK_HOST_FILE_OP_CHMOD: case UK_HOST_FILE_OP_CHOWN: case UK_HOST_FILE_OP_MKDIR:
     case UK_HOST_FILE_OP_UNLINK: case UK_HOST_FILE_OP_RENAME: case UK_HOST_FILE_OP_SYMLINK:
+    case UK_HOST_FILE_OP_LINK: case UK_HOST_FILE_OP_UTIMENS:
         return true;
     default:
         return false;
@@ -796,7 +985,7 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
     bool by_token = t->target_kind == UK_HOST_FILE_TARGET_TOKEN;
     uint64_t token = by_token ? t->token : t->dir_token;
     struct file_object *o = NULL, *other = NULL;
-    const struct file_export *root = NULL;
+    struct file_export *root = NULL;
     if (t->target_kind == UK_HOST_FILE_TARGET_EXPORT) {
         for (uint32_t i = 0; i < q->export_count; ++i)
             if (q->exports[i].id == t->token)
@@ -892,7 +1081,8 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         data = req->output;
     } else if (req->op == UK_HOST_FILE_OP_WRITE) {
         data = (char *)req->input; /* Only read by the native write operation. */
-    } else if (req->op == UK_HOST_FILE_OP_RENAME || req->op == UK_HOST_FILE_OP_SYMLINK) {
+    } else if (req->op == UK_HOST_FILE_OP_RENAME || req->op == UK_HOST_FILE_OP_SYMLINK ||
+               req->op == UK_HOST_FILE_OP_LINK) {
         data = malloc((size_t)(t->path_len + dest->path_len + 2));
         if (!data)
             return -12;
@@ -929,6 +1119,8 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         path[dest->path_len] = 0;
         job->path2 = path;
     }
+    if (req->op == UK_HOST_FILE_OP_UTIMENS && req->input)
+        memcpy(&job->utimens, req->input, sizeof(job->utimens));
     host_insert(&q->requests, &job->node, id);
     enqueue(q, job);
     return 0;

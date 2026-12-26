@@ -185,6 +185,48 @@ static struct file *alloc_mapping_file(struct guest_mapping *map)
 }
 #endif
 
+static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg)
+{
+	struct ukn_stage_mmap sm;
+	struct file *file = NULL;
+	struct binding *b;
+	int err;
+
+	if (copy_from_user(&sm, arg, sizeof(sm)))
+		return -EFAULT;
+	if (!sm.id || !sm.task || !sm.generation || sm.slot >= s->task_limit || sm.fd < 0)
+		return -EINVAL;
+	err = resolve_exec_file(sm.fd, &file);
+	if (err)
+		return err;
+	if (!S_ISREG(file_inode(file)->i_mode) || !(file->f_mode & FMODE_READ) ||
+	    (file->f_mode & FMODE_WRITE)) {
+		fput(file);
+		return -EACCES;
+	}
+	spin_lock(&s->lock);
+	if (s->stopped) {
+		err = -ESHUTDOWN;
+	} else {
+		b = bound_slot(s, sm.slot);
+		if (!b || b->state != BIND_ACTIVE || b->req_state != UKN_REQ_AWAITING ||
+		    b->generation != sm.generation || b->task != sm.task ||
+		    b->request.req.id != sm.id || b->request.req.nr != __NR_mmap) {
+			err = -ENOENT;
+		} else {
+			if (b->staged_mmap)
+				fput(b->staged_mmap);
+			b->staged_mmap = file;
+			file = NULL;
+			err = 0;
+		}
+	}
+	spin_unlock(&s->lock);
+	if (file)
+		fput(file);
+	return err;
+}
+
 /* Each accepted token gets its own anonymous file, never installed in
  * the task's FD table. VMA splits and moves retain the file independently
  * of close, unlink, or reuse of the original guest descriptor.
@@ -193,9 +235,10 @@ static struct file *alloc_mapping_file(struct guest_mapping *map)
 static long guest_mmap(struct binding *b, const unsigned long *args)
 {
 	unsigned long flags = args[3] & ~(MAP_DENYWRITE | MAP_EXECUTABLE);
-	struct file *file;
+	struct file *file, *staged = NULL;
 	struct ukn_response resp;
 	struct guest_mapping *map;
+	bool noexec;
 	long result;
 	int err;
 
@@ -203,13 +246,40 @@ static long guest_mmap(struct binding *b, const unsigned long *args)
 	if (!map)
 		return -ENOMEM;
 	err = exchange_pull(b, UKN_SYSCALL, __NR_mmap, 0, 0, &resp);
+	spin_lock(&b->session->lock);
+	staged = b->staged_mmap;
+	b->staged_mmap = NULL;
+	spin_unlock(&b->session->lock);
 	if (err || resp.result < 0) {
+		if (staged)
+			fput(staged);
 		kfree(map);
 		return err ?: resp.result;
 	}
+	noexec = !!(resp.arg & UKN_MMAP_F_NOEXEC);
+	if (resp.arg & UKN_MMAP_F_HOST_BACKED) {
+		kfree(map);
+		if (!staged)
+			return -EPROTO;
+		if ((flags & MAP_TYPE) != MAP_PRIVATE || (flags & MAP_HUGETLB)) {
+			fput(staged);
+			return -ENODEV;
+		}
+		if (noexec && (args[2] & PROT_EXEC)) {
+			fput(staged);
+			return -EPERM;
+		}
+		result = vm_mmap(staged, args[0], args[1], args[2], flags, args[5]);
+		fput(staged);
+		if (!IS_ERR_VALUE(result))
+			atomic_inc(&nr_host_backed_mmaps);
+		return result;
+	}
+	if (staged)
+		fput(staged);
 	map->session = b->session;
 	map->token = resp.result;
-	map->noexec = resp.arg;
+	map->noexec = noexec;
 	kref_get(&map->session->refs);
 	atomic_inc(&nr_guest_maps);
 	atomic_inc(&nr_active_maps);

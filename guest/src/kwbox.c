@@ -41,14 +41,56 @@
 #include <string.h>
 #include <unistd.h>
 #include <linux/fs.h>
+#include <linux/reboot.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/reboot.h>
 
 #ifndef EXT4_IOC_RESIZE_FS
 #define EXT4_IOC_RESIZE_FS _IOW('f', 16, uint64_t)
 #endif
 
 typedef int tool_main(int argc, char **argv);
+#ifdef KWBOX_NATIVE_ONLY
+tool_main kwinit_main, kwtty_main, kw9p_main, kwnetns_main;
+
+static int umount_main(int argc, char **argv)
+{
+	if (argc != 2) {
+		fprintf(stderr, "usage: kwbox umount MOUNTPOINT\n");
+		return 2;
+	}
+	if (umount2(argv[1], 0) != 0 && umount2(argv[1], MNT_DETACH) != 0) {
+		fprintf(stderr, "umount: %s: %s\n", argv[1], strerror(errno));
+		return 1;
+	}
+	return 0;
+}
+
+static int shutdown_main(int argc, char **argv)
+{
+	(void)argc;
+	(void)argv;
+	/* Signal PID 1 gracefully; if still alive after brief grace, power off. */
+	(void)kill(1, SIGTERM);
+	usleep(100000);
+	sync();
+	(void)reboot(LINUX_REBOOT_CMD_POWER_OFF);
+	return 0;
+}
+
+static const struct { const char *name, *prog; tool_main *main; } tools[] = {
+	{ "init", "kwinit", kwinit_main },
+	{ "tty", "kwtty", kwtty_main },
+	{ "9p", "kw9p", kw9p_main },
+	{ "syscall-mount", "kwfilefs", kw9p_main },
+	{ "syscall-netns", "kwnetns", kwnetns_main },
+	{ "umount", "umount", umount_main },
+	{ "shutdown", "shutdown", shutdown_main },
+};
+#else
 tool_main kwtty_main, kw9p_main, kwnetns_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
 
 /* kwbox's name for each, and the program's own (argv[0], comm). */
@@ -61,6 +103,7 @@ static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "syscall-netns", "kwnetns", kwnetns_main },
 	{ "vtest", "vtest-bridge", vtest_bridge_main },
 };
+#endif
 
 static uint32_t le32(const unsigned char *p)
 {
@@ -69,7 +112,7 @@ static uint32_t le32(const unsigned char *p)
 
 /* kwbox growfs DEV DIR: the superblock (offset 1024 on DEV) gives the
  * block size and count, BLKGETSIZE64 the device's size. */
-static int growfs_main(int argc, char **argv)
+int kwbox_growfs_main(int argc, char **argv)
 {
 	unsigned char sb[1024];
 	uint64_t bytes, old, n;
@@ -106,25 +149,37 @@ static int growfs_main(int argc, char **argv)
 	return 0;
 }
 
-int main(int argc, char **argv)
+int kwbox_inproc_main(int argc, char **argv)
 {
-	const char *base = argc ? strrchr(argv[0], '/') : NULL;
-
-	base = base ? base + 1 : argc ? argv[0] : "kwbox";
-	if (argc && !strcmp(argv[0], "/usr/lib/kw/kwwasi"))
-		return kwwasi_main(argc, argv);
-	if (strcmp(base, "kwbox"))
-		return kwcmd_main(argc, argv);
 	for (size_t i = 0; argc >= 2 && i < sizeof(tools) / sizeof(tools[0]); i++) {
 		if (!strcmp(argv[1], tools[i].name)) {
-			/* kwcmd tells sync and run from a host command by argv[0]. */
 			argv[1] = (char *)tools[i].prog;
 			prctl(PR_SET_NAME, tools[i].prog);
 			return tools[i].main(argc - 1, argv + 1);
 		}
 	}
 	if (argc >= 2 && !strcmp(argv[1], "growfs"))
-		return growfs_main(argc - 1, argv + 1);
-	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd vtest growfs\n");
+		return kwbox_growfs_main(argc - 1, argv + 1);
+	fprintf(stderr, "usage: kwbox TOOL [ARG...]\n");
 	return 2;
+}
+
+int main(int argc, char **argv)
+{
+	const char *base = argc ? strrchr(argv[0], '/') : NULL;
+
+	base = base ? base + 1 : argc ? argv[0] : "kwbox";
+#ifdef KWBOX_NATIVE_ONLY
+	if (!strcmp(base, "kwinit"))
+		return kwinit_main(argc, argv);
+	if (argc <= 1 && getpid() == 1)
+		return kwinit_main(argc, argv);
+	return kwbox_inproc_main(argc, argv);
+#else
+	if (argc && !strcmp(argv[0], "/usr/lib/kw/kwwasi"))
+		return kwwasi_main(argc, argv);
+	if (strcmp(base, "kwbox"))
+		return kwcmd_main(argc, argv);
+	return kwbox_inproc_main(argc, argv);
+#endif
 }

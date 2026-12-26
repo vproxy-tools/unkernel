@@ -250,6 +250,7 @@ struct uk_vm {
     uk_atomic_i32_t  irq_waiters;
     uk_atomic_i32_t  sec_io_pending;
     uk_atomic_i64_t  sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
+    uk_atomic_i64_t  sec_halt_status; /* 0 = none; (1LL<<32) | (uint32_t)wait_status */
     uk_atomic_i64_t  host_irqs_gpa;
     uint64_t         linux_banner_gpa;
     uint64_t         prof_gpa;
@@ -257,6 +258,7 @@ struct uk_vm {
     uint64_t         host_stage_gpa;
     uint64_t         host_stage_size;
     int32_t          halt_code;
+    int64_t          halt_status;
 
     /* Secondary CPU console/panic output buffers drained on CPU 0 Central Stack */
     uk_mutex_t       sec_io_lock;
@@ -272,7 +274,11 @@ struct uk_vm {
 #ifdef __linux__
 int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req);
 int vm_native_mount(uk_vm_t *vm);
+int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only, int native_only);
 int vm_native_exec_fd(uk_vm_t *vm, uint64_t token);
+int vm_native_resolve_fd(uk_vm_t *vm, uint64_t token);
+int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec);
+int vm_native_export_dir_fd(uk_vm_t *vm, uint64_t export_id);
 void vm_native_stop(uk_vm_t *vm);
 void vm_native_join(uk_vm_t *vm);
 void vm_native_free(uk_vm_t *vm);

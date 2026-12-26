@@ -137,6 +137,39 @@ type Config struct {
 	ForceHighArena bool
 	// DisablePageReporting disables free-page reporting on iOS.
 	DisablePageReporting bool
+	// NativeOnly runs all userspace natively without kwemu or base.cpio.
+	// Automatically enabled when a SyscallMounts entry targets "/".
+	NativeOnly bool
+	// Init sets the PID 1 executable path in NativeOnly mode.
+	Init string
+	// InitArgs sets PID 1 arguments in NativeOnly mode (excluding Init when Init != "").
+	InitArgs []string
+	// PID1Mode selects "direct" (default when Init/InitArgs given) or "idle" in NativeOnly mode.
+	PID1Mode string
+	// Workdir sets PID 1's initial working directory in NativeOnly mode.
+	Workdir string
+	// Env sets PID 1 KEY=VALUE environment entries in NativeOnly mode.
+	Env []string
+	// User sets PID 1's user ("uid", "uid:gid", "name", or "name:group") in NativeOnly mode.
+	User string
+	// Hostname sets the guest hostname in NativeOnly mode.
+	Hostname string
+	// Stdio selects "console" (default) or "pipes" (clean AF_VSOCK:1023 streams) in NativeOnly mode.
+	Stdio string
+	// HostNet configures host networking in NativeOnly mode: "", "init", or "netns:NAME".
+	HostNet string
+	// NoTTYDaemon disables the background in-memory kwbox tty serve daemon in NativeOnly mode.
+	NoTTYDaemon bool
+	// RootfsIDMap controls rootless credential virtualization on the "/" export:
+	// "" or "auto" (default: enabled when host euid != 0), "on", or "off".
+	RootfsIDMap string
+	// TmpfsExec selects how executables on /tmp run in NativeOnly mode:
+	// "" or "shmem" (default: Guest tmpfs + universal UKN_EXEC_MEMFD fallback), or "scratch" (per-VM writable host scratch dir exported at /tmp:x).
+	TmpfsExec string
+	// Stdin, Stdout, Stderr attach PID 1 streams when Stdio == "pipes" in NativeOnly mode.
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
 	// ConsoleOut receives guest hvc0 console output.
 	ConsoleOut io.Writer
 	// OnConsoleOutput is an optional callback for raw console chunks.

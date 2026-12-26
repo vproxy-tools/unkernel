@@ -148,7 +148,17 @@ func run(args []string) int {
 		cpus                  = fs.Uint("cpus", 1, "number of guest vCPUs")
 		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
-		user                  = fs.String("user", "", "guest user for PTY / exec sessions")
+		nativeOnly            = fs.Bool("native-only", false, "run all userspace natively without kwemu or base.cpio")
+		initProg              = fs.String("init", "", "PID 1 init executable path for Native-Only mode")
+		pid1Mode              = fs.String("pid1-mode", "", "Native-Only PID 1 mode: direct or idle")
+		workdir               = fs.String("workdir", "", "Native-Only PID 1 working directory")
+		hostname              = fs.String("hostname", "", "Native-Only guest hostname")
+		stdioMode             = fs.String("stdio", "", "Native-Only PID 1 stdio: console (default) or pipes")
+		hostNet               = fs.String("host-net", "", "Native-Only host networking: init or netns:NAME")
+		noTTYDaemon           = fs.Bool("no-tty-daemon", false, "disable background kwbox tty serve in Native-Only mode")
+		rootfsIDMap           = fs.String("rootfs-idmap", "auto", "Native-Only rootless cred virtualization on '/': auto, on, or off")
+		tmpfsExec             = fs.String("tmpfs-exec", "shmem", "Native-Only /tmp executable mode: shmem or scratch")
+		user                  = fs.String("user", "", "guest user for PTY / exec / Native-Only PID 1")
 		execCmd               = fs.String("exec", "", "run a command via kwtty sh -c and exit")
 		consoleMode           = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
 		showBootLog           = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
@@ -161,9 +171,14 @@ func run(args []string) int {
 		allowLoop             = fs.Bool("allow-host-loopback", false, "allow guest NAT traffic to host loopback (default false)")
 		disks                 multiFlag
 		ports                 multiFlag
+		envs                  multiFlag
 		mounts, syscallMounts multiFlag
 		syscallNetNS          string
 	)
+	fs.StringVar(workdir, "w", "", "shorthand for --workdir")
+	fs.StringVar(user, "u", "", "shorthand for --user")
+	fs.Var(&envs, "env", "Native-Only PID 1 environment variable KEY=VALUE (repeatable)")
+	fs.Var(&envs, "e", "shorthand for --env")
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
 	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
 	fs.Func("syscall-netns", "publish host TCP/UDP as /run/netns/NAME", func(name string) error {
@@ -241,29 +256,105 @@ func run(args []string) int {
 	}
 
 	var direct []unkernel.MountConfig
+	hasRootFS := false
+	rootRO := false
 	for _, spec := range syscallMounts {
 		mc, err := parseMountSpec("syscall-mount", spec)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
 			return 2
 		}
+		if mc.GuestPath == "/" {
+			hasRootFS = true
+			rootRO = mc.ReadOnly
+		}
 		direct = append(direct, mc)
+	}
+	isNativeOnly := *nativeOnly || hasRootFS
+	effectiveCmdline := *cmdline
+	effectivePID1Mode := *pid1Mode
+	effectiveInit := *initProg
+	var effectiveInitArgs []string
+	if isNativeOnly {
+		if effectiveCmdline == "" {
+			mode := "rw"
+			if rootRO {
+				mode = "ro"
+			}
+			effectiveCmdline = "console=hvc0 root=kwfile:1 rootfstype=kwfilefs " + mode + " bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
+		}
+		if effectiveInit != "" {
+			effectiveInitArgs = fs.Args()
+		} else if rem := fs.Args(); len(rem) > 0 {
+			effectiveInit = rem[0]
+			effectiveInitArgs = rem[1:]
+		}
+		if effectivePID1Mode == "" {
+			if effectiveInit != "" {
+				effectivePID1Mode = "direct"
+			} else if *execCmd != "" {
+				effectivePID1Mode = "idle"
+			} else {
+				effectivePID1Mode = "direct"
+				effectiveInit = "/bin/sh"
+			}
+		}
+	}
+	effectiveStdio := *stdioMode
+	pipesMode := isNativeOnly && effectiveStdio == "pipes" && *execCmd == ""
+	if isNativeOnly && *execCmd == "" && !pipesMode && !*consoleMode {
+		*consoleMode = true
+		conOut = os.Stdout
+	}
+	if pipesMode && *showBootLog && conOut == nil {
+		conOut = os.Stderr
+	}
+	effectiveDistro := *distro
+	if isNativeOnly {
+		effectiveDistro = "none"
+	}
+	effectiveHostNet := *hostNet
+	if effectiveHostNet == "" && syscallNetNS != "" {
+		effectiveHostNet = "netns:" + syscallNetNS
+	}
+	var pipeIn io.Reader
+	var pipeOut, pipeErr io.Writer
+	if pipesMode {
+		pipeIn = os.Stdin
+		pipeOut = os.Stdout
+		pipeErr = os.Stderr
 	}
 	rows, cols := kwtty.InitialTerminalSize(os.Stdout)
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		SyscallMounts: direct,
 		SyscallNetNS:  syscallNetNS,
+		NativeOnly:    isNativeOnly,
+		Init:          effectiveInit,
+		InitArgs:      effectiveInitArgs,
+		PID1Mode:      effectivePID1Mode,
+		Workdir:       *workdir,
+		Env:           envs,
+		User:          *user,
+		Hostname:      *hostname,
+		Stdio:         effectiveStdio,
+		HostNet:       effectiveHostNet,
+		NoTTYDaemon:   *noTTYDaemon,
+		RootfsIDMap:   *rootfsIDMap,
+		TmpfsExec:     *tmpfsExec,
+		Stdin:         pipeIn,
+		Stdout:        pipeOut,
+		Stderr:        pipeErr,
 		DLLPath:       *dllPath,
 		KernelPath:    *kernelPath,
 		InitrdPath:    *initrdPath,
-		Distro:        *distro,
+		Distro:        effectiveDistro,
 		DataDisk:      *dataDisk,
 		DataTemplate:  *dataTemplate,
 		Disks:         diskCfgs,
 		Mounts:        mountCfgs,
 		WebTransport:  wtCfg,
 		NAT:           natCfg,
-		Cmdline:       *cmdline,
+		Cmdline:       effectiveCmdline,
 		MemoryMiB:     *memoryMiB,
 		CPUs:          uint32(*cpus),
 		ConsoleOut:    conOut,
@@ -275,6 +366,18 @@ func run(args []string) int {
 		return 1
 	}
 	defer vm.Close()
+
+	if pipesMode {
+		res, err := vm.Wait(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
+			fmt.Fprintf(os.Stderr, "unkernel: wait failed: %v\n", err)
+			return 1
+		}
+		return int(res.Code)
+	}
 
 	// Non-interactive single command execution via kwtty.
 	if *execCmd != "" {

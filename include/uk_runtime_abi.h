@@ -34,6 +34,7 @@
 #define UK_BOOT_FLAG_HOST_FILE      (1U << 2)
 #define UK_BOOT_FLAG_WIDE_INO       (1U << 3)
 #define UK_BOOT_FLAG_NATIVE         (1U << 4)
+#define UK_BOOT_FLAG_NATIVE_ONLY    (1U << 5)
 
 struct uk_host_socket_req {
     uint32_t size, op, reserved;
@@ -114,7 +115,14 @@ enum uk_yield_kind {
     UK_YIELD_NATIVE_REG_RING = 30, /* a0: ring GPA, a1: ring bytes, a2: 0 */
     UK_YIELD_NATIVE_RING_WAKE = 31, /* a0: ring slot index, a1: 0, a2: 0 */
     UK_YIELD_NATIVE_PID_MAX = 32, /* returns host /proc/sys/kernel/pid_max */
+    UK_YIELD_NATIVE_STAGE_MMAP = 33, /* a0: uk_native_mmap_arg GPA -> 0 or -errno */
 };
+
+struct uk_native_mmap_arg {
+    uint64_t task, id, token;
+    uint32_t slot, generation, flags, reserved;
+};
+UK_STATIC_ASSERT(sizeof(struct uk_native_mmap_arg) == 40, "native mmap arg ABI");
 
 struct uk_kernel_reg {
     uint64_t host_irqs_gpa;       /* __pa(&wasm_host_irqs) */
@@ -172,6 +180,8 @@ struct uk_boot_info {
     uint64_t host_vcpu;           /* Opaque CPU 0 handle returned verbatim to yield_entry */
     uint64_t host_page_size;     /* bytes, required when reporting */
     uint64_t yield_entry;         /* uk_yield_fn_t (SysV x64 / AAPCS64 callable) */
+    uint64_t boot_spec_gpa;       /* Native-Only NUL-delimited key=val boot spec GPA (0 if none) */
+    uint64_t boot_spec_size;
 };
 
-UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 80, "uk_boot_info must be 80 bytes");
+UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 96, "uk_boot_info must be 96 bytes");

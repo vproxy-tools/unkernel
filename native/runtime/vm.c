@@ -496,9 +496,11 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
     return 0;
 }
 
-static void sec_signal_halt(uk_vm_t *vm, int32_t code)
+static void sec_signal_halt(uk_vm_t *vm, int32_t code, int64_t status)
 {
     int64_t state = (1LL << 32) | (int64_t)(uint32_t)code;
+    if (status)
+        uk_a_cas_i64(&vm->sec_halt_status, 0, status);
     uk_a_cas_i64(&vm->sec_halt_state, 0, state);
     uk_a_xchg_i32(&vm->stop_requested, 1);
     uint64_t irq = uk_irq_word_offset(vm);
@@ -530,7 +532,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         uk_arch_enter(&vc->ctx);
 
         if (!validate_req_ptr(a, vc->ctx.active_req)) {
-            sec_signal_halt(vm, 253);
+            sec_signal_halt(vm, 253, 0);
             break;
         }
 
@@ -550,6 +552,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         case UK_YIELD_NATIVE_REG_RING:
         case UK_YIELD_NATIVE_RING_WAKE:
         case UK_YIELD_NATIVE_PID_MAX:
+        case UK_YIELD_NATIVE_STAGE_MMAP:
             req->basic.ret = vc->ctx.yield_ret = vm_native_call(vm, vc->cpu_id, req);
             continue;
 #endif
@@ -630,7 +633,8 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         }
 
         case UK_YIELD_HALT:
-            sec_signal_halt(vm, (int32_t)req->basic.a0);
+            sec_signal_halt(vm, (int32_t)req->basic.a0,
+                            req->basic.a2 ? ((1LL << 32) | (int64_t)(uint32_t)req->basic.a1) : 0);
             goto done;
 
         default:
@@ -990,10 +994,16 @@ static uint32_t uk_vm_poll_max_ns(uk_vm_t *vm)
         uint32_t val = 50000U;
         const char *env = getenv("UK_NATIVE_POLL_NS");
         if (env && env[0]) {
-            char *end = NULL;
-            unsigned long v = strtoul(env, &end, 10);
-            if (end && *end == '\0')
-                val = (v > 500000UL) ? 500000U : (uint32_t)v;
+            unsigned long v = 0;
+            const char *p = env;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10UL + (unsigned long)(*p - '0');
+                if (v > 500000UL)
+                    v = 500000UL;
+                p++;
+            }
+            if (*p == '\0')
+                val = (uint32_t)v;
         }
         vm->vcpu_poll_max_ns = val;
         vm->vcpu_poll_ns = 0;
@@ -1090,6 +1100,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         if (prev == UK_STATE_HALTED) {
             out.kind = UK_EXIT_HALT;
             out.exit_code = vm->halt_code;
+            out.timeout_ns = vm->halt_status;
             return out;
         }
         return out;
@@ -1109,7 +1120,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             vm_flush_sec_io(vm);
             out.kind = UK_EXIT_HALT;
             out.exit_code = (int32_t)(uint32_t)sh;
+            out.timeout_ns = uk_a_load_i64(&vm->sec_halt_status);
             vm->halt_code = out.exit_code;
+            vm->halt_status = out.timeout_ns;
             halted = 1;
             break;
         }
@@ -1119,11 +1132,14 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
                 vm_flush_sec_io(vm);
                 out.kind = UK_EXIT_HALT;
                 out.exit_code = (int32_t)(uint32_t)sh;
+                out.timeout_ns = uk_a_load_i64(&vm->sec_halt_status);
             } else {
                 out.kind = UK_EXIT_HALT;
                 out.exit_code = 0;
+                out.timeout_ns = 0;
             }
             vm->halt_code = out.exit_code;
+            vm->halt_status = out.timeout_ns;
             halted = 1;
             break;
         }
@@ -1154,6 +1170,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_NATIVE_REG_RING:
         case UK_YIELD_NATIVE_RING_WAKE:
         case UK_YIELD_NATIVE_PID_MAX:
+        case UK_YIELD_NATIVE_STAGE_MMAP:
             req->basic.ret = cpu0->ctx.yield_ret = vm_native_call(vm, 0, req);
             continue;
 #endif
@@ -1477,10 +1494,11 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
 
         case UK_YIELD_HALT:
             vm_flush_sec_io(vm);
-            out.kind       = UK_EXIT_HALT;
-            out.exit_code  = (int32_t)req->basic.a0;
-            out.timeout_ns = 0;
-            vm->halt_code  = out.exit_code;
+            out.kind        = UK_EXIT_HALT;
+            out.exit_code   = (int32_t)req->basic.a0;
+            out.timeout_ns  = req->basic.a2 ? ((1LL << 32) | (int64_t)(uint32_t)req->basic.a1) : 0;
+            vm->halt_code   = out.exit_code;
+            vm->halt_status = out.timeout_ns;
             halted = 1;
             cpu0_halted = 1;
             goto leave;
@@ -1515,7 +1533,9 @@ leave:
             if (sh != 0) {
                 out.kind = UK_EXIT_HALT;
                 out.exit_code = (int32_t)(uint32_t)sh;
+                out.timeout_ns = uk_a_load_i64(&vm->sec_halt_status);
                 vm->halt_code = out.exit_code;
+                vm->halt_status = out.timeout_ns;
             }
         }
     }

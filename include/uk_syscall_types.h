@@ -57,8 +57,24 @@ enum uk_host_file_op {
     UK_HOST_FILE_OP_READLINK, UK_HOST_FILE_OP_ACCESS, UK_HOST_FILE_OP_CHMOD,
     UK_HOST_FILE_OP_CHOWN, UK_HOST_FILE_OP_MKDIR, UK_HOST_FILE_OP_UNLINK,
     UK_HOST_FILE_OP_RENAME, UK_HOST_FILE_OP_CHDIR, UK_HOST_FILE_OP_GETCWD,
-    UK_HOST_FILE_OP_SYMLINK, UK_HOST_FILE_OP_RING, UK_HOST_FILE_OP_CANCEL
+    UK_HOST_FILE_OP_SYMLINK, UK_HOST_FILE_OP_RING, UK_HOST_FILE_OP_CANCEL,
+    UK_HOST_FILE_OP_LINK, UK_HOST_FILE_OP_STATFS, UK_HOST_FILE_OP_UTIMENS
 };
+
+#define UK_FILE_UTIME_NOW  0x3fffffffU
+#define UK_FILE_UTIME_OMIT 0x3ffffffeU
+
+struct uk_file_statfs {
+    uint64_t type, bsize, blocks, bfree, bavail;
+    uint64_t files, ffree, namelen, frsize, flags;
+};
+UK_STATIC_ASSERT(sizeof(struct uk_file_statfs) == 80, "file statfs ABI");
+
+struct uk_file_utimens {
+    int64_t atime_sec, atime_nsec;
+    int64_t mtime_sec, mtime_nsec;
+};
+UK_STATIC_ASSERT(sizeof(struct uk_file_utimens) == 32, "file utimens ABI");
 
 /* File records consist of a header followed by data_len valid inline bytes.
  * READ, WRITE and READDIR use the submitted buffer and return only result, with

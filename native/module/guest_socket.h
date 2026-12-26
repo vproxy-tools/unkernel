@@ -3,7 +3,7 @@
 #ifndef UKN_GUEST_SOCKET_H
 #define UKN_GUEST_SOCKET_H
 
-/* These six commands use only inline members of the LP64 ifreq union.
+/* These commands use only inline members of the LP64 ifreq union.
  * Never follow ifr_data or issue an ioctl against a host interface.
  */
 static bool ifreq_command(u32 cmd)
@@ -14,11 +14,18 @@ static bool ifreq_command(u32 cmd)
 	case SIOCGIFFLAGS:
 	case SIOCSIFFLAGS:
 	case SIOCGIFADDR:
+	case SIOCSIFADDR:
 	case SIOCGIFNETMASK:
+	case SIOCSIFNETMASK:
 		return true;
 	default:
 		return false;
 	}
+}
+
+static bool rtentry_command(u32 cmd)
+{
+	return cmd == SIOCADDRT || cmd == SIOCDELRT;
 }
 
 /* Caller already pinned io->placeholder via published_file(). */
@@ -26,6 +33,7 @@ static long guest_ifreq(struct binding *b, struct ukn_slot *slot,
 			const unsigned long *args)
 {
 	void __user *arg = (void __user *)args[2];
+	u32 cmd = (u32)args[1];
 	struct ukn_response resp;
 	int err;
 
@@ -37,11 +45,39 @@ static long guest_ifreq(struct binding *b, struct ukn_slot *slot,
 		return err;
 	if (resp.action != UKN_RETURN || resp.result > 0)
 		return -EPROTO;
-	if (resp.result < 0 || (u32)args[1] == SIOCSIFFLAGS)
+	if (resp.result < 0 || cmd == SIOCSIFFLAGS || cmd == SIOCSIFADDR ||
+	    cmd == SIOCSIFNETMASK)
 		return resp.len ? -EPROTO : resp.result;
 	if (resp.arg != 2 || resp.len != sizeof(struct ifreq))
 		return -EPROTO;
 	return copy_to_user(arg, slot->data, sizeof(struct ifreq)) ? -EFAULT : 0;
+}
+
+static long guest_rtentry(struct binding *b, struct ukn_slot *slot,
+			  const unsigned long *args)
+{
+	struct rtentry *rt = (struct rtentry *)slot->data;
+	struct ukn_response resp;
+	u32 total = sizeof(*rt);
+	int err;
+
+	BUILD_BUG_ON(sizeof(struct rtentry) + IFNAMSIZ > UKN_DATA_SIZE);
+	if (copy_from_user(rt, (void __user *)args[2], sizeof(*rt)))
+		return -EFAULT;
+	if (rt->rt_dev) {
+		err = copy_bounded_path((char *)slot->data + sizeof(*rt), IFNAMSIZ,
+					(unsigned long)rt->rt_dev);
+		if (err < 0)
+			return err;
+		rt->rt_dev = (char __user *)1UL;
+		total += err;
+	}
+	err = exchange_pull(b, UKN_SYSCALL, __NR_ioctl, 0, total, &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.len || resp.result > 0)
+		return -EPROTO;
+	return resp.result;
 }
 
 /* Only the guest owns sockets and namespaces. As for ordinary files, the

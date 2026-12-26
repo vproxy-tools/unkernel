@@ -590,6 +590,17 @@ shell_child(int ep, const struct account *a, const char *file, char **argv, char
 		syscall(SYS_close_range, 4, ~0U, 0);
 	/* execvp looks file up in the PATH of the environment it gets. */
 	environ = env;
+#ifdef KWBOX_NATIVE_ONLY
+	if (!strcmp(file, "/usr/bin/kwbox") || !strcmp(file, "@kwbox")) {
+		extern int kwbox_inproc_main(int argc, char **argv);
+		int ac = 0;
+
+		while (argv[ac])
+			ac++;
+		close(ep);
+		_exit(kwbox_inproc_main(ac, argv));
+	}
+#endif
 	execvp(file, argv);
 	e = errno;
 	write(ep, &e, sizeof(e));

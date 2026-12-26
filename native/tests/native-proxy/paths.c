@@ -140,22 +140,11 @@ static void metadata(int dir, int fd)
 
 static void filesystem(int dir, int fd, int kwfile)
 {
+    (void)kwfile;
     struct statfs fs, by_fd;
     const struct timespec times[] = {{1700000000, 0}, {1700000001, 0}};
     const struct timespec omit[] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
     CHECK(!utimensat(dir, "file", omit, 0));
-    if (kwfile) {
-        FAILS(statfs("file", &fs), EOPNOTSUPP);
-        FAILS(fstatfs(fd, &by_fd), EOPNOTSUPP);
-        FAILS(utimensat(dir, "file", times, 0), EOPNOTSUPP);
-        FAILS(futimens(fd, times), EOPNOTSUPP);
-        FAILS(utimensat(dir, NULL, times, 0), EOPNOTSUPP);
-        FAILS(utimensat(dir, NULL, times, AT_EMPTY_PATH), EINVAL);
-        FAILS(link("file", "hard"), EOPNOTSUPP);
-        FAILS(linkat(dir, "file", dir, "hard", 0), EOPNOTSUPP);
-        FAILS(access("hard", F_OK), ENOENT);
-        return;
-    }
     CHECK(!statfs("file", &fs) && !fstatfs(fd, &by_fd));
     CHECK(fs.f_type == by_fd.f_type && fs.f_bsize > 0 && fs.f_bsize == by_fd.f_bsize);
     CHECK(!utimensat(dir, NULL, times, 0));

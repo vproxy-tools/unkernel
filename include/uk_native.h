@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 13U
+#define UKN_VERSION 14U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -42,6 +42,10 @@ struct ukn_memory {
 #define UKN_SPAWN_CHILD    _IOWR('U', 0x9f, struct ukn_spawn_task)
 #define UKN_SPAWN_SETUP    _IOW('U', 0xa0, __u64)
 #define UKN_SPAWN_COMPLETE _IOW('U', 0xa1, struct ukn_spawn_done)
+#define UKN_SET_ROOTFS      _IOW('U', 0xa2, struct ukn_rootfs)
+#define UKN_STAGE_MMAP      _IOW('U', 0xa3, struct ukn_stage_mmap)
+#define UKN_SET_KWBOX_IMAGE _IOW('U', 0xa4, struct ukn_pid1_image)
+#define UKN_STAGE_MEMFD     _IOWR('U', 0xa5, struct ukn_stage_memfd)
 /* Deprecated ioctl numbers 0x81, 0x83, 0x85, 0x87, 0x88, 0x8c must not be reused. */
 #define UKN_STOP       _IO('U', 0x82)
 #define UKN_BIND_SLOT  _IOW('U', 0x84, struct ukn_bind)
@@ -503,4 +507,44 @@ struct ukn_spawn_done {
     __u64 work_id;
     __s32 error;
     __u32 reserved;
+};
+
+/* Native-Only rootfs isolation & zero-fault kwfilefs mmap backing (ABI v14). */
+#define UKN_ROOTFS_F_NATIVE_ONLY (1U << 0)
+#define UKN_ROOTFS_F_RDONLY      (1U << 1)
+#define UKN_TOKEN_KWBOX          (~0ULL)
+#define UKN_LAUNCH_KWBOX         (-2)
+#define UKN_MEMFD_MAX_SIZE       (64U * 1024U * 1024U)
+#define UKN_MEMFD_HANDLE_BASE    0x40000000U
+#define UKN_MEMFD_MAX_SLOTS      64U
+#define UKN_MEMFD_F_DROP         (1U << 0)
+
+struct ukn_stage_memfd {
+    __u64 addr;
+    __u32 len, flags;
+    __u32 handle, reserved;
+};
+
+struct ukn_rootfs {
+    __s32 dir_fd;
+    __u32 flags;
+};
+
+#define UKN_MMAP_F_NOEXEC      (1U << 0)
+#define UKN_MMAP_F_HOST_BACKED (1U << 1)
+
+struct ukn_stage_mmap {
+    __u64 task, id;
+    __u32 slot, generation;
+    __s32 fd;
+    __u32 flags;
+};
+
+/* Packed mount(2) payload header at slot->data[0..31], followed by NUL-terminated
+ * strings (source, target, fstype, data) in order; len == 0 means NULL pointer.
+ */
+struct ukn_mount_hdr {
+    __u64 flags;
+    __u32 src_len, tgt_len, type_len, data_len;
+    __u32 reserved[2];
 };

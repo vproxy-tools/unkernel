@@ -12,14 +12,19 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef __linux__
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
 #endif
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1U << 1)
 #endif
+#elif defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/xattr.h>
 #endif
 #include <unistd.h>
 #ifdef __APPLE__
@@ -71,6 +76,206 @@ static int file_error(void)
 #else
 #define SEARCH_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
+
+#define ROOTLESS_CRED_MAGIC 0x554B4352U /* "UKCR" */
+#define ROOTLESS_XATTR_NAME "user.unkernel.cred"
+
+struct rootless_cred {
+    uint32_t magic;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+};
+
+static unsigned rootless_bucket(uint64_t dev, uint64_t ino)
+{
+    uint64_t h = dev ^ (ino * 11400714819323198485ULL);
+    return (unsigned)((h ^ (h >> 32)) % ROOTLESS_CRED_BUCKETS);
+}
+
+static bool rootless_mem_get(struct file_export *exp, uint64_t dev, uint64_t ino,
+                             struct rootless_cred *out)
+{
+    unsigned b = rootless_bucket(dev, ino);
+    host_lock(&exp->cred_lock);
+    for (struct rootless_cred_entry *e = exp->cred_buckets[b]; e; e = e->next) {
+        if (e->dev == dev && e->ino == ino) {
+            out->magic = ROOTLESS_CRED_MAGIC;
+            out->uid = e->uid;
+            out->gid = e->gid;
+            out->mode = e->mode;
+            host_unlock(&exp->cred_lock);
+            return true;
+        }
+    }
+    host_unlock(&exp->cred_lock);
+    return false;
+}
+
+static int rootless_mem_put(struct file_export *exp, uint64_t dev, uint64_t ino,
+                            const struct rootless_cred *in)
+{
+    unsigned b = rootless_bucket(dev, ino);
+    host_lock(&exp->cred_lock);
+    for (struct rootless_cred_entry *e = exp->cred_buckets[b]; e; e = e->next) {
+        if (e->dev == dev && e->ino == ino) {
+            e->uid = in->uid;
+            e->gid = in->gid;
+            e->mode = in->mode;
+            host_unlock(&exp->cred_lock);
+            return 0;
+        }
+    }
+    struct rootless_cred_entry *e = malloc(sizeof(*e));
+    if (!e) {
+        host_unlock(&exp->cred_lock);
+        return -12;
+    }
+    e->dev = dev;
+    e->ino = ino;
+    e->uid = in->uid;
+    e->gid = in->gid;
+    e->mode = in->mode;
+    e->next = exp->cred_buckets[b];
+    exp->cred_buckets[b] = e;
+    host_unlock(&exp->cred_lock);
+    return 0;
+}
+
+static void rootless_mem_del(struct file_export *exp, uint64_t dev, uint64_t ino)
+{
+    unsigned b = rootless_bucket(dev, ino);
+    host_lock(&exp->cred_lock);
+    struct rootless_cred_entry **pp = &exp->cred_buckets[b];
+    while (*pp) {
+        struct rootless_cred_entry *e = *pp;
+        if (e->dev == dev && e->ino == ino) {
+            *pp = e->next;
+            free(e);
+            break;
+        }
+        pp = &e->next;
+    }
+    host_unlock(&exp->cred_lock);
+}
+
+static int rootless_chmod_fd(int fd, mode_t mode)
+{
+#ifdef __linux__
+#ifdef SYS_fchmodat2
+    if (!syscall(SYS_fchmodat2, fd, "", mode, AT_EMPTY_PATH))
+        return 0;
+    if (errno != ENOSYS && errno != EINVAL)
+        return -errno;
+#endif
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    return chmod(link, mode) ? -errno : 0;
+#else
+    return fchmod(fd, mode) ? -errno : 0;
+#endif
+}
+
+static int rootless_xattr_get_fd(int fd, struct rootless_cred *out)
+{
+    ssize_t n;
+#ifdef __linux__
+    n = fgetxattr(fd, ROOTLESS_XATTR_NAME, out, sizeof(*out));
+    if (n < 0 && errno == EBADF) {
+        char link[64];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        n = getxattr(link, ROOTLESS_XATTR_NAME, out, sizeof(*out));
+    }
+#elif defined(__APPLE__)
+    n = fgetxattr(fd, ROOTLESS_XATTR_NAME, out, sizeof(*out), 0, 0);
+#else
+    (void)fd;
+    (void)out;
+    errno = ENOTSUP;
+    n = -1;
+#endif
+    if (n == (ssize_t)sizeof(*out) && out->magic == ROOTLESS_CRED_MAGIC)
+        return 1;
+    if (n < 0 && (errno == EOPNOTSUPP || errno == ENOTSUP))
+        return -1;
+    return 0;
+}
+
+static int rootless_xattr_set_fd(int fd, const struct rootless_cred *in)
+{
+    int rc;
+#ifdef __linux__
+    rc = fsetxattr(fd, ROOTLESS_XATTR_NAME, in, sizeof(*in), 0);
+    if (rc < 0 && errno == EBADF) {
+        char link[64];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        rc = setxattr(link, ROOTLESS_XATTR_NAME, in, sizeof(*in), 0);
+    }
+#elif defined(__APPLE__)
+    rc = fsetxattr(fd, ROOTLESS_XATTR_NAME, in, sizeof(*in), 0, 0);
+#else
+    (void)fd;
+    (void)in;
+    errno = ENOTSUP;
+    rc = -1;
+#endif
+    return rc < 0 ? -errno : 0;
+}
+
+static bool rootless_load_cred(struct file_export *exp, int fd, int dir,
+                               const char *path, const struct stat *st,
+                               struct rootless_cred *out)
+{
+    if (rootless_mem_get(exp, (uint64_t)st->st_dev, (uint64_t)st->st_ino, out))
+        return true;
+    if (S_ISLNK(st->st_mode) || __atomic_load_n(&exp->xattr_unsupported, __ATOMIC_RELAXED))
+        return false;
+    int r = 0;
+    if (fd >= 0) {
+        r = rootless_xattr_get_fd(fd, out);
+    } else if (path) {
+#ifdef __linux__
+        int xfd = openat(dir, path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+#else
+        int xfd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+#endif
+        if (xfd >= 0) {
+            r = rootless_xattr_get_fd(xfd, out);
+            close(xfd);
+        }
+    }
+    if (r < 0) {
+        __atomic_store_n(&exp->xattr_unsupported, true, __ATOMIC_RELAXED);
+        return false;
+    }
+    return r > 0;
+}
+
+static int rootless_save_cred(struct file_export *exp, int fd, const struct stat *st,
+                              const struct rootless_cred *cred)
+{
+    if (!S_ISLNK(st->st_mode) && !__atomic_load_n(&exp->xattr_unsupported, __ATOMIC_RELAXED)) {
+        int rc = rootless_xattr_set_fd(fd, cred);
+        if (rc == -EACCES) {
+            mode_t hmode = (st->st_mode & 0777U) | S_IRUSR | S_IWUSR |
+                           (S_ISDIR(st->st_mode) ? S_IXUSR : 0U);
+            if (!rootless_chmod_fd(fd, hmode))
+                rc = rootless_xattr_set_fd(fd, cred);
+        }
+        if (rc == 0) {
+            rootless_mem_del(exp, (uint64_t)st->st_dev, (uint64_t)st->st_ino);
+            return 0;
+        }
+        if (rc == -EOPNOTSUPP || rc == -ENOTSUP)
+            __atomic_store_n(&exp->xattr_unsupported, true, __ATOMIC_RELAXED);
+    }
+    return rootless_mem_put(exp, (uint64_t)st->st_dev, (uint64_t)st->st_ino, cred);
+}
+
+static mode_t rootless_safe_host_mode(mode_t mode, bool is_dir)
+{
+    return (mode & 0777U) | S_IRUSR | S_IWUSR | (is_dir ? S_IXUSR : 0U);
+}
 
 int file_open_root(const char *path, host_file_t *out)
 {
@@ -266,10 +471,12 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
     /* Reject special files before opening, and recheck the actual fd to
      * handle replacement during lookup. O_NONBLOCK prevents FIFO waits. */
     struct stat st;
+    bool creating_new = (options & O_EXCL) != 0;
     if (!(options & O_EXCL)) {
         if (fstatat(dir, path, &st, AT_SYMLINK_NOFOLLOW)) {
             if (!(options & O_CREAT) || errno != ENOENT)
                 return file_error();
+            creating_new = true;
         } else if (S_ISLNK(st.st_mode)) {
             return -40;
         } else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
@@ -278,7 +485,11 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
     }
     /* The caller supplied a guest-umasked mode. Host umask and ACLs
      * can further restrict it; never change process-wide credentials. */
-    int fd = openat(dir, path, options, (mode_t)job->mode);
+    bool rootless = job->root && job->root->rootless_map;
+    mode_t create_mode = (mode_t)job->mode;
+    if (rootless && (options & O_CREAT))
+        create_mode = rootless_safe_host_mode(create_mode, false);
+    int fd = openat(dir, path, options, create_mode);
     if (fd < 0)
         return file_error();
     int rc = 0;
@@ -292,6 +503,18 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
         close(fd);
         return rc;
     }
+    if (rootless && creating_new && (options & O_CREAT)) {
+        uint32_t vmode = job->mode & 07777U;
+        if (job->uid != 0 || job->gid != 0 || vmode != (uint32_t)(st.st_mode & 07777U)) {
+            struct rootless_cred cred = {
+                .magic = ROOTLESS_CRED_MAGIC,
+                .uid = job->uid,
+                .gid = job->gid,
+                .mode = vmode,
+            };
+            (void)rootless_save_cred(job->root, fd, &st, &cred);
+        }
+    }
     o->directory = S_ISDIR(st.st_mode);
     o->fd = fd;
     return 0;
@@ -302,8 +525,44 @@ int file_close(host_file_t fd)
     return close(fd) ? file_error() : 0;
 }
 
+static int set_attributes_rootless(struct file_export *exp, int fd, struct file_job *job)
+{
+    struct stat st;
+    if (fstat(fd, &st))
+        return file_error();
+    struct rootless_cred cred;
+    if (!rootless_load_cred(exp, fd, -1, NULL, &st, &cred)) {
+        cred.magic = ROOTLESS_CRED_MAGIC;
+        cred.uid = st.st_uid == geteuid() ? 0U : (uint32_t)st.st_uid;
+        cred.gid = st.st_gid == getegid() ? 0U : (uint32_t)st.st_gid;
+        cred.mode = (uint32_t)(st.st_mode & 07777U);
+    }
+    if (job->op == UK_HOST_FILE_OP_CHOWN) {
+        if (job->uid != UINT32_MAX)
+            cred.uid = job->uid;
+        if (job->gid != UINT32_MAX)
+            cred.gid = job->gid;
+        return rootless_save_cred(exp, fd, &st, &cred);
+    }
+    /* CHMOD: preserve full 12-bit virtual mode (incl. SUID/SGID/sticky) while
+     * keeping host owner read/write (and dir exec) so rootless host ops stay
+     * accessible and xattrs remain readable/writable. */
+    cred.mode = job->mode & 07777U;
+    if (!S_ISLNK(st.st_mode)) {
+        mode_t hmode = rootless_safe_host_mode((mode_t)cred.mode, S_ISDIR(st.st_mode));
+        int rc = rootless_chmod_fd(fd, hmode);
+        if (rc) {
+            errno = -rc;
+            return file_error();
+        }
+    }
+    return rootless_save_cred(exp, fd, &st, &cred);
+}
+
 static int set_attributes(int fd, struct file_job *job)
 {
+    if (job->root && job->root->rootless_map)
+        return set_attributes_rootless(job->root, fd, job);
     bool chmod_op = job->op == UK_HOST_FILE_OP_CHMOD;
     mode_t mode = (mode_t)job->mode;
     uid_t uid = (uid_t)job->uid;
@@ -406,7 +665,30 @@ int file_mkdir(struct file_queue *q, host_file_t base, struct file_job *job)
 {
     (void)q;
     int dir = base;
-    return mkdirat(dir, job->path, (mode_t)job->mode) ? file_error() : 0;
+    bool rootless = job->root && job->root->rootless_map;
+    mode_t hmode = rootless ? rootless_safe_host_mode((mode_t)job->mode, true)
+                            : (mode_t)job->mode;
+    if (mkdirat(dir, job->path, hmode))
+        return file_error();
+    if (rootless) {
+        uint32_t vmode = job->mode & 07777U;
+        int xfd = openat(dir, job->path, SEARCH_FLAGS | O_NOFOLLOW);
+        if (xfd >= 0) {
+            struct stat st;
+            if (!fstat(xfd, &st) &&
+                (job->uid != 0 || job->gid != 0 || vmode != (uint32_t)(st.st_mode & 07777U))) {
+                struct rootless_cred cred = {
+                    .magic = ROOTLESS_CRED_MAGIC,
+                    .uid = job->uid,
+                    .gid = job->gid,
+                    .mode = vmode,
+                };
+                (void)rootless_save_cred(job->root, xfd, &st, &cred);
+            }
+            close(xfd);
+        }
+    }
+    return 0;
 }
 
 /* Delete and rename act on the directory entry, never the link target.
@@ -426,16 +708,21 @@ int file_unlink(struct file_queue *q, host_file_t base, struct file_job *job)
 {
     (void)q;
     int dir = base;
-    mode_t mode;
-    int rc = entry_type(dir, job->path, &mode);
-    if (rc)
-        return rc;
+    struct stat st;
+    if (fstatat(dir, job->path, &st, AT_SYMLINK_NOFOLLOW))
+        return file_error();
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+        return -95;
     bool directory = (job->flags & UK_FILE_DIRECTORY) != 0;
-    if (directory && !S_ISDIR(mode))
+    if (directory && !S_ISDIR(st.st_mode))
         return -20;
-    if (!directory && S_ISDIR(mode))
+    if (!directory && S_ISDIR(st.st_mode))
         return -21;
-    return unlinkat(dir, job->path, directory ? AT_REMOVEDIR : 0) ? file_error() : 0;
+    if (unlinkat(dir, job->path, directory ? AT_REMOVEDIR : 0))
+        return file_error();
+    if (job->root && job->root->rootless_map)
+        rootless_mem_del(job->root, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+    return 0;
 }
 
 int file_rename(struct file_queue *q, host_file_t base, host_file_t dest, struct file_job *job)
@@ -463,6 +750,80 @@ int file_rename(struct file_queue *q, host_file_t base, host_file_t dest, struct
 #else
     return -95;
 #endif
+}
+
+int file_link(struct file_queue *q, host_file_t base, host_file_t dest, struct file_job *job)
+{
+    (void)q;
+    mode_t mode;
+    int rc = entry_type(base, job->path, &mode);
+    if (rc)
+        return rc;
+    if (S_ISDIR(mode))
+        return -1; /* EPERM */
+    return linkat(base, job->path, dest, job->path2, 0) ? file_error() : 0;
+}
+
+int file_statfs(struct file_queue *q, host_file_t base, struct uk_file_statfs *out)
+{
+    (void)q;
+    struct statfs sf;
+    if (fstatfs(base, &sf))
+        return file_error();
+    out->type = (uint64_t)sf.f_type;
+    out->bsize = (uint64_t)sf.f_bsize;
+    out->blocks = (uint64_t)sf.f_blocks;
+    out->bfree = (uint64_t)sf.f_bfree;
+    out->bavail = (uint64_t)sf.f_bavail;
+    out->files = (uint64_t)sf.f_files;
+    out->ffree = (uint64_t)sf.f_ffree;
+#ifdef __linux__
+    out->namelen = (uint64_t)sf.f_namelen;
+    out->frsize = (uint64_t)sf.f_frsize;
+    out->flags = (uint64_t)sf.f_flags;
+#else
+    out->namelen = 255;
+    out->frsize = (uint64_t)sf.f_bsize;
+    out->flags = (uint64_t)sf.f_flags;
+#endif
+    return 0;
+}
+
+static void decode_utime(int64_t sec, int64_t nsec, struct timespec *out)
+{
+    out->tv_sec = (time_t)sec;
+    if (nsec == (int64_t)UK_FILE_UTIME_NOW)
+        out->tv_nsec = UTIME_NOW;
+    else if (nsec == (int64_t)UK_FILE_UTIME_OMIT)
+        out->tv_nsec = UTIME_OMIT;
+    else
+        out->tv_nsec = (long)nsec;
+}
+
+int file_utimens(struct file_queue *q, host_file_t base, struct file_job *job)
+{
+    (void)q;
+    struct timespec ts[2];
+    decode_utime(job->utimens.atime_sec, job->utimens.atime_nsec, &ts[0]);
+    decode_utime(job->utimens.mtime_sec, job->utimens.mtime_nsec, &ts[1]);
+    if (!job->path) {
+#ifdef __linux__
+        if (job->ref && job->ref->directory && !job->ref->enumerable) {
+            char link[64];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", base);
+            return utimensat(AT_FDCWD, link, ts, 0) ? file_error() : 0;
+        }
+#endif
+        return futimens(base, ts) ? file_error() : 0;
+    }
+    int at = (job->flags & UK_FILE_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
+    mode_t mode;
+    int rc = entry_type(base, job->path, &mode);
+    if (rc)
+        return rc;
+    if (S_ISLNK(mode) && !(job->flags & UK_FILE_NOFOLLOW))
+        return -40;
+    return utimensat(base, job->path, ts, at) ? file_error() : 0;
 }
 
 /* On success fdopendir assumes ownership of the already charged fd.
@@ -668,8 +1029,9 @@ int file_readlink(struct file_queue *q, host_file_t base, const char *path,
     return n < 0 ? file_error() : (int)n;
 }
 
-int file_stat(struct file_queue *q, host_file_t base, const char *path,
-              uint32_t flags, struct uk_file_stat *out, struct file_object *o)
+int file_stat(struct file_queue *q, struct file_export *exp, host_file_t base,
+              const char *path, uint32_t flags, struct uk_file_stat *out,
+              struct file_object *o)
 {
     (void)q;
     (void)o;
@@ -705,6 +1067,19 @@ int file_stat(struct file_queue *q, host_file_t base, const char *path,
     out->mode = st.st_mode;
     out->uid = st.st_uid;
     out->gid = st.st_gid;
+    if (exp && exp->rootless_map) {
+        struct rootless_cred cred;
+        if (rootless_load_cred(exp, path ? -1 : base, dir, path, &st, &cred)) {
+            out->uid = cred.uid;
+            out->gid = cred.gid;
+            out->mode = (out->mode & ~07777U) | (cred.mode & 07777U);
+        } else {
+            if (out->uid == (uint32_t)geteuid())
+                out->uid = 0;
+            if (out->gid == (uint32_t)getegid())
+                out->gid = 0;
+        }
+    }
     out->nlink = (uint32_t)nlink;
     out->blksize = (uint32_t)blksize;
     out->atime = a.tv_sec;

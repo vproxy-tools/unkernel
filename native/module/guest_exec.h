@@ -9,12 +9,20 @@
  */
 #ifdef CONFIG_HAVE_STATIC_CALL_INLINE
 DEFINE_STATIC_CALL_NULL(ukn_exec, kernel_execve);
+DEFINE_STATIC_CALL_NULL(ukn_set_fs_root, set_fs_root);
+DEFINE_STATIC_CALL_NULL(ukn_set_fs_pwd, set_fs_pwd);
 #define run_exec static_call(ukn_exec)
+#define run_set_fs_root static_call(ukn_set_fs_root)
+#define run_set_fs_pwd static_call(ukn_set_fs_pwd)
 #else
 static typeof(&kernel_execve) run_exec __ro_after_init;
+static typeof(&set_fs_root) run_set_fs_root __ro_after_init;
+static typeof(&set_fs_pwd) run_set_fs_pwd __ro_after_init;
 #endif
 
+static native_wrapper host_execveat __ro_after_init;
 static bool exec_available __ro_after_init;
+static bool rootfs_available __ro_after_init;
 static struct file *builtin_waiter;
 
 static struct file * __init setup_waiter_shmem(size_t size)
@@ -119,7 +127,7 @@ static void exit_builtin_waiter(void)
 
 static int __init init_host_exec(void)
 {
-	unsigned long addr;
+	unsigned long addr, root_addr, pwd_addr;
 	int err = find_entry("kernel_execve", &addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE));
 
 	if (err)
@@ -133,7 +141,47 @@ static int __init init_host_exec(void)
 	if (err)
 		return err;
 	exec_available = true;
+	if (!find_entry("set_fs_root", &root_addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE)) &&
+	    !find_entry("set_fs_pwd", &pwd_addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE)) &&
+	    !find_wrapper(WRAPPER "sys_execveat", &host_execveat)) {
+#ifdef CONFIG_HAVE_STATIC_CALL_INLINE
+		static_call_update(ukn_set_fs_root, (typeof(&set_fs_root))root_addr);
+		static_call_update(ukn_set_fs_pwd, (typeof(&set_fs_pwd))pwd_addr);
+#else
+		run_set_fs_root = (typeof(&set_fs_root))root_addr;
+		run_set_fs_pwd = (typeof(&set_fs_pwd))pwd_addr;
+#endif
+		rootfs_available = true;
+	}
 	return 0;
+}
+
+static int apply_session_rootfs(struct session *s)
+{
+	int err;
+
+	if (!s->has_rootfs)
+		return 0;
+	if (!rootfs_available)
+		return -EOPNOTSUPP;
+	if (current->fs->users > 1) {
+		err = unshare_fs_struct();
+		if (err)
+			return err;
+	}
+	run_set_fs_root(current->fs, &s->rootfs_path);
+	run_set_fs_pwd(current->fs, &s->rootfs_path);
+	return 0;
+}
+
+static void restore_owner_rootfs(struct ukn_root *root)
+{
+	if (!rootfs_available || !root || !root->has_owner_root)
+		return;
+	if (current->fs->users > 1 && unshare_fs_struct())
+		return;
+	run_set_fs_root(current->fs, &root->owner_root);
+	run_set_fs_pwd(current->fs, &root->owner_root);
 }
 
 /* The owner supplies the final argument list after interpreter rewriting.
@@ -263,6 +311,62 @@ static int provide_exec(struct session *s, const struct ukn_provide_exec __user 
 	return err;
 }
 
+static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *uarg)
+{
+	struct ukn_rootfs r;
+	struct file *dir = NULL;
+	int err;
+
+	if (!rootfs_available)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&r, uarg, sizeof(r)))
+		return -EFAULT;
+	if (r.dir_fd < 0 || (r.flags & ~(UKN_ROOTFS_F_NATIVE_ONLY | UKN_ROOTFS_F_RDONLY)))
+		return -EINVAL;
+	err = resolve_exec_file(r.dir_fd, &dir);
+	if (err)
+		return err;
+	if (!S_ISDIR(file_inode(dir)->i_mode)) {
+		fput(dir);
+		return -ENOTDIR;
+	}
+	spin_lock(&s->lock);
+	if (s->stopped) {
+		err = -ESHUTDOWN;
+	} else if (s->has_rootfs) {
+		err = -EBUSY;
+	} else {
+		s->rootfs_path = dir->f_path;
+		path_get(&s->rootfs_path);
+		s->has_rootfs = true;
+		s->native_only = !!(r.flags & UKN_ROOTFS_F_NATIVE_ONLY);
+		s->rootfs_ro = !!(r.flags & UKN_ROOTFS_F_RDONLY);
+		err = 0;
+	}
+	spin_unlock(&s->lock);
+	fput(dir);
+	return err;
+}
+
+static bool is_staged_memfd_handle(u32 h)
+{
+	return h >= UKN_MEMFD_HANDLE_BASE &&
+	       h < UKN_MEMFD_HANDLE_BASE + UKN_MEMFD_MAX_SLOTS;
+}
+
+static int take_staged_memfd(struct session *s, u32 h, struct file **out)
+{
+	struct file *f;
+
+	if (!is_staged_memfd_handle(h))
+		return -EBADF;
+	f = xa_erase(&s->staged_memfds, h - UKN_MEMFD_HANDLE_BASE);
+	if (!f)
+		return -ENOENT;
+	*out = f;
+	return 0;
+}
+
 static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg)
 {
 	struct ukn_stage_exec input;
@@ -283,7 +387,10 @@ static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg
 	if (!stage)
 		return -ENOMEM;
 	stage->file = NULL;
-	err = resolve_exec_file((int)input.fd, &stage->file);
+	if (is_staged_memfd_handle(input.fd))
+		err = take_staged_memfd(s, input.fd, &stage->file);
+	else
+		err = resolve_exec_file((int)input.fd, &stage->file);
 	if (err)
 		goto out;
 	err = -EINVAL;
@@ -567,6 +674,99 @@ static void prune_exec_files(struct runtime_files *rt)
 	}
 }
 
+/* Execute an open FD directly via sys_execveat(AT_EMPTY_PATH) without relying
+ * on Host /proc (which is invisible once current->fs->root is confined to the
+ * session's Native-Only rootfs). Stages argv/envp in a temporary anonymous VMA
+ * inside the outgoing mm; Linux frees it automatically on exec success.
+ */
+static int replace_image_execveat(struct binding *b, int fd,
+				  const char *const *argv, const char *const *envp)
+{
+	size_t argc = 0, envc = 0, str_bytes = 0, vec_bytes, total, map_len, i, pos;
+	unsigned long uaddr, u_empty, u_argv, u_envp;
+	unsigned long *vecs;
+	struct pt_regs regs;
+	char *kbuf;
+	long ret;
+
+	while (argv && argv[argc]) {
+		str_bytes += strlen(argv[argc]) + 1;
+		argc++;
+	}
+	while (envp && envp[envc]) {
+		str_bytes += strlen(envp[envc]) + 1;
+		envc++;
+	}
+	vec_bytes = (argc + 1 + envc + 1) * sizeof(unsigned long);
+	total = ALIGN(1, sizeof(unsigned long)) + vec_bytes + str_bytes;
+	if (total > UKN_ARG_MAX + PAGE_SIZE)
+		return -E2BIG;
+	map_len = PAGE_ALIGN(total);
+	kbuf = kvzalloc(total, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	uaddr = vm_mmap(NULL, 0, map_len, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(uaddr)) {
+		kvfree(kbuf);
+		return (int)uaddr;
+	}
+
+	u_empty = uaddr;
+	kbuf[0] = '\0';
+	pos = ALIGN(1, sizeof(unsigned long));
+	u_argv = uaddr + pos;
+	vecs = (unsigned long *)(kbuf + pos);
+	pos += vec_bytes;
+	u_envp = u_argv + (argc + 1) * sizeof(unsigned long);
+
+	for (i = 0; i < argc; i++) {
+		size_t n = strlen(argv[i]) + 1;
+
+		vecs[i] = uaddr + pos;
+		memcpy(kbuf + pos, argv[i], n);
+		pos += n;
+	}
+	vecs[argc] = 0;
+	for (i = 0; i < envc; i++) {
+		size_t n = strlen(envp[i]) + 1;
+
+		vecs[argc + 1 + i] = uaddr + pos;
+		memcpy(kbuf + pos, envp[i], n);
+		pos += n;
+	}
+	vecs[argc + 1 + envc] = 0;
+
+	if (copy_to_user((void __user *)uaddr, kbuf, total)) {
+		kvfree(kbuf);
+		vm_munmap(uaddr, map_len);
+		return -EFAULT;
+	}
+	kvfree(kbuf);
+
+	memset(&regs, 0, sizeof(regs));
+#ifdef CONFIG_X86_64
+	regs.di = (unsigned long)fd;
+	regs.si = u_empty;
+	regs.dx = u_argv;
+	regs.r10 = u_envp;
+	regs.r8 = AT_EMPTY_PATH;
+#else
+	regs.regs[0] = (unsigned long)fd;
+	regs.regs[1] = u_empty;
+	regs.regs[2] = u_argv;
+	regs.regs[3] = u_envp;
+	regs.regs[4] = AT_EMPTY_PATH;
+#endif
+	WRITE_ONCE(b->in_host_exec, true);
+	ret = host_execveat(&regs);
+	WRITE_ONCE(b->in_host_exec, false);
+	if (ret < 0)
+		vm_munmap(uaddr, map_len);
+	return (int)ret;
+}
+
 static int replace_image(struct binding *b, struct file *file,
 			 const char *const *argv, const char *const *envp,
 			 bool allow_interp)
@@ -574,24 +774,29 @@ static int replace_image(struct binding *b, struct file *file,
 	char name[48];
 	unsigned int closed;
 	int fd, err;
+	bool use_execveat = b->session->has_rootfs && rootfs_available;
 
-	if (!file || !exec_available || !task_no_new_privs(current) ||
+	if (!file || (!exec_available && !use_execveat) || !task_no_new_privs(current) ||
 	    !single_private_leader(b))
 		return -EOPNOTSUPP;
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0)
 		return fd;
 	fd_install(fd, get_file(file));
-	err = ukn_pin_image(&b->image, fd, allow_interp);
+	err = ukn_pin_image_ex(&b->image, fd, allow_interp, b->session->has_rootfs);
 	if (err)
 		goto close;
-	snprintf(name, sizeof(name), "/proc/thread-self/fd/%d", fd);
-	err = verify_exec_path(name, b->image);
-	if (err)
-		goto unpin;
 	closed = guest_cloexec_count(b);
 	b->image_matched = false;
-	err = run_exec(name, argv, envp);
+	if (use_execveat) {
+		err = replace_image_execveat(b, fd, argv, envp);
+	} else {
+		snprintf(name, sizeof(name), "/proc/thread-self/fd/%d", fd);
+		err = verify_exec_path(name, b->image);
+		if (err)
+			goto unpin;
+		err = run_exec(name, argv, envp);
+	}
 	if (!err)
 		atomic_add(closed, &nr_guest_closes);
 unpin:

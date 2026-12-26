@@ -7,3 +7,7 @@
  * The caller owns the returned CLOEXEC fd (>= 3). Errors are negative errno. */
 int uk_host_native_provider(const uk_syscall_table_t *table);
 int uk_host_native_exec_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token);
+int uk_host_native_resolve_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token);
+int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token,
+                           int require_exec);
+int uk_host_native_export_dir_fd(const uk_syscall_table_t *table, void *ctx, uint64_t export_id);

@@ -338,6 +338,9 @@ const uk_file_syscalls_t *uk_host_file_ops(void)
         .getcwd = uk_host_file_getcwd,
         .ring = uk_host_file_ring,
         .cancel = uk_host_file_cancel,
+        .link = uk_host_file_link,
+        .statfs = uk_host_file_statfs,
+        .utimens = uk_host_file_utimens,
     };
     return &ops;
 }

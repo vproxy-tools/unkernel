@@ -93,14 +93,21 @@ int main(int argc, char **argv)
 		flags |= MS_RDONLY;
 
 	strcpy(path, dir);
-	if (mkdirs(path))
+	if (mkdirs(path)) {
+#ifdef KWBOX_NATIVE_ONLY
+		if (errno != EROFS)
+			return fail("mkdir", dir);
+#else
 		return fail("mkdir", dir);
-	snprintf(path, sizeof(path), "%s/..", dir);
-	if (stat(dir, &st) || stat(path, &pst))
-		return fail("stat", dir);
-	if (st.st_dev != pst.st_dev || st.st_ino == pst.st_ino) {
-		errno = EBUSY;
-		return fail("already a mount point:", dir);
+#endif
+	} else {
+		snprintf(path, sizeof(path), "%s/..", dir);
+		if (stat(dir, &st) || stat(path, &pst))
+			return fail("stat", dir);
+		if (st.st_dev != pst.st_dev || st.st_ino == pst.st_ino) {
+			errno = EBUSY;
+			return fail("already a mount point:", dir);
+		}
 	}
 
 	if (direct) {

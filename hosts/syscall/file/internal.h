@@ -18,10 +18,25 @@ typedef int host_file_t;
 #endif
 #define HOST_FILE_INVALID ((host_file_t)(intptr_t)-1)
 
+#ifndef _WIN32
+#define ROOTLESS_CRED_BUCKETS 64
+
+struct rootless_cred_entry {
+    struct rootless_cred_entry *next;
+    uint64_t dev, ino;
+    uint32_t uid, gid, mode;
+};
+#endif
+
 struct file_export {
     uint64_t id;
     host_file_t fd;
-    bool read_only, native_exec;
+    bool read_only, native_exec, rootless_map;
+#ifndef _WIN32
+    bool cred_lock_init, xattr_unsupported;
+    host_mutex_t cred_lock;
+    struct rootless_cred_entry *cred_buckets[ROOTLESS_CRED_BUCKETS];
+#endif
 };
 
 /* A zero request ID indicates a free slot. READ/WRITE/READDIR borrow only the
@@ -34,10 +49,11 @@ struct file_job {
     uint32_t op, flags, mode, uid, gid, capacity;
     uint64_t offset, limit, input_len;
     struct file_object *ref, *ref2;
-    const struct file_export *root;
+    struct file_export *root;
     const char *path, *path2;
     char *data;
     struct uk_file_buffer buffer;
+    struct uk_file_utimens utimens;
 #ifdef _WIN32
     OVERLAPPED ov;
     bool outstanding, submitting, arrived, canceling, canceled, held;
@@ -56,7 +72,7 @@ static inline bool file_changes_size(const struct file_job *job)
  * usable when its token is published in the ring. */
 struct file_object {
     struct host_node node;
-    const struct file_export *root;
+    struct file_export *root;
     uint64_t token;
     host_file_t fd;
 #ifdef _WIN32
@@ -118,8 +134,9 @@ int file_dir_next(struct file_queue *q, struct file_object *o,
                   struct uk_file_dirent *entry, char *name);
 int file_dir_rewind(struct file_queue *q, struct file_object *o);
 int file_dir_close(struct file_queue *q, struct file_object *o);
-int file_stat(struct file_queue *q, host_file_t base, const char *path,
-              uint32_t flags, struct uk_file_stat *out, struct file_object *o);
+int file_stat(struct file_queue *q, struct file_export *exp, host_file_t base,
+              const char *path, uint32_t flags, struct uk_file_stat *out,
+              struct file_object *o);
 int file_readlink(struct file_queue *q, host_file_t base, const char *path,
                   char *out, uint32_t capacity);
 int file_read(struct file_queue *q, struct file_job *job, host_file_t fd);
@@ -132,6 +149,9 @@ int file_symlink(struct file_queue *q, host_file_t base, struct file_job *job);
 int file_mkdir(struct file_queue *q, host_file_t base, struct file_job *job);
 int file_unlink(struct file_queue *q, host_file_t base, struct file_job *job);
 int file_rename(struct file_queue *q, host_file_t base, host_file_t dest, struct file_job *job);
+int file_link(struct file_queue *q, host_file_t base, host_file_t dest, struct file_job *job);
+int file_statfs(struct file_queue *q, host_file_t base, struct uk_file_statfs *out);
+int file_utimens(struct file_queue *q, host_file_t base, struct file_job *job);
 void file_append_gate(struct file_queue *q, struct file_job *job);
 #ifdef _WIN32
 int file_close_extra(struct file_object *o);

@@ -80,6 +80,7 @@ type Options struct {
 	CPUs                 uint32
 	ForceHighArena       bool
 	DisablePageReporting bool
+	NativeOnly           bool
 	ConsoleOut           io.Writer
 	OnConsoleOutput      func([]byte)
 	OnPanicOutput        func([]byte)
@@ -206,6 +207,9 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 
 	if opts.DisablePageReporting {
 		flags |= abi.CfgFlagNoPageReporting
+	}
+	if opts.NativeOnly {
+		flags |= abi.CfgFlagNativeOnly
 	}
 	handle, err := lib.Create(abi.CreateParams{
 		Syscalls:    opts.Syscalls,
@@ -615,11 +619,22 @@ func (vm *VM) finish(res ExitResult) {
 	vm.exited.Store(true)
 }
 
-func (vm *VM) classifyHalt(code int32) ExitResult {
+func (vm *VM) classifyHalt(ex abi.Exit) ExitResult {
 	if cbErr := vm.getCallbackError(); cbErr != nil {
-		return ExitResult{Reason: ExitError, Code: code, Err: cbErr}
+		return ExitResult{Reason: ExitError, Code: ex.ExitCode, Err: cbErr}
 	}
-	switch code {
+	if ex.ExitCode == 0 && (ex.TimeoutNS>>32) == 1 {
+		ws := uint32(ex.TimeoutNS)
+		sig := ws & 0x7f
+		var code int32
+		if sig != 0 {
+			code = int32(128 + sig)
+		} else {
+			code = int32((ws >> 8) & 0xff)
+		}
+		return ExitResult{Reason: ExitPoweroff, Code: code}
+	}
+	switch ex.ExitCode {
 	case 0:
 		if vm.callerStopped.Load() {
 			return ExitResult{Reason: ExitStopped, Code: 0}
@@ -632,7 +647,7 @@ func (vm *VM) classifyHalt(code int32) ExitResult {
 	case 253:
 		return ExitResult{Reason: ExitPanic, Code: 253}
 	default:
-		return ExitResult{Reason: ExitPanic, Code: code}
+		return ExitResult{Reason: ExitPanic, Code: ex.ExitCode}
 	}
 }
 
@@ -667,7 +682,7 @@ func (vm *VM) cpu0Loop(stopCancelWatch func() bool) {
 			// One final ResumeOut sees stop_requested!=0, joins secondaries,
 			// flushes secondary panic/console logs, and surfaces any secondary halt/panic code.
 			exit := vm.lib.ResumeOut(vm.handle)
-			vm.finish(vm.classifyHalt(exit.ExitCode))
+			vm.finish(vm.classifyHalt(exit))
 			return
 		default:
 		}
@@ -717,7 +732,7 @@ func (vm *VM) cpu0Loop(stopCancelWatch func() bool) {
 			}
 
 		case abi.ExitHalt:
-			vm.finish(vm.classifyHalt(exit.ExitCode))
+			vm.finish(vm.classifyHalt(exit))
 			return
 
 		case abi.ExitBusy:

@@ -904,9 +904,11 @@ static int stat_info(HANDLE fd, HANDLE original, struct uk_file_stat *out)
     return linux_attributes(fd, out);
 }
 
-int file_stat(struct file_queue *q, HANDLE base, const char *path,
-              uint32_t flags, struct uk_file_stat *out, struct file_object *o)
+int file_stat(struct file_queue *q, struct file_export *exp, HANDLE base,
+              const char *path, uint32_t flags, struct uk_file_stat *out,
+              struct file_object *o)
 {
+    (void)exp;
     if (o)
         return stat_info(o->ea_fd, base, out);
     HANDLE fd;
@@ -1379,4 +1381,22 @@ int file_dir_next(struct file_queue *q, struct file_object *o,
         memcpy(&entry->ino_hi, item->FileId.Identifier + 8, 8);
         return 1;
     }
+}
+
+int file_link(struct file_queue *q, host_file_t base, host_file_t dest, struct file_job *job)
+{
+    (void)q; (void)base; (void)dest; (void)job;
+    return -95;
+}
+
+int file_statfs(struct file_queue *q, host_file_t base, struct uk_file_statfs *out)
+{
+    (void)q; (void)base; (void)out;
+    return -95;
+}
+
+int file_utimens(struct file_queue *q, host_file_t base, struct file_job *job)
+{
+    (void)q; (void)base; (void)job;
+    return -95;
 }

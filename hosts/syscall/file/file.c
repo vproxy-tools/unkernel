@@ -40,7 +40,7 @@ static int validate_target(const struct uk_file_target *t, uint32_t op)
     if (t->target_kind == UK_HOST_FILE_TARGET_TOKEN) {
         if (op == UK_HOST_FILE_OP_OPEN || op == UK_HOST_FILE_OP_CREATE ||
             op == UK_HOST_FILE_OP_READLINK || op == UK_HOST_FILE_OP_MKDIR ||
-            op == UK_HOST_FILE_OP_SYMLINK ||
+            op == UK_HOST_FILE_OP_SYMLINK || op == UK_HOST_FILE_OP_LINK ||
             op == UK_HOST_FILE_OP_UNLINK || op == UK_HOST_FILE_OP_RENAME ||
             t->dir_token || t->path || t->path_len)
             return -22;
@@ -48,7 +48,8 @@ static int validate_target(const struct uk_file_target *t, uint32_t op)
     }
     if (t->target_kind != UK_HOST_FILE_TARGET_PATH || t->token ||
         op == UK_HOST_FILE_OP_CLOSE || op == UK_HOST_FILE_OP_READ ||
-        op == UK_HOST_FILE_OP_WRITE || op == UK_HOST_FILE_OP_FSYNC || op == UK_HOST_FILE_OP_READDIR)
+        op == UK_HOST_FILE_OP_WRITE || op == UK_HOST_FILE_OP_FSYNC ||
+        op == UK_HOST_FILE_OP_READDIR || op == UK_HOST_FILE_OP_STATFS)
         return -22;
     if (op == UK_HOST_FILE_OP_GETCWD)
         return -22;
@@ -60,7 +61,8 @@ static int validate_target(const struct uk_file_target *t, uint32_t op)
 static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint32_t op)
 {
     if (!ctx || !req || req->size != sizeof(*req) || req->group != UK_SYSCALL_FILE ||
-        req->op != op || req->token || (req->input != NULL) != (op == UK_HOST_FILE_OP_WRITE))
+        req->op != op || req->token ||
+        (req->input != NULL) != (op == UK_HOST_FILE_OP_WRITE || op == UK_HOST_FILE_OP_UTIMENS))
         return -22;
     if (!ctx->files)
         return -95;
@@ -70,7 +72,7 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
         return -22;
     uk_syscall_req_t allowed = {0};
     if (op != UK_HOST_FILE_OP_RING && op != UK_HOST_FILE_OP_CANCEL) {
-        unsigned count = op == UK_HOST_FILE_OP_RENAME ? 2 : 1;
+        unsigned count = (op == UK_HOST_FILE_OP_RENAME || op == UK_HOST_FILE_OP_LINK) ? 2 : 1;
         for (unsigned i = 0; i < count; ++i) {
             int rc = validate_target(&req->args.file.target[i], op);
             if (rc)
@@ -106,7 +108,7 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
         allowed.args.file.flags = req->args.file.flags;
         allowed.args.file.mode = req->args.file.mode;
     } else if (op == UK_HOST_FILE_OP_STAT || op == UK_HOST_FILE_OP_CHMOD ||
-               op == UK_HOST_FILE_OP_CHOWN) {
+               op == UK_HOST_FILE_OP_CHOWN || op == UK_HOST_FILE_OP_UTIMENS) {
         allowed.args.file.flags = flags & UK_FILE_NOFOLLOW;
         if (op == UK_HOST_FILE_OP_CHMOD) {
             allowed.args.file.mode = req->args.file.mode & 07777;
@@ -172,6 +174,10 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
         return req->len && req->len <= UK_FILE_MAX_PATH ? 0 : -22;
     case UK_HOST_FILE_OP_STAT:
         return req->len == sizeof(struct uk_file_stat) ? 0 : -22;
+    case UK_HOST_FILE_OP_STATFS:
+        return req->len == sizeof(struct uk_file_statfs) ? 0 : -22;
+    case UK_HOST_FILE_OP_UTIMENS:
+        return req->len == sizeof(struct uk_file_utimens) ? 0 : -22;
     case UK_HOST_FILE_OP_GETCWD:
         return req->len <= UK_FILE_MAX_INLINE ? 0 : -22;
     default:
@@ -206,6 +212,9 @@ FILE_CALL(mkdir, MKDIR)
 FILE_CALL(symlink, SYMLINK)
 FILE_CALL(unlink, UNLINK)
 FILE_CALL(rename, RENAME)
+FILE_CALL(link, LINK)
+FILE_CALL(statfs, STATFS)
+FILE_CALL(utimens, UTIMENS)
 FILE_CALL(chdir, CHDIR)
 FILE_CALL(getcwd, GETCWD)
 
@@ -433,6 +442,19 @@ static int execute_at(struct file_queue *q, struct file_job *job, host_file_t ba
     case UK_HOST_FILE_OP_RENAME: {
         return file_rename(q, base, dest, job);
     }
+    case UK_HOST_FILE_OP_LINK:
+        return file_link(q, base, dest, job);
+    case UK_HOST_FILE_OP_STATFS: {
+        struct uk_file_statfs sf = {0};
+        int rc = file_statfs(q, base, &sf);
+        if (!rc) {
+            memcpy(job->data, &sf, sizeof(sf));
+            job->result.data_len = sizeof(sf);
+        }
+        return rc;
+    }
+    case UK_HOST_FILE_OP_UTIMENS:
+        return file_utimens(q, base, job);
     case UK_HOST_FILE_OP_READ:
         return file_read(q, job, base);
     case UK_HOST_FILE_OP_WRITE: {
@@ -458,7 +480,7 @@ static int execute_at(struct file_queue *q, struct file_job *job, host_file_t ba
     }
     case UK_HOST_FILE_OP_STAT: {
         struct uk_file_stat stat = {0};
-        int rc = file_stat(q, base, job->path, job->flags, &stat, job->path ? NULL : job->ref);
+        int rc = file_stat(q, job->root, base, job->path, job->flags, &stat, job->path ? NULL : job->ref);
         if (!rc) {
             memcpy(job->data, &stat, sizeof(stat));
             job->result.data_len = sizeof(stat);
@@ -498,7 +520,7 @@ int file_execute(struct file_queue *q, struct file_job *job)
 #ifndef _WIN32
     if (job->path)
         rc = file_pin_parent(q, &base, &job->path, job->op, job->flags);
-    if (!rc && job->op == UK_HOST_FILE_OP_RENAME)
+    if (!rc && (job->op == UK_HOST_FILE_OP_RENAME || job->op == UK_HOST_FILE_OP_LINK))
         rc = file_pin_parent(q, &dest, &job->path2, job->op, job->flags);
 #endif
     if (!rc)

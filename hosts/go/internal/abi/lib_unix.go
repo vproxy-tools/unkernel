@@ -331,6 +331,12 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 				if exp.NativeExec {
 					list[i].read_only |= C.UK_FILE_EXPORT_NATIVE_EXEC
 				}
+				if exp.RootFS {
+					list[i].read_only |= C.UK_FILE_EXPORT_ROOTFS
+				}
+				if exp.RootlessMap {
+					list[i].read_only |= C.UK_FILE_EXPORT_ROOTLESS_MAP
+				}
 			}
 		}
 	}

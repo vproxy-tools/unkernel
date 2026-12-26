@@ -9,9 +9,12 @@ extern "C" {
 
 /* Keep the original read_only field and values. Old runtimes reject the
  * additional execution bit, so they cannot silently fall back to emulation. */
-#define UK_FILE_EXPORT_READ_ONLY   1U
-#define UK_FILE_EXPORT_NATIVE_EXEC 2U
-#define UK_FILE_EXPORT_MASK (UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC)
+#define UK_FILE_EXPORT_READ_ONLY    1U
+#define UK_FILE_EXPORT_NATIVE_EXEC  2U
+#define UK_FILE_EXPORT_ROOTFS       4U
+#define UK_FILE_EXPORT_ROOTLESS_MAP 8U
+#define UK_FILE_EXPORT_MASK (UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC | \
+                             UK_FILE_EXPORT_ROOTFS | UK_FILE_EXPORT_ROOTLESS_MAP)
 
 typedef struct uk_file_export {
     uint64_t id;
@@ -88,6 +91,7 @@ typedef struct uk_file_syscalls {
     uk_syscall_fn open, create, close, read, write, truncate, fsync;
     uk_syscall_fn readdir, stat, readlink, access, chmod, chown;
     uk_syscall_fn mkdir, unlink, rename, chdir, getcwd, symlink, ring, cancel;
+    uk_syscall_fn link, statfs, utimens;
 } uk_file_syscalls_t;
 
 /* The runtime copies the tables. Keep the implementation loaded for the
@@ -107,7 +111,7 @@ UK_STATIC_ASSERT(sizeof(uk_syscall_req_t) == 240, "callback request ABI");
 UK_STATIC_ASSERT(offsetof(uk_syscall_req_t, result) == 176, "callback result offset");
 UK_STATIC_ASSERT(sizeof(uk_syscall_table_t) == 48, "system call table ABI");
 UK_STATIC_ASSERT(sizeof(uk_socket_syscalls_t) == 128, "socket table ABI");
-UK_STATIC_ASSERT(sizeof(uk_file_syscalls_t) == 184, "file table ABI");
+UK_STATIC_ASSERT(sizeof(uk_file_syscalls_t) == 208, "file table ABI");
 
 #ifdef __cplusplus
 }

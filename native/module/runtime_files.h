@@ -54,6 +54,12 @@ static long install_library(struct binding *b, u32 nr, const unsigned long *args
 	struct file *file;
 	long ret;
 
+	/* Native-Only sessions never leak Host system libraries. */
+	if (b->session->native_only) {
+		int err = exchange_scalar(b, UKN_HOST_RESULT, nr, -EACCES, &resp);
+
+		return err ?: -EACCES;
+	}
 	/* Never truncate openat2 flags or weaken its resolution constraints
 	 * to make a path eligible for a host open.
 	 */

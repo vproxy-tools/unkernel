@@ -4,10 +4,12 @@
 package abi
 
 type Export struct {
-	ID         uint64
-	Path       string
-	ReadOnly   bool
-	NativeExec bool
+	ID          uint64
+	Path        string
+	ReadOnly    bool
+	NativeExec  bool
+	RootFS      bool
+	RootlessMap bool
 }
 
 type Syscalls struct {
@@ -80,6 +82,7 @@ const (
 	CfgFlagForceHighArena  uint32 = 1 << 0
 	CfgFlagNoPageReporting uint32 = 1 << 1
 	CfgFlagCIdleWait       uint32 = 1 << 2
+	CfgFlagNativeOnly      uint32 = 1 << 3
 )
 
 // Linux negative errno values returned across the device/host ABI.

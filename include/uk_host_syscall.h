@@ -103,6 +103,9 @@ UK_API int64_t uk_host_file_chdir(void *ctx, uk_syscall_req_t *req);
 UK_API int64_t uk_host_file_getcwd(void *ctx, uk_syscall_req_t *req);
 UK_API int64_t uk_host_file_ring(void *ctx, uk_syscall_req_t *req);
 UK_API int64_t uk_host_file_cancel(void *ctx, uk_syscall_req_t *req);
+UK_API int64_t uk_host_file_link(void *ctx, uk_syscall_req_t *req);
+UK_API int64_t uk_host_file_statfs(void *ctx, uk_syscall_req_t *req);
+UK_API int64_t uk_host_file_utimens(void *ctx, uk_syscall_req_t *req);
 
 #ifdef __cplusplus
 }

@@ -15,14 +15,21 @@
  * and keep the denial until Linux has installed the executable (or until
  * launcher exit). Never resolve the executable name again.
  */
-static int ukn_check_image(struct file *file, bool allow_interp)
+static int ukn_check_image_ex(struct file *file, bool allow_interp,
+			      bool allow_any_abs_interp)
 {
 	struct elf64_hdr eh;
 	loff_t pos = 0;
 
 	if (kernel_read(file, &eh, sizeof(eh), &pos) != sizeof(eh))
 		return -ENOEXEC;
-	return ukn_validate_elf(file, &eh, APP_ARCH, allow_interp);
+	return ukn_validate_elf_ex(file, &eh, APP_ARCH, allow_interp,
+				   allow_any_abs_interp);
+}
+
+static int ukn_check_image(struct file *file, bool allow_interp)
+{
+	return ukn_check_image_ex(file, allow_interp, false);
 }
 
 static void ukn_unpin_image(struct file **image)
@@ -36,7 +43,8 @@ static void ukn_unpin_image(struct file **image)
 	}
 }
 
-static int ukn_pin_image(struct file **image, unsigned int fd, bool allow_interp)
+static int ukn_pin_image_ex(struct file **image, unsigned int fd,
+			    bool allow_interp, bool allow_any_abs_interp)
 {
 	struct file *file = fget(fd);
 	int err = -EACCES;
@@ -51,10 +59,15 @@ static int ukn_pin_image(struct file **image, unsigned int fd, bool allow_interp
 		return err;
 	}
 	*image = file;
-	err = ukn_check_image(file, allow_interp);
+	err = ukn_check_image_ex(file, allow_interp, allow_any_abs_interp);
 	if (err)
 		ukn_unpin_image(image);
 	return err;
+}
+
+static int ukn_pin_image(struct file **image, unsigned int fd, bool allow_interp)
+{
+	return ukn_pin_image_ex(image, fd, allow_interp, false);
 }
 
 #endif

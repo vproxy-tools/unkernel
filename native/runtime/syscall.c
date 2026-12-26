@@ -5,6 +5,7 @@
 #ifdef __linux__
 #include "../../hosts/syscall/native.h"
 #include <errno.h>
+#include <fcntl.h>
 #endif
 #include <stdbool.h>
 #include <stdlib.h>
@@ -126,6 +127,63 @@ int vm_native_exec_fd(uk_vm_t *vm, uint64_t token)
     leave_callback(s);
     return fd;
 }
+
+int vm_native_resolve_fd(uk_vm_t *vm, uint64_t token)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    uk_mutex_lock(&s->lock);
+    if (s->state != ATTACHED) {
+        uk_mutex_unlock(&s->lock);
+        return -ESHUTDOWN;
+    }
+    ++s->active;
+    uk_mutex_unlock(&s->lock);
+    int fd = uk_host_native_resolve_fd(&s->table, s->ctx, token);
+    leave_callback(s);
+    return fd;
+}
+
+int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    if (!s)
+        return -EBADF;
+    uk_mutex_lock(&s->lock);
+    if (s->state != ATTACHED) {
+        uk_mutex_unlock(&s->lock);
+        return -ESHUTDOWN;
+    }
+    ++s->active;
+    uk_mutex_unlock(&s->lock);
+    int fd = uk_host_native_mmap_fd(&s->table, s->ctx, token, require_exec);
+    leave_callback(s);
+    return fd;
+}
+
+int vm_native_export_dir_fd(uk_vm_t *vm, uint64_t export_id)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    if (!s)
+        return -EBADF;
+    uk_mutex_lock(&s->lock);
+    if (s->state != ATTACHED) {
+        uk_mutex_unlock(&s->lock);
+        return -ESHUTDOWN;
+    }
+    ++s->active;
+    uk_mutex_unlock(&s->lock);
+    int fd = -ENOENT;
+    for (uint32_t i = 0; i < s->file.export_count; ++i) {
+        if (s->exports[i].id == export_id && s->exports[i].host_path) {
+            fd = open(s->exports[i].host_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd < 0)
+                fd = -errno;
+            break;
+        }
+    }
+    leave_callback(s);
+    return fd;
+}
 #endif
 
 int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_boot_info *boot,
@@ -194,6 +252,8 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
     s->table.file = file ? &s->file : NULL;
     vm->syscalls = s;
     bool native = false;
+    uint64_t rootfs_id = 0;
+    int rootfs_ro = 0;
     if (file) {
         s->exports = calloc(file->export_count, sizeof(*s->exports));
         if (!s->exports)
@@ -204,6 +264,12 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
                 (item.read_only & ~UK_FILE_EXPORT_MASK))
                 goto bad_exports;
             native |= !!(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC);
+            if (item.read_only & UK_FILE_EXPORT_ROOTFS) {
+                if (rootfs_id || !(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC))
+                    goto bad_exports;
+                rootfs_id = item.id;
+                rootfs_ro = !!(item.read_only & UK_FILE_EXPORT_READ_ONLY);
+            }
             for (uint32_t j = 0; j < i; ++j)
                 if (s->exports[j].id == item.id)
                     goto bad_exports;
@@ -243,10 +309,21 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
 #ifdef __linux__
         if (uk_host_native_provider(&s->table)) {
             rc = vm_native_mount(vm);
-            if (!rc)
-                return 0;
-            uk_set_err(err, cap, "cannot enable native mount execution (%d)", (int)rc);
-            return -1;
+            if (rc) {
+                uk_set_err(err, cap, "cannot enable native mount execution (%d)", (int)rc);
+                return -1;
+            }
+            int native_only = !!(vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY) || rootfs_id != 0;
+            if (rootfs_id) {
+                rc = vm_native_set_rootfs(vm, rootfs_id, rootfs_ro, native_only);
+                if (rc) {
+                    uk_set_err(err, cap, "cannot register native rootfs (%d)", (int)rc);
+                    return -1;
+                }
+            }
+            if (native_only)
+                boot->flags |= UK_BOOT_FLAG_NATIVE_ONLY;
+            return 0;
         }
 #endif
         uk_set_err(err, cap, "native execution requires the Linux host file provider");
@@ -659,6 +736,22 @@ static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_s
             return -22;
         *fn = ops->access;
         break;
+    case UK_HOST_FILE_OP_LINK:
+        if (!path || !t->path_len || call->len || flags ||
+            t[1].target_kind != UK_HOST_FILE_TARGET_PATH || !t[1].path_len)
+            return -22;
+        *fn = ops->link;
+        break;
+    case UK_HOST_FILE_OP_STATFS:
+        if (path || flags || call->len != sizeof(struct uk_file_statfs))
+            return -22;
+        *fn = ops->statfs;
+        break;
+    case UK_HOST_FILE_OP_UTIMENS:
+        if ((flags & ~UK_FILE_NOFOLLOW) || call->len != sizeof(struct uk_file_utimens))
+            return -22;
+        *fn = ops->utimens;
+        break;
     default:
         return -95;
     }
@@ -689,17 +782,30 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
     uk_syscall_fn fn;
     const struct uk_host_file_target empty = {0};
     char path[2][UK_FILE_MAX_PATH + 1];
+    struct uk_file_utimens utimes_snap;
     if (wire.action == UK_FILE_SUBMIT) {
         int io = wire.op == UK_HOST_FILE_OP_READ || wire.op == UK_HOST_FILE_OP_WRITE ||
                  wire.op == UK_HOST_FILE_OP_READDIR;
+        int utimens = wire.op == UK_HOST_FILE_OP_UTIMENS;
         if (!wire.request_id || wire.len > (io ? UK_FILE_MAX_IO : UK_FILE_MAX_INLINE))
             return -22;
-        if (wire.op >= UK_HOST_FILE_OP_RING || !wire.op)
+        if (!wire.op || wire.op == UK_HOST_FILE_OP_RING || wire.op == UK_HOST_FILE_OP_CANCEL ||
+            wire.op > UK_HOST_FILE_OP_UTIMENS)
             return -95;
-        bool pair = wire.op == UK_HOST_FILE_OP_RENAME || wire.op == UK_HOST_FILE_OP_SYMLINK;
-        if ((wire.data_gpa && !io) ||
+        bool pair = wire.op == UK_HOST_FILE_OP_RENAME || wire.op == UK_HOST_FILE_OP_SYMLINK ||
+                    wire.op == UK_HOST_FILE_OP_LINK;
+        if ((wire.data_gpa && !io && !utimens) ||
             (!pair && memcmp(&wire.target[1], &empty, sizeof(empty))))
             return -22;
+        if (utimens) {
+            if (!wire.data_gpa || wire.len != sizeof(utimes_snap) ||
+                !validate_rw_range(arena, wire.data_gpa, sizeof(utimes_snap)) ||
+                overlap(wire.data_gpa, sizeof(utimes_snap), p, sizeof(wire)) ||
+                overlap(wire.data_gpa, sizeof(utimes_snap), outer, sizeof(*yield)))
+                return -14;
+            memcpy(&utimes_snap, arena->base + wire.data_gpa, sizeof(utimes_snap));
+            call.input = &utimes_snap;
+        }
         call.op = wire.op;
         call.args.file.offset = wire.offset;
         call.args.file.flags = wire.flags;

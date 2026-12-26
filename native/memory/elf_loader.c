@@ -622,29 +622,47 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
         cursor = align_up(cursor + clen, 64ULL);
     }
 
+    int native_only = (cfg->flags & UK_CFG_FLAG_NATIVE_ONLY) != 0;
     uint64_t initrd_gpa = 0;
     uint64_t initrd_size = 0;
+    uint64_t boot_spec_gpa = 0;
+    uint64_t boot_spec_size = 0;
     const uint8_t *initrd_src = NULL;
-    if (cfg->initrd_bytes && cfg->initrd_len > 0) {
-        initrd_src = cfg->initrd_bytes;
-        initrd_size = cfg->initrd_len;
-    } else if (cfg->initrd_path && cfg->initrd_path[0] != '\0') {
-        initrd_file_buf = read_entire_file_utf8(cfg->initrd_path, &initrd_file_size, err, err_cap);
-        if (!initrd_file_buf)
-            goto cleanup;
-        initrd_src = initrd_file_buf;
-        initrd_size = initrd_file_size;
-    }
-    if (initrd_src && initrd_size > 0) {
-        cursor = align_up(cursor, 4096ULL);
-        if (cursor > arena->size || initrd_size > arena->size - cursor) {
-            uk_set_err(err, err_cap, "arena too small for initrd (%llu bytes)",
-                       (unsigned long long)initrd_size);
-            goto cleanup;
+    if (native_only) {
+        if (cfg->initrd_bytes && cfg->initrd_len > 0) {
+            cursor = align_up(cursor, 64ULL);
+            if (cursor > arena->size || cfg->initrd_len > arena->size - cursor) {
+                uk_set_err(err, err_cap, "arena too small for boot_spec (%llu bytes)",
+                           (unsigned long long)cfg->initrd_len);
+                goto cleanup;
+            }
+            boot_spec_gpa = cursor;
+            boot_spec_size = cfg->initrd_len;
+            memcpy(arena->base + boot_spec_gpa, cfg->initrd_bytes, (size_t)boot_spec_size);
+            cursor = align_up(cursor + boot_spec_size, 4096ULL);
         }
-        initrd_gpa = cursor;
-        memcpy(arena->base + initrd_gpa, initrd_src, (size_t)initrd_size);
-        cursor = align_up(cursor + initrd_size, 4096ULL);
+    } else {
+        if (cfg->initrd_bytes && cfg->initrd_len > 0) {
+            initrd_src = cfg->initrd_bytes;
+            initrd_size = cfg->initrd_len;
+        } else if (cfg->initrd_path && cfg->initrd_path[0] != '\0') {
+            initrd_file_buf = read_entire_file_utf8(cfg->initrd_path, &initrd_file_size, err, err_cap);
+            if (!initrd_file_buf)
+                goto cleanup;
+            initrd_src = initrd_file_buf;
+            initrd_size = initrd_file_size;
+        }
+        if (initrd_src && initrd_size > 0) {
+            cursor = align_up(cursor, 4096ULL);
+            if (cursor > arena->size || initrd_size > arena->size - cursor) {
+                uk_set_err(err, err_cap, "arena too small for initrd (%llu bytes)",
+                           (unsigned long long)initrd_size);
+                goto cleanup;
+            }
+            initrd_gpa = cursor;
+            memcpy(arena->base + initrd_gpa, initrd_src, (size_t)initrd_size);
+            cursor = align_up(cursor + initrd_size, 4096ULL);
+        }
     }
 
     /* uk_boot_info */
@@ -675,6 +693,8 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     bi->runtime_abi_version = UK_RUNTIME_ABI_VERSION;
     bi->struct_size         = sizeof(*bi);
     bi->nr_cpus             = cfg->nr_cpus ? cfg->nr_cpus : 1U;
+    if (native_only)
+        bi->flags |= UK_BOOT_FLAG_NATIVE_ONLY;
 #ifdef UK_IOS
     if ((img_info.flags & UK_IMG_FLAG_PAGE_REPORTING) &&
         !(cfg->flags & UK_CFG_FLAG_NO_PAGE_REPORTING)) {
@@ -692,6 +712,8 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     bi->host_vcpu           = (uint64_t)(uintptr_t)cpu0;
     bi->host_page_size      = page;
     bi->yield_entry         = (uint64_t)(uintptr_t)&uk_arch_yield;
+    bi->boot_spec_gpa       = boot_spec_gpa;
+    bi->boot_spec_size      = boot_spec_size;
 
     out->arena             = arena;
     out->entry_va          = (uint64_t)(uintptr_t)arena->base + entry;

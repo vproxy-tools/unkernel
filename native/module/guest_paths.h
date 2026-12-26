@@ -49,6 +49,7 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 #endif
 	case __NR_chdir:
 	case __NR_truncate:
+	case __NR_umount2:
 		first = 0;
 		break;
 	case __NR_newfstatat:
@@ -208,6 +209,57 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 		fput(dir2);
 	*result = err ? err : resp.result;
 	return true;
+}
+
+static long guest_mount(struct binding *b, struct ukn_slot *slot,
+			const unsigned long *args)
+{
+	struct ukn_mount_hdr *hdr = (struct ukn_mount_hdr *)slot->data;
+	struct ukn_response resp;
+	u32 off = sizeof(*hdr);
+	int err;
+
+	BUILD_BUG_ON(sizeof(*hdr) != 32);
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->flags = args[3];
+	if (args[0]) {
+		err = copy_bounded_path((char *)slot->data + off,
+					min_t(size_t, PATH_MAX, UKN_DATA_SIZE - off), args[0]);
+		if (err < 0)
+			return err;
+		hdr->src_len = err;
+		off += err;
+	}
+	if (args[1]) {
+		err = copy_bounded_path((char *)slot->data + off,
+					min_t(size_t, PATH_MAX, UKN_DATA_SIZE - off), args[1]);
+		if (err < 0)
+			return err;
+		hdr->tgt_len = err;
+		off += err;
+	}
+	if (args[2]) {
+		err = copy_bounded_path((char *)slot->data + off,
+					min_t(size_t, 256, UKN_DATA_SIZE - off), args[2]);
+		if (err < 0)
+			return err;
+		hdr->type_len = err;
+		off += err;
+	}
+	if (args[4]) {
+		err = copy_bounded_path((char *)slot->data + off,
+					min_t(size_t, PAGE_SIZE, UKN_DATA_SIZE - off), args[4]);
+		if (err < 0)
+			return err;
+		hdr->data_len = err;
+		off += err;
+	}
+	err = exchange_pull(b, UKN_SYSCALL, __NR_mount, 0, off, &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.len || resp.result > 0)
+		return -EPROTO;
+	return resp.result;
 }
 
 #endif

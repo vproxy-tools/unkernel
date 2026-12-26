@@ -33,6 +33,9 @@ case ${1:-} in
         cc -static -O2 -Wall -Wextra -Werror -pthread -Iinclude "$here/exchange-session.c" -o "$out/exchange-session"
         cc -static -O2 -Wall -Wextra -Werror -Iinclude "$here/ukn-relay-r2.c" -o "$out/ukn-relay-r2"
         cc -O2 -Wall -Wextra -Werror -pthread "$here/pressure.c" -o "$out/pressure"
+        for helper in nest-workload eventfd-term high-threads nested-nonroot-check; do
+            cc -O2 -Wall -Wextra -Werror -pthread -Iinclude "$here/$helper.c" -o "$out/$helper"
+        done
         cc -O2 -Wall -Wextra -Werror -pthread "$here/signal-exec.c" -o "$out/signal-exec"
         "${ZIG:-zig}" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread \
             "$here/signal-exec.c" -o "$out/signal-exec-emu"

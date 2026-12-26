@@ -341,24 +341,27 @@ build_native() {
 		*) echo "unsupported KW_NATIVE=$arch" >&2; return 1 ;;
 	esac
 	local zig_flags=() frags=(kw_defconfig) out_elf="vmlinux.elf"
-	if [ "$variant" = smp ]; then
-		out="$build/native-smp"
-		zig_flags=(-Dkwemu-atomics=true)
-		frags+=(kw_smp.config)
-		out_elf="vmlinux-smp.elf"
-	fi
+	case "$variant" in
+		up) ;;
+		smp)
+			out="$build/native-smp"
+			zig_flags=(-Dkwemu-atomics=true)
+			frags+=(kw_smp.config)
+			out_elf="vmlinux-smp.elf"
+			;;
+		*) echo "unsupported native variant=$variant" >&2; return 1 ;;
+	esac
 	if [[ "$root" == /mnt/[a-z]/* ]]; then
 		local cache="${XDG_CACHE_HOME:-$HOME/.cache}/unkernel"
 		ksrc="${KSRC:-$cache/src/linux-wasm-kernel}"
-		if [ "$variant" = smp ]; then
-			out="${KW_BUILD:-$cache/build}/native-smp"
-		else
-			out="${KW_BUILD:-$cache/build}/native"
-		fi
+		case "$variant" in
+			up) out="${KW_BUILD:-$cache/build}/native" ;;
+			smp) out="${KW_BUILD:-$cache/build}/native-smp" ;;
+		esac
 	fi
-	need_zig
 	prepare_kernel_tree
 	mkdir -p "$out" "$dest"
+	need_zig
 	(cd "$root" && "$zig" build kwemu-native -Dkw-native="$arch" "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE="$arch"
 		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
@@ -386,7 +389,7 @@ build_native() {
 	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
-	if [ "$variant" != smp ]; then
+	if [ "$variant" = up ]; then
 		KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
 			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"

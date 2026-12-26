@@ -21,7 +21,6 @@ static bool notrace native_process_direct(struct binding *b, unsigned int nr, st
 	case __NR_getpgrp:
 #endif
 	case __NR_setpgid:
-	case __NR_setsid:
 	case __NR_wait4:
 		return true;
 	case __NR_getpgid:

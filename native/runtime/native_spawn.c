@@ -4,6 +4,7 @@
 #include "internal.h"
 #include "uk_native.h"
 #include "uk_pid1_bin.h"
+#include "uk_kwbox_bin.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -85,6 +86,7 @@ struct launch_job {
     struct launch_job *next;
     struct ukn_exec exec;
     char *strings;
+    uint32_t memfd_handle;
 };
 
 struct launch_record {
@@ -132,11 +134,16 @@ static uint32_t read_host_pid_max(void)
     if (n <= 0)
         return 32768U;
     buf[n] = '\0';
-    unsigned long val = strtoul(buf, NULL, 10);
+    unsigned long val = 0;
+    for (ssize_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
+        val = val * 10UL + (unsigned long)(buf[i] - '0');
+        if (val > 4194304UL) {
+            val = 4194304UL;
+            break;
+        }
+    }
     if (val < 32768UL)
         val = 32768UL;
-    if (val > 4194304UL)
-        val = 4194304UL;
     return (uint32_t)val;
 }
 
@@ -1045,7 +1052,7 @@ static void *launch_jobs(void *arg)
             n->records[job->exec.slot].job = NULL;
         pthread_mutex_unlock(&n->lock);
         if (job->exec.kind == UKN_EXEC_RESOLVE) {
-            int fd = job->exec.token ? vm_native_exec_fd(vm, job->exec.token)
+            int fd = job->exec.token ? vm_native_resolve_fd(vm, job->exec.token)
                                      : -(int)job->exec.replace.nr;
             struct ukn_provide_exec prov = {
                 .task = job->exec.replace.task,
@@ -1073,11 +1080,19 @@ static void *launch_jobs(void *arg)
             event.arch = job->exec.replace.arch;
             event.nr = job->exec.replace.nr;
         }
-        int fd = vm_native_exec_fd(vm, job->exec.token);
-        int rc = fd;
-        if (fd >= 0) {
-            rc = replacing ? stage_exec(n, job, fd) : start_child_flat(n, fd, job);
-            close(fd);
+        int fd = -1, rc;
+        if (!replacing && job->exec.token == UKN_TOKEN_KWBOX && !job->memfd_handle) {
+            rc = start_child_flat(n, UKN_LAUNCH_KWBOX, job);
+        } else if (job->memfd_handle) {
+            int h = (int)job->memfd_handle;
+            rc = replacing ? stage_exec(n, job, h) : start_child_flat(n, h, job);
+        } else {
+            fd = vm_native_exec_fd(vm, job->exec.token);
+            rc = fd;
+            if (fd >= 0) {
+                rc = replacing ? stage_exec(n, job, fd) : start_child_flat(n, fd, job);
+                close(fd);
+            }
         }
         free(job);
         if (rc || replacing) {
@@ -1094,7 +1109,8 @@ static void *launch_jobs(void *arg)
     return NULL;
 }
 
-static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uint64_t size)
+static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa,
+                       uint64_t size, uint64_t image_len)
 {
     struct ukn_exec e;
     if (size != sizeof(e))
@@ -1107,7 +1123,7 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uin
     if (e.kind != UKN_EXEC_LAUNCH && !replacing && !resolving)
         return -EINVAL;
     if (resolving) {
-        if (!e.generation || e.slot >= n->config.task_limit ||
+        if (image_len || !e.generation || e.slot >= n->config.task_limit ||
             !e.replace.task || !e.replace.id || e.argc || e.envc || e.bytes)
             return -EINVAL;
         struct launch_job *job = calloc(1, sizeof(*job));
@@ -1144,23 +1160,79 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uin
         return -EINVAL;
     if (!validate_rw_range(arena, e.strings_gpa, e.bytes))
         return -EFAULT;
+    uint32_t memfd_handle = 0;
+    if (image_len) {
+        if (image_len > UKN_MEMFD_MAX_SIZE)
+            return -E2BIG;
+        uint64_t n_pages = (image_len + UKN_PAGE_SIZE - 1) / UKN_PAGE_SIZE;
+        uint64_t list_bytes = n_pages * sizeof(uint64_t);
+        if (!validate_rw_range(arena, e.token, list_bytes))
+            return -EFAULT;
+        uint8_t *img_buf = malloc((size_t)image_len);
+        if (!img_buf)
+            return -ENOMEM;
+        const uint64_t *gpas = (const uint64_t *)(arena->base + e.token);
+        uint64_t off = 0;
+        for (uint64_t i = 0; i < n_pages; i++) {
+            uint64_t pg = gpas[i];
+            uint64_t step = image_len - off;
+            if (step > UKN_PAGE_SIZE)
+                step = UKN_PAGE_SIZE;
+            if (!validate_rw_range(arena, pg, step)) {
+                free(img_buf);
+                return -EFAULT;
+            }
+            memcpy(img_buf + off, arena->base + pg, (size_t)step);
+            off += step;
+        }
+        struct ukn_stage_memfd sm = {
+            .addr = (uintptr_t)img_buf,
+            .len = (uint32_t)image_len,
+            .flags = 0,
+            .handle = 0,
+            .reserved = 0,
+        };
+        int mrc;
+        do {
+            mrc = ioctl(n->fd, UKN_STAGE_MEMFD, &sm);
+        } while (mrc < 0 && errno == EINTR);
+        int merr = mrc < 0 ? errno : 0;
+        free(img_buf);
+        if (mrc < 0)
+            return -merr;
+        memfd_handle = sm.handle;
+    }
     struct launch_job *job = calloc(1, sizeof(*job) + e.bytes);
-    if (!job)
+    if (!job) {
+        if (memfd_handle) {
+            struct ukn_stage_memfd drop = { .flags = UKN_MEMFD_F_DROP, .handle = memfd_handle };
+            (void)ioctl(n->fd, UKN_STAGE_MEMFD, &drop);
+        }
         return -ENOMEM;
+    }
     job->exec = e;
     job->strings = (char *)(job + 1);
+    job->memfd_handle = memfd_handle;
     memcpy(job->strings, arena->base + e.strings_gpa, e.bytes);
 
     pthread_mutex_lock(&n->lock);
     int rerr = ensure_records_locked(n, e.slot);
     if (rerr) {
         pthread_mutex_unlock(&n->lock);
+        if (memfd_handle) {
+            struct ukn_stage_memfd drop = { .flags = UKN_MEMFD_F_DROP, .handle = memfd_handle };
+            (void)ioctl(n->fd, UKN_STAGE_MEMFD, &drop);
+        }
         free(job);
         return rerr;
     }
     struct launch_record *record = &n->records[e.slot];
     if (record->job || uk_a_load_i32(&n->stopping)) {
         pthread_mutex_unlock(&n->lock);
+        if (memfd_handle) {
+            struct ukn_stage_memfd drop = { .flags = UKN_MEMFD_F_DROP, .handle = memfd_handle };
+            (void)ioctl(n->fd, UKN_STAGE_MEMFD, &drop);
+        }
         free(job);
         return -EBUSY;
     }
@@ -1223,11 +1295,8 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
         };
         return ioctl(n->fd, UKN_SIGNAL, &signal) ? -errno : 0;
     }
-    if (req->kind == UK_YIELD_NATIVE_EXEC) {
-        if (req->basic.a2)
-            return -EINVAL;
-        return submit_exec(n, arena, gpa, req->basic.a1);
-    }
+    if (req->kind == UK_YIELD_NATIVE_EXEC)
+        return submit_exec(n, arena, gpa, req->basic.a1, req->basic.a2);
     if (req->kind == UK_YIELD_NATIVE_RECV) {
         if (!validate_rw_range(arena, gpa, sizeof(struct ukn_request)))
             return -EFAULT;
@@ -1396,6 +1465,31 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
         }
         return rc < 0 ? -errno : 0;
     }
+    if (req->kind == UK_YIELD_NATIVE_STAGE_MMAP) {
+        struct uk_native_mmap_arg arg;
+        if (req->basic.a1 || req->basic.a2 ||
+            !validate_rw_range(arena, gpa, sizeof(arg)))
+            return -EFAULT;
+        memcpy(&arg, arena->base + gpa, sizeof(arg));
+        int fd = vm_native_mmap_fd(vm, arg.token, !(arg.flags & UKN_MMAP_F_NOEXEC));
+        if (fd < 0)
+            return fd;
+        struct ukn_stage_mmap sm = {
+            .task = arg.task,
+            .id = arg.id,
+            .slot = arg.slot,
+            .generation = arg.generation,
+            .fd = fd,
+            .flags = arg.flags,
+        };
+        int rc;
+        do {
+            rc = ioctl(n->fd, UKN_STAGE_MMAP, &sm);
+        } while (rc < 0 && errno == EINTR);
+        int err = rc < 0 ? -errno : 0;
+        close(fd);
+        return err;
+    }
     struct ukn_response response;
     if (!validate_rw_range(arena, gpa, sizeof(response)))
         return -EFAULT;
@@ -1513,6 +1607,17 @@ static int open_session(uk_vm_t *vm)
         return -error;
     }
 
+    struct ukn_pid1_image kw = {
+        .addr = (uintptr_t)uk_kwbox_elf,
+        .len = (uint32_t)uk_kwbox_elf_len,
+        .reserved = 0,
+    };
+    if (ioctl(fd, UKN_SET_KWBOX_IMAGE, &kw) < 0) {
+        error = errno;
+        close(fd);
+        return -error;
+    }
+
     struct uk_native *n = calloc(1, sizeof(*n));
     if (!n) {
         close(fd);
@@ -1589,4 +1694,26 @@ int vm_native_mount(uk_vm_t *vm)
     if (!(vm->image_flags & UK_IMG_FLAG_NATIVE))
         return -EOPNOTSUPP;
     return open_session(vm);
+}
+
+int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only, int native_only)
+{
+    struct uk_native *n = vm->native;
+    if (!n)
+        return -ENODEV;
+    int fd = vm_native_export_dir_fd(vm, export_id);
+    if (fd < 0)
+        return fd;
+    struct ukn_rootfs r = {
+        .dir_fd = fd,
+        .flags = (native_only ? UKN_ROOTFS_F_NATIVE_ONLY : 0U) |
+                 (read_only ? UKN_ROOTFS_F_RDONLY : 0U),
+    };
+    int rc;
+    do {
+        rc = ioctl(n->fd, UKN_SET_ROOTFS, &r);
+    } while (rc < 0 && errno == EINTR);
+    int err = rc < 0 ? -errno : 0;
+    close(fd);
+    return err;
 }

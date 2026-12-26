@@ -12,6 +12,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs_context.h>
+#include <linux/fs_struct.h>
 #include <linux/ftrace.h>
 #include <linux/futex.h>
 #include <linux/hashtable.h>
@@ -46,10 +47,18 @@
 #include <linux/xarray.h>
 #include <uapi/linux/close_range.h>
 #include <uapi/linux/eventpoll.h>
+#include <uapi/linux/fs.h>
+#include <uapi/linux/memfd.h>
 #include <uapi/linux/openat2.h>
+#include <uapi/linux/route.h>
 #include <uapi/linux/sched.h>
 #include <uapi/linux/sockios.h>
+#include <uapi/linux/vm_sockets.h>
 #include <asm/stat.h>
+
+#ifndef EXT4_IOC_RESIZE_FS
+#define EXT4_IOC_RESIZE_FS _IOW('f', 16, __u64)
+#endif
 #include <asm/syscall.h>
 #include <asm/termios.h>
 #include <trace/events/sched.h>
@@ -149,8 +158,10 @@ struct binding {
 	struct message_progress messages;
 	struct staged_exec *stage;
 	struct file *resolved_exec;
+	struct file *staged_mmap;
 	u32 exec_total, exec_sent;
 	bool image_matched, emu_waiter, retiring, stopping, activated, is_takeover;
+	bool in_host_exec;
 	s8 ring_slot;
 	u32 poll_ns;
 	pid_t reap_outer_pid;
@@ -223,7 +234,10 @@ struct ukn_root {
 	struct pid *owner_tgid;
 	struct pid_namespace *owner_ns;
 	struct file *owner_pidns_file;
+	struct path owner_root;
+	bool has_owner_root;
 	struct file *pid1_image;
+	struct file *kwbox_image;
 	spinlock_t spawn_lock;
 	struct list_head spawn_queue;
 	struct list_head reap_queue;
@@ -259,6 +273,10 @@ static void free_root(struct kref *refs)
 		put_pid(r->pending_anchor_tgid);
 	if (r->pid1_image)
 		fput(r->pid1_image);
+	if (r->kwbox_image)
+		fput(r->kwbox_image);
+	if (r->has_owner_root)
+		path_put(&r->owner_root);
 	if (r->owner_pidns_file)
 		fput(r->owner_pidns_file);
 	if (r->owner_tgid)
@@ -289,6 +307,8 @@ static struct ukn_root *alloc_root(u32 limit)
 	r->owner_tgid = get_pid(task_tgid(current));
 	r->owner_ns = ns_of_pid(r->owner_tgid);
 	r->owner_pidns_file = own_ns;
+	get_fs_root(current->fs, &r->owner_root);
+	r->has_owner_root = true;
 	spin_lock_init(&r->spawn_lock);
 	INIT_LIST_HEAD(&r->spawn_queue);
 	INIT_LIST_HEAD(&r->reap_queue);
@@ -323,6 +343,8 @@ struct session {
 	struct ukn_root *root;
 	struct list_head root_link;
 	bool is_root;
+	struct path rootfs_path;
+	bool has_rootfs, native_only, rootfs_ro;
 	u32 task_limit, queue_limit;
 	atomic64_t private_bytes, peak_private_bytes;
 	union private_frame *cache[8];
@@ -333,6 +355,7 @@ struct session {
 	struct xarray pidns_table;
 	u32 pidns_count;
 	struct xarray bound;
+	struct xarray staged_memfds;
 	struct list_head members;
 	u32 member_count;
 	bool stopped, paused;
@@ -404,6 +427,7 @@ COUNTER(runtime_closes);
 COUNTER(guest_installs);
 COUNTER(guest_closes);
 COUNTER(guest_maps);
+COUNTER(host_backed_mmaps);
 COUNTER(guest_faults);
 COUNTER(guest_drops);
 COUNTER(active_maps);
@@ -568,6 +592,16 @@ static void free_session(struct kref *refs)
 	}
 	xa_destroy(&s->pidns_table);
 	xa_destroy(&s->bound);
+	{
+		struct file *mf;
+		unsigned long midx;
+
+		xa_for_each(&s->staged_memfds, midx, mf)
+			fput(mf);
+		xa_destroy(&s->staged_memfds);
+	}
+	if (s->has_rootfs)
+		path_put(&s->rootfs_path);
 	put_pid(s->owner);
 	if (s->ring_kaddr || s->irq_kaddr) {
 		queue_work(ring_wq, &s->ring_free_work);
@@ -803,6 +837,10 @@ static void unbind(struct binding *b, int status, bool group_exit)
 	if (b->resolved_exec) {
 		fput(b->resolved_exec);
 		b->resolved_exec = NULL;
+	}
+	if (b->staged_mmap) {
+		fput(b->staged_mmap);
+		b->staged_mmap = NULL;
 	}
 	ukn_unpin_image(&b->image);
 	put_runtime(b->runtime, true);
@@ -1343,7 +1381,8 @@ static bool can_install(u32 nr)
 {
 	return is_open_call(nr) || is_dup_call(nr) || nr == __NR_fcntl ||
 	       nr == __NR_socket || is_accept_call(nr) || is_epoll_create(nr) ||
-	       is_eventfd_call(nr) || nr == __NR_ioctl;
+	       is_eventfd_call(nr) || nr == __NR_pidfd_open ||
+	       nr == __NR_memfd_create || nr == __NR_ioctl;
 }
 
 static bool exec_call(u32 nr)
@@ -1454,7 +1493,8 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
 		       resp->result <= 0 && (resp->result || pushed);
 	if (req->type == UKN_SYSCALL && req->nr == __NR_mmap)
-		return resp->action == UKN_RETURN && !resp->len && resp->arg <= 1 &&
+		return resp->action == UKN_RETURN && !resp->len &&
+		       !(resp->arg & ~(UKN_MMAP_F_NOEXEC | UKN_MMAP_F_HOST_BACKED)) &&
 		       (resp->result < 0 || (!req->result && resp->result > 0));
 	if (req->type == UKN_HOST_RESULT)
 		return resp->action == UKN_RETURN && !resp->len &&
@@ -1867,10 +1907,14 @@ static __poll_t poll_session(struct file *file, poll_table *wait)
 
 static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg);
 static int provide_exec(struct session *s, const struct ukn_provide_exec __user *arg);
+static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *uarg);
+static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg);
 static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
 static int ring_wait_vcpu(struct session *s, struct ukn_ring_wait __user *uarg);
 static int ring_commit_slot(struct session *s, u32 slot_idx);
 static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user *uarg);
+static int set_kwbox_image(struct session *s, const struct ukn_pid1_image __user *uarg);
+static int stage_memfd_ioctl(struct session *s, struct ukn_stage_memfd __user *uarg);
 static int launch_native(struct session *s, const struct ukn_launch_native __user *uarg);
 static int spawn_next(struct session *s, struct ukn_spawn_task __user *uarg);
 static long spawn_anchor(struct session *s, struct ukn_spawn_task __user *uarg);
@@ -1952,6 +1996,10 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 	case UKN_SET_PID1_IMAGE:
 		return set_pid1_image(s, (const struct ukn_pid1_image __user *)arg);
+	case UKN_SET_KWBOX_IMAGE:
+		return set_kwbox_image(s, (const struct ukn_pid1_image __user *)arg);
+	case UKN_STAGE_MEMFD:
+		return stage_memfd_ioctl(s, (struct ukn_stage_memfd __user *)arg);
 	case UKN_LAUNCH_NATIVE:
 		return launch_native(s, (const struct ukn_launch_native __user *)arg);
 	case UKN_SPAWN_NEXT:
@@ -1970,6 +2018,10 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return stage_exec(s, (const struct ukn_stage_exec __user *)arg);
 	case UKN_PROVIDE_EXEC:
 		return provide_exec(s, (const struct ukn_provide_exec __user *)arg);
+	case UKN_SET_ROOTFS:
+		return set_rootfs_ioctl(s, (const struct ukn_rootfs __user *)arg);
+	case UKN_STAGE_MMAP:
+		return stage_mmap_ioctl(s, (const struct ukn_stage_mmap __user *)arg);
 	case UKN_SLOT_STATE:
 		if (get_user(slot, (u32 __user *)arg))
 			return -EFAULT;
@@ -2046,6 +2098,7 @@ static struct file *alloc_session_file(const struct ukn_config *cfg,
 	INIT_WORK(&s->ring_free_work, ring_free_work_fn);
 	xa_init(&s->pidns_table);
 	xa_init(&s->bound);
+	xa_init_flags(&s->staged_memfds, XA_FLAGS_ALLOC);
 	INIT_LIST_HEAD(&s->members);
 	INIT_LIST_HEAD(&s->control);
 	INIT_LIST_HEAD(&s->ordinary);
@@ -2111,6 +2164,7 @@ static const struct proc_ops control_ops = {
  */
 typedef long (*native_wrapper)(const struct pt_regs *);
 static native_wrapper host_setns __ro_after_init;
+static native_wrapper host_setsid __ro_after_init;
 
 #ifdef CONFIG_HAVE_STATIC_CALL_INLINE
 DEFINE_STATIC_CALL_NULL(ukn_kernel_clone, kernel_clone);
@@ -2543,15 +2597,19 @@ static unsigned int stream_output_size(unsigned int nr, const unsigned long *arg
 		case TIOCGWINSZ:
 			return sizeof(struct winsize);
 		case TIOCGPTN:
-			return sizeof(int);
+		case TIOCGPGRP:
 		case FIONREAD:
 			return sizeof(int);
+		case IOCTL_VM_SOCKETS_GET_LOCAL_CID:
+			return sizeof(u32);
+		case BLKGETSIZE64:
+			return sizeof(u64);
 		}
 	}
 	return 0;
 }
 
-static unsigned int termios_set_size(u32 cmd)
+static unsigned int ioctl_input_size(u32 cmd)
 {
 	switch (cmd) {
 	case TCSETS:
@@ -2562,6 +2620,13 @@ static unsigned int termios_set_size(u32 cmd)
 	case TCSETSW2:
 	case TCSETSF2:
 		return sizeof(struct termios2);
+	case TIOCSWINSZ:
+		return sizeof(struct winsize);
+	case TIOCSPTLCK:
+	case TIOCSPGRP:
+		return sizeof(int);
+	case EXT4_IOC_RESIZE_FS:
+		return sizeof(u64);
 	default:
 		return 0;
 	}
@@ -2789,8 +2854,8 @@ static u32 prepare_resident_io(struct ukn_slot *slot, const unsigned long *args,
 #include "guest_mmap.h"
 #include "guest_ukn.h"
 
-static long guest_termios_set(struct binding *b, struct ukn_slot *slot,
-			      const unsigned long *args, unsigned int len)
+static long guest_ioctl_in(struct binding *b, struct ukn_slot *slot,
+			   const unsigned long *args, unsigned int len)
 {
 	struct ukn_response resp;
 	int err;
@@ -2805,20 +2870,74 @@ static long guest_termios_set(struct binding *b, struct ukn_slot *slot,
 	return resp.result;
 }
 
-static long guest_pty_lock(struct binding *b, struct ukn_slot *slot,
-			   const unsigned long *args)
+static long guest_sethostname(struct binding *b, struct ukn_slot *slot,
+			      const unsigned long *args)
 {
 	struct ukn_response resp;
+	long len = (long)args[1];
 	int err;
 
-	if (copy_from_user(slot->data, (void __user *)args[2], sizeof(int)))
+	if (len < 0 || len > __NEW_UTS_LEN)
+		return -EINVAL;
+	if (len && copy_from_user(slot->data, (const void __user *)args[0], len))
 		return -EFAULT;
-	err = exchange_pull(b, UKN_SYSCALL, __NR_ioctl, 0, sizeof(int), &resp);
+	err = exchange_pull(b, UKN_SYSCALL, __NR_sethostname, 0, (u32)len, &resp);
 	if (err)
 		return err;
 	if (resp.action != UKN_RETURN || resp.len || resp.result > 0)
 		return -EPROTO;
 	return resp.result;
+}
+
+static long guest_groups(struct binding *b, struct ukn_slot *slot,
+			 unsigned int nr, const unsigned long *args)
+{
+	struct ukn_response resp;
+	int size = (int)args[0];
+	u32 bytes;
+	int err;
+
+	if (size < 0 || (u32)size > UKN_DATA_SIZE / sizeof(u32))
+		return -EINVAL;
+	bytes = (u32)size * sizeof(u32);
+	if (nr == __NR_setgroups) {
+		if (bytes && copy_from_user(slot->data, (const void __user *)args[1], bytes))
+			return -EFAULT;
+		err = exchange_pull(b, UKN_SYSCALL, nr, 0, bytes, &resp);
+		if (err)
+			return err;
+		if (resp.action != UKN_RETURN || resp.len || resp.result > 0)
+			return -EPROTO;
+		return resp.result;
+	}
+	err = exchange_pull(b, UKN_SYSCALL, nr, 0, 0, &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN)
+		return -EPROTO;
+	if (resp.result <= 0 || !size)
+		return resp.len ? -EPROTO : resp.result;
+	if (resp.result > size || resp.arg != 1 || resp.len != (u32)resp.result * sizeof(u32))
+		return -EPROTO;
+	if (copy_to_user((void __user *)args[1], slot->data, resp.len))
+		return -EFAULT;
+	return resp.result;
+}
+
+static long guest_setsid(struct binding *b)
+{
+	struct pt_regs regs = { };
+	struct ukn_response resp;
+	long ret;
+	int err;
+
+	WRITE_ONCE(b->in_host_exec, true);
+	ret = host_setsid(&regs);
+	WRITE_ONCE(b->in_host_exec, false);
+	if (ret < 0)
+		return ret;
+	err = exchange_pull(b, UKN_SYSCALL, __NR_setsid, 0, 0, &resp);
+	return err == -ESHUTDOWN ? err : ret;
 }
 
 static long guest_rlimit(struct binding *b, struct ukn_slot *slot,
@@ -2903,12 +3022,37 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		return runtime_open(b, slot, nr, args);
 	if (guest_path_call(b, slot, nr, args, &result))
 		return result;
-	if (nr == __NR_ioctl && (u32)args[1] == TIOCSPTLCK)
-		return guest_pty_lock(b, slot, args);
+	if (nr == __NR_mount)
+		return guest_mount(b, slot, args);
+	if (nr == __NR_memfd_create) {
+		struct ukn_response mresp;
+		int mlen, merr;
+
+		if (!args[0])
+			return -EFAULT;
+		mlen = copy_bounded_path((char *)slot->data, 256, args[0]);
+		if (mlen < 0)
+			return mlen;
+		merr = exchange_pull(b, UKN_SYSCALL, __NR_memfd_create, 0, (u32)mlen, &mresp);
+		if (merr)
+			return merr;
+		if (mresp.action == UKN_INSTALL_FD)
+			return install_descriptor(b, __NR_memfd_create, args, NULL, NULL,
+						  !!(args[1] & MFD_CLOEXEC), NULL);
+		return mresp.len ? -EPROTO : mresp.result;
+	}
+	if (nr == __NR_sethostname)
+		return guest_sethostname(b, slot, args);
+	if (nr == __NR_setgroups || nr == __NR_getgroups)
+		return guest_groups(b, slot, nr, args);
+	if (nr == __NR_setsid)
+		return guest_setsid(b);
 	if (nr == __NR_ioctl && ifreq_command(args[1]))
 		return guest_ifreq(b, slot, args);
-	if (nr == __NR_ioctl && termios_set_size((u32)args[1]))
-		return guest_termios_set(b, slot, args, termios_set_size((u32)args[1]));
+	if (nr == __NR_ioctl && rtentry_command(args[1]))
+		return guest_rtentry(b, slot, args);
+	if (nr == __NR_ioctl && ioctl_input_size((u32)args[1]))
+		return guest_ioctl_in(b, slot, args, ioctl_input_size((u32)args[1]));
 	if (nr == __NR_ioctl && is_ukn_ioctl((u32)args[1]))
 		return guest_ukn_ioctl(b, slot, args, io->placeholder);
 	if (nr == __NR_mmap && !(args[3] & MAP_ANONYMOUS))
@@ -2955,7 +3099,8 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 			return result;
 		}
 		if (resp.action == UKN_INSTALL_FD)
-			return install_descriptor(b, nr, args, io->placeholder, NULL, false, NULL);
+			return install_descriptor(b, nr, args, io->placeholder, NULL,
+						  nr == __NR_pidfd_open, NULL);
 		if (resp.action == UKN_CONTINUE_REPORT) {
 			if (nr == __NR_close || (nr == __NR_fcntl && (u32)args[1] == F_SETFD))
 				return update_fd(b, nr, args, io->placeholder, NULL);
@@ -3343,6 +3488,8 @@ static void notrace redirect(unsigned long ip, unsigned long parent,
 	rcu_read_unlock();
 	if (!b || READ_ONCE(b->state) != BIND_ACTIVE)
 		return;
+	if (unlikely(READ_ONCE(b->in_host_exec)))
+		return;
 
 	regs = (struct pt_regs *)ftrace_regs_get_argument(fregs, 0);
 	if (unlikely(regs != task_pt_regs(current)))
@@ -3513,6 +3660,15 @@ static int __init ukn_init(void)
 	err = find_wrapper(WRAPPER "sys_setns", &host_setns);
 	if (err) {
 		pr_err("cannot verify sys_setns wrapper: %d\n", err);
+		return err;
+	}
+	err = find_wrapper(WRAPPER "sys_setsid", &host_setsid);
+#ifdef CONFIG_X86_64
+	if (err)
+		err = find_wrapper("__do_sys_setsid", &host_setsid);
+#endif
+	if (err) {
+		pr_err("cannot verify sys_setsid wrapper: %d\n", err);
 		return err;
 	}
 	err = init_guest_signal();

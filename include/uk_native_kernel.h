@@ -47,9 +47,13 @@ static inline int ukn_clone_classify(u64 flags)
 	return UKN_CLONE_PROCESS;
 }
 
-/* Validate ELF64 header, program headers and optional canonical PT_INTERP. */
-static inline int ukn_validate_elf(struct file *file, const struct elf64_hdr *eh,
-				   unsigned int arch, bool allow_interp)
+/* Validate ELF64 header, program headers and optional PT_INTERP.
+ * When allow_any_abs_interp is true (Native-Only with confined rootfs_path),
+ * any well-formed absolute PT_INTERP path starting with '/' is permitted.
+ */
+static inline int ukn_validate_elf_ex(struct file *file, const struct elf64_hdr *eh,
+				      unsigned int arch, bool allow_interp,
+				      bool allow_any_abs_interp)
 {
 	struct elf64_phdr *ph;
 	char *name = NULL;
@@ -99,7 +103,8 @@ static inline int ukn_validate_elf(struct file *file, const struct elf64_hdr *eh
 		}
 		if (strnlen(name, bytes) != bytes - 1)
 			goto out;
-		if (!allow_interp || !ukn_interpreter(arch, name)) {
+		if (!allow_interp ||
+		    (allow_any_abs_interp ? name[0] != '/' : !ukn_interpreter(arch, name))) {
 			err = -EACCES;
 			goto out;
 		}
@@ -109,4 +114,10 @@ out:
 	kfree(name);
 	kfree(ph);
 	return err;
+}
+
+static inline int ukn_validate_elf(struct file *file, const struct elf64_hdr *eh,
+				   unsigned int arch, bool allow_interp)
+{
+	return ukn_validate_elf_ex(file, eh, arch, allow_interp, false);
 }

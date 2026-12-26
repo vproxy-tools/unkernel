@@ -39,8 +39,8 @@ func TestSyscallMountExports(t *testing.T) {
 		{HostPath: root, GuestPath: "/rx", ReadOnly: true, NativeExec: true},
 		{HostPath: root, GuestPath: "/x", NativeExec: true},
 	}
-	calls, direct, err := prepareSyscalls(Config{SyscallMounts: mounts})
-	if err != nil || len(calls.Exports) != len(mounts) || len(direct) != len(mounts) {
+	calls, direct, hasRootFS, rootRO, err := prepareSyscalls(Config{SyscallMounts: mounts})
+	if err != nil || hasRootFS || rootRO || len(calls.Exports) != len(mounts) || len(direct) != len(mounts) {
 		t.Fatalf("prepare mounts: %+v %+v %v", calls, direct, err)
 	}
 	for i, m := range mounts {
