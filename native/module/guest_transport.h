@@ -103,11 +103,11 @@ static int reserve_binding(struct binding *b)
 		return -EAGAIN;
 	if (old && xa_to_value(old) >= b->generation)
 		return -ESTALE;
-	if (!quota_take(s->quota))
+	if (!quota_take(s->root))
 		return -EAGAIN;
 	old = xa_store(&s->bound, b->slot, b, GFP_NOWAIT);
 	if (xa_is_err(old)) {
-		quota_put(s->quota);
+		quota_put(s->root);
 		return xa_err(old);
 	}
 	if (unlikely(READ_ONCE(s->fail_alloc) == UKN_FAIL_BIND)) {
@@ -115,7 +115,7 @@ static int reserve_binding(struct binding *b)
 		 * visible activation. The original token remains usable.
 		 */
 		xa_store(&s->bound, b->slot, old, GFP_NOWAIT);
-		quota_put(s->quota);
+		quota_put(s->root);
 		WRITE_ONCE(s->fail_alloc, 0);
 		return -ENOMEM;
 	}
@@ -136,7 +136,7 @@ static void release_index(struct binding *b)
 	xa_store(&b->session->bound, b->slot, xa_mk_value(b->generation), GFP_NOWAIT);
 	list_del(&b->member);
 	b->session->member_count--;
-	quota_put(b->session->quota);
+	quota_put(b->session->root);
 }
 
 static void queue_event(struct session *s, struct native_event *event, bool ordinary)
@@ -368,6 +368,30 @@ static void stop_session(struct session *s)
 	wake_up_all(&s->vcpu_wq);
 	wake_up_all(&s->readable);
 	wake_up_all(&s->space);
+	stop_session_pidns(s);
+	cancel_session_spawn_works(s, s->is_root);
+	if (s->is_root && s->root) {
+		struct session *child;
+
+		for (;;) {
+			struct session *target = NULL;
+			unsigned long flags;
+
+			spin_lock_irqsave(&s->root->spawn_lock, flags);
+			list_for_each_entry(child, &s->root->sessions, root_link) {
+				if (child != s && !READ_ONCE(child->stopped) &&
+				    kref_get_unless_zero(&child->refs)) {
+					target = child;
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&s->root->spawn_lock, flags);
+			if (!target)
+				break;
+			stop_session(target);
+			kref_put(&target->refs, free_session);
+		}
+	}
 }
 
 static bool input_consumed(const struct ukn_request *req)

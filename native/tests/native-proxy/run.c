@@ -145,28 +145,15 @@ int ioctl(int fd, unsigned long req, ...)
     return (int)syscall(SYS_ioctl, fd, req, arg);
 }
 
-static int kill_launcher(void)
+static int is_native_stdio_child(int pid)
 {
-    /* The harness has only one child. Check ownership before signalling. */
-    glob_t paths = {0};
-    int pid = 0;
-    if (!glob("/proc/self/task/*/children", 0, NULL, &paths)) {
-        for (size_t i = 0; i < paths.gl_pathc && !pid; i++) {
-            FILE *f = fopen(paths.gl_pathv[i], "r");
-            if (f) {
-                if (fscanf(f, "%d", &pid) != 1)
-                    pid = 0;
-                fclose(f);
-            }
-        }
-    }
-    globfree(&paths);
     if (pid <= 0 || waitpid(pid, NULL, WNOHANG) != 0)
-        return -1;
+        return 0;
+    glob_t paths = {0};
     char path[128], dest[128];
     snprintf(path, sizeof(path), "/proc/%d/fd/*", pid);
     if (glob(path, 0, NULL, &paths))
-        return -1;
+        return 0;
     int clean = paths.gl_pathc == 3;
     unsigned int seen = 0;
     for (size_t i = 0; i < paths.gl_pathc && clean; i++) {
@@ -191,7 +178,31 @@ static int kill_launcher(void)
     if (seen != 7)
         clean = 0;
     globfree(&paths);
-    if (!clean)
+    return clean;
+}
+
+static int kill_launcher(void)
+{
+    /* Find the Native application child (skipping any uk-pid1 pidns anchor). */
+    glob_t paths = {0};
+    int pid = 0;
+    if (!glob("/proc/self/task/*/children", 0, NULL, &paths)) {
+        for (size_t i = 0; i < paths.gl_pathc && !pid; i++) {
+            FILE *f = fopen(paths.gl_pathv[i], "r");
+            if (f) {
+                int cand = 0;
+                while (fscanf(f, "%d", &cand) == 1) {
+                    if (is_native_stdio_child(cand)) {
+                        pid = cand;
+                        break;
+                    }
+                }
+                fclose(f);
+            }
+        }
+    }
+    globfree(&paths);
+    if (pid <= 0)
         return -1;
     return kill(pid, SIGKILL);
 }

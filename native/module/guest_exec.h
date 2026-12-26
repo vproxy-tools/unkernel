@@ -323,8 +323,9 @@ static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg
 		if (!b || b->state != BIND_ACTIVE || b->req_state != UKN_REQ_AWAITING ||
 		    b->transferring || b->generation != input.generation ||
 		    b->task != input.task || b->request.req.id != input.id ||
-		    !exec_call(b->request.req.nr) || !b->exec_total ||
-		    b->exec_sent != b->exec_total) {
+		    !((exec_call(b->request.req.nr) && b->exec_total &&
+		       b->exec_sent == b->exec_total) ||
+		      (b->emu_waiter && b->request.req.type == UKN_EMU_WAIT))) {
 			err = -ENOENT;
 		} else if (b->stage) {
 			err = -EALREADY;
@@ -483,21 +484,6 @@ static int snapshot_exec(struct binding *b, struct ukn_exec_input **inp,
 			return -EBADF;
 		fput(file);
 	}
-	if (b->pending_handoff) {
-		struct file *file;
-
-		if (nr != __NR_execveat || !(in->flags & AT_EMPTY_PATH) ||
-		    len != 1 || name[0] || in->dirfd < 0)
-			return -EACCES;
-		file = guest_file(b, in->dirfd);
-		if (!file)
-			return -EBADF;
-		if (file != b->pending_handoff->handoff_placeholder) {
-			fput(file);
-			return -EACCES;
-		}
-		fput(file);
-	}
 	in->path_bytes = len;
 	err = exec_strings(inp, cap, args[at + 1], false);
 	if (!err)
@@ -634,6 +620,39 @@ static long wait_for_emulation(struct binding *b, u32 nr)
 		send_sig(SIGKILL, current, 1);
 		return -EINTR;
 	}
+	if (resp.action == UKN_CONTINUE_REPORT) {
+		struct staged_exec *stage;
+		u32 streams = resp.arg;
+		int i;
+
+		spin_lock(&b->session->lock);
+		stage = b->stage;
+		b->stage = NULL;
+		spin_unlock(&b->session->lock);
+		if (!stage) {
+			send_sig(SIGKILL, current, 1);
+			return -EPROTO;
+		}
+		for (i = 0; i < 3; i++)
+			close_fd(i);
+		err = install_streams(b, streams);
+		if (!err)
+			err = replace_image(b, stage->file, stage->argv,
+					    stage->argv + stage->argc + 1, true);
+		free_stage(stage);
+		if (!err) {
+			mutex_lock(&b->session->signal_lock);
+			spin_lock(&b->session->lock);
+			b->emu_waiter = false;
+			spin_unlock(&b->session->lock);
+			mutex_unlock(&b->session->signal_lock);
+		}
+		if (exchange_scalar(b, UKN_HOST_RESULT, nr, err, &resp) || err) {
+			send_sig(SIGKILL, current, 1);
+			return -EINTR;
+		}
+		return 0;
+	}
 	/* The helper has no caught handlers. force_sig resets an inherited
 	 * SIG_IGN disposition and unblocks the terminal signal if necessary.
 	 */
@@ -688,13 +707,14 @@ static long switch_to_emu(struct binding *b, u32 nr)
 	struct session *s = b->session;
 	struct binding *other;
 	struct ukn_response resp;
-	bool root = b->process_id == b->family;
+	bool keep_pid1 = b->pidns && task_pid_vnr(current) == 1;
+	bool root = (b->process_id == b->family) && !keep_pid1;
 	bool has_pending;
 	unsigned long flags;
 	int err, result = 0;
 
 	mutex_lock(&s->signal_lock);
-	if (b->pending_handoff || !single_private_leader(b)) {
+	if (!single_private_leader(b)) {
 		result = -EOPNOTSUPP;
 		goto unlock_sig;
 	}
@@ -766,92 +786,8 @@ unlock_sig:
 	return err ?: result;
 }
 
-/* Atomically switch a nested launcher from its parent session (b) to the
- * child session (new_b) after kernel_execve() has succeeded. Releases b on
- * the parent session so the parent Guest closes the report pipe (EOF) and
- * frees its redundant quota slot immediately.
- */
-static long commit_handoff(struct binding *b, bool *handed_off)
-{
-	struct binding *new_b = xchg(&b->pending_handoff, NULL);
-	struct session *old_s = b->session;
-	struct session *new_s;
-	int err;
-
-	if (!new_b)
-		return 0;
-	new_s = new_b->session;
-	if (new_b->handoff_placeholder) {
-		fput(new_b->handoff_placeholder);
-		new_b->handoff_placeholder = NULL;
-	}
-	err = install_streams(new_b, new_b->handoff_streams);
-	if (err) {
-		spin_lock(&new_s->lock);
-		WRITE_ONCE(new_b->state, BIND_EXIT_PENDING);
-		release_index(new_b);
-		spin_unlock(&new_s->lock);
-		put_runtime(new_b->runtime, true);
-		put_pid(new_b->tgid);
-		release_binding(new_b);
-		atomic_dec(&nr_bindings);
-		kref_put(&new_s->refs, free_session);
-		module_put(THIS_MODULE);
-		send_sig(SIGKILL, current, 1);
-		return err;
-	}
-
-	spin_lock(&bind_lock);
-	spin_lock(&new_s->lock);
-	if (new_s->stopped) {
-		WRITE_ONCE(new_b->state, BIND_EXIT_PENDING);
-		release_index(new_b);
-		spin_unlock(&new_s->lock);
-		spin_unlock(&bind_lock);
-		put_runtime(new_b->runtime, true);
-		put_pid(new_b->tgid);
-		release_binding(new_b);
-		atomic_dec(&nr_bindings);
-		kref_put(&new_s->refs, free_session);
-		module_put(THIS_MODULE);
-		send_sig(SIGKILL, current, 1);
-		return -ESHUTDOWN;
-	}
-	hash_del_rcu(&b->node);
-	hash_add_rcu(bindings, &new_b->node, (unsigned long)current);
-	WRITE_ONCE(new_b->state, BIND_ACTIVE);
-	publish_locked(new_b, UKN_EXEC, 0, 0, 0, 0, 0, 0);
-	spin_unlock(&new_s->lock);
-	spin_unlock(&bind_lock);
-	wake_up_all(&new_s->readable);
-
-	/* Now retire outer binding b on old_s; UKN_EXIT(0) closes the parent's
-	 * report pipe write end after new_b is already BIND_ACTIVE (state == 2).
-	 */
-	spin_lock(&old_s->lock);
-	if (b->state == BIND_ACTIVE && !old_s->stopped) {
-		WRITE_ONCE(b->state, BIND_EXIT_PENDING);
-		refcount_inc(&b->refs);
-		publish_locked(b, UKN_EXIT, UKN_EXIT_GROUP, 0, 0, 0, 0, 0);
-	} else {
-		WRITE_ONCE(b->state, BIND_EXIT_PENDING);
-		release_index(b);
-	}
-	spin_unlock(&old_s->lock);
-	wake_up_all(&old_s->readable);
-	put_runtime(b->runtime, true);
-	put_pid(b->tgid);
-	release_binding(b);
-	atomic_dec(&nr_bindings);
-	kref_put(&old_s->refs, free_session);
-	module_put(THIS_MODULE);
-
-	*handed_off = true;
-	return 0;
-}
-
 static long guest_exec(struct binding *b, struct ukn_slot *slot, u32 nr,
-		       const unsigned long *args, bool *handed_off)
+		       const unsigned long *args)
 {
 	struct ukn_exec_input *in;
 	struct ukn_response resp;
@@ -900,10 +836,6 @@ static long guest_exec(struct binding *b, struct ukn_slot *slot, u32 nr,
 		return switch_to_emu(b, nr);
 	result = replace_image(b, stage->file, stage->argv, stage->argv + stage->argc + 1, true);
 	free_stage(stage);
-	if (!result && b->pending_handoff) {
-		result = commit_handoff(b, handed_off);
-		goto done;
-	}
 	err = exchange_scalar(b, UKN_HOST_RESULT, nr, result, &resp);
 	if (!result && err)
 		send_sig(SIGKILL, current, 1);

@@ -209,12 +209,10 @@ static void report(struct member *m, int sig, pid_t sender)
     struct report r;
     receive(m->events, &r, sizeof(r));
     CHECK(r.sig == sig && r.code == SI_USER);
-    if (forwarded && m->kind == ROUND_TRIP)
-        CHECK(r.sender == 0 && r.parent == 0);
-    else if (emu && forwarded && !m->native)
-        CHECK(r.sender > 0 && r.sender == r.parent); /* Guest PID of the parent. */
-    else
-        CHECK(r.sender == (forwarded && !emu && m->native ? 0 : sender));
+    /* Signals delivered from U0 (L_base) into Level-1 pidns via UKN_SIGNAL
+     * have si_pid zeroed by Linux's from_ancestor_ns rule; intra-pidns and
+     * Guest-delivered signals carry the exact unified sender PID. */
+    CHECK(r.sender == (forwarded && !emu && m->native ? 0 : sender));
     m->count++;
 }
 
@@ -277,9 +275,9 @@ static void controller(const char *native)
         FAILS(kill(0, 65), EINVAL);
         FAILS(kill(-INT_MAX, 0), ESRCH);
         if (forwarded) {
-            CHECK(getppid() == 0 && !kill(-1, 0));
-            FAILS(getpgid(1), ESRCH);
-            FAILS(getsid(1), ESRCH);
+            CHECK(getppid() > 0 && !kill(-1, 0));
+            CHECK(getpgid(1) == 1);
+            CHECK(getsid(1) == 1);
         }
     }
     if (!emu && !geteuid())
@@ -325,7 +323,7 @@ int main(int argc, char **argv)
         receiver(0);
     if (argc == 4 && !strcmp(argv[1], "native")) {
         emu = argv[3];
-        forwarded = !getppid();
+        forwarded = access("/proc/kw_native_stats", F_OK) == 0;
         controller(argv[2]);
         puts("PASS-NATIVE-GROUPS");
         return 0;

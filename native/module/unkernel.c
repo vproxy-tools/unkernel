@@ -5,6 +5,8 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/binfmts.h>
+#include <linux/completion.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/eventfd.h>
 #include <linux/fdtable.h>
@@ -24,6 +26,7 @@
 #include <linux/net.h>
 #include <linux/pagemap.h>
 #include <linux/personality.h>
+#include <linux/pid_namespace.h>
 #include <linux/poll.h>
 #include <linux/prctl.h>
 #include <linux/proc_fs.h>
@@ -101,6 +104,18 @@ struct native_event {
 	struct ukn_request req;
 };
 
+struct ukn_pidns;
+struct ukn_spawn_work;
+struct binding;
+
+struct ukn_reap_node {
+	struct list_head link;
+	u64 pns_id;
+	pid_t outer_pid;
+	struct ukn_pidns *owner_pns;
+	struct binding *owner_binding;
+};
+
 /* One host thread per slot. The task pointer and the thread group's PID
  * object remain stable. Remove this binding before the task can be freed,
  * and use a fresh RCU node even when reusing the slot immediately.
@@ -108,6 +123,8 @@ struct native_event {
 struct binding {
 	struct rcu_head rcu;
 	struct session *session;
+	struct ukn_pidns *pidns;
+	struct ukn_spawn_work *spawn_work;
 	struct file *image;
 	struct runtime_files *runtime;
 	struct task_struct *thread;
@@ -131,18 +148,17 @@ struct binding {
 	struct ukn_response answer;
 	struct message_progress messages;
 	struct staged_exec *stage;
-	struct binding *pending_handoff;
-	struct file *handoff_placeholder;
-	u32 handoff_streams;
 	struct file *resolved_exec;
 	u32 exec_total, exec_sent;
-	bool image_matched, emu_waiter, retiring, stopping, activated;
+	bool image_matched, emu_waiter, retiring, stopping, activated, is_takeover;
 	s8 ring_slot;
 	u32 poll_ns;
+	pid_t reap_outer_pid;
+	struct ukn_reap_node reap_node;
 	/* Private to the parent and its synchronous fork tracepoint. */
 	struct binding *child;
+	const struct cred *clone_orig_cred;
 	unsigned int inherited_fds;
-	const struct pt_regs *native_frame;
 };
 
 /* Allocate before asking the guest for a token. The file release callback
@@ -160,42 +176,142 @@ union private_frame {
 	struct rcu_head rcu;
 };
 
-struct ukn_quota {
+struct ukn_pidns {
+	struct kref refs;
+	struct session *session;
+	u64 pns_id;
+	u64 guest_pidns_id;
+	struct pid_namespace *ns;
+	struct file *pidns_file;
+	struct pid *init_tgid;
+	struct pid *anchor_tgid;
+	pid_t anchor_outer_pid;
+	u32 active_tasks;
+	bool has_anchor;
+	bool init_is_native;
+	bool takeover_in_flight;
+	bool dying;
+	struct work_struct teardown_work;
+	struct ukn_reap_node anchor_reap;
+};
+
+struct ukn_spawn_work {
+	struct list_head link;
+	struct completion done;
+	struct completion exec_done;
+	struct session *session;
+	struct binding *binding;
+	struct ukn_pidns *pns;
+	struct file *exe_file;
+	char *strings;
+	u64 work_id;
+	u64 guest_pidns_id;
+	u64 blocked, ignored;
+	u32 slot, generation, streams, target_pid;
+	u32 argc, envc, bytes;
+	u32 op, flags;
+	bool binding_attached;
+	bool exec_ok;
+	int result;
+};
+
+struct ukn_root {
 	struct kref refs;
 	atomic_t tasks;
 	u32 task_limit;
+	struct session *root_session;
+	struct pid *owner_tgid;
+	struct pid_namespace *owner_ns;
+	struct file *owner_pidns_file;
+	struct file *pid1_image;
+	spinlock_t spawn_lock;
+	struct list_head spawn_queue;
+	struct list_head reap_queue;
+	struct list_head sessions;
+	wait_queue_head_t spawn_wq;
+	struct xarray active_works;
+	struct ukn_spawn_work *current_work;
+	struct task_struct *fork_parent;
+	const struct cred *fork_orig_cred;
+	struct binding *fork_binding;
+	struct ukn_pidns *fork_pns;
+	struct ukn_spawn_work *fork_work;
+	struct pid *pending_anchor_tgid;
+	bool stopped;
 };
 
-static void free_quota(struct kref *refs)
+static void free_pidns(struct kref *refs);
+static void release_binding(struct binding *b);
+
+static void free_root(struct kref *refs)
 {
-	kfree(container_of(refs, struct ukn_quota, refs));
+	struct ukn_root *r = container_of(refs, struct ukn_root, refs);
+	struct ukn_reap_node *rn, *tmp;
+
+	list_for_each_entry_safe(rn, tmp, &r->reap_queue, link) {
+		list_del_init(&rn->link);
+		if (rn->owner_pns)
+			kref_put(&rn->owner_pns->refs, free_pidns);
+		if (rn->owner_binding)
+			release_binding(rn->owner_binding);
+	}
+	if (r->pending_anchor_tgid)
+		put_pid(r->pending_anchor_tgid);
+	if (r->pid1_image)
+		fput(r->pid1_image);
+	if (r->owner_pidns_file)
+		fput(r->owner_pidns_file);
+	if (r->owner_tgid)
+		put_pid(r->owner_tgid);
+	xa_destroy(&r->active_works);
+	kfree(r);
 }
 
-static struct ukn_quota *alloc_quota(u32 limit)
+static struct ukn_root *alloc_root(u32 limit)
 {
-	struct ukn_quota *q = kzalloc(sizeof(*q), GFP_KERNEL);
+	struct ukn_root *r;
+	struct file *own_ns;
 
-	if (!q)
-		return NULL;
-	kref_init(&q->refs);
-	q->task_limit = limit;
-	return q;
+	own_ns = filp_open("/proc/self/ns/pid", O_RDONLY | O_CLOEXEC, 0);
+	if (IS_ERR(own_ns))
+		return ERR_CAST(own_ns);
+	if (file_inode(own_ns)->i_sb->s_magic != NSFS_MAGIC) {
+		fput(own_ns);
+		return ERR_PTR(-EINVAL);
+	}
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		fput(own_ns);
+		return ERR_PTR(-ENOMEM);
+	}
+	kref_init(&r->refs);
+	r->task_limit = limit;
+	r->owner_tgid = get_pid(task_tgid(current));
+	r->owner_ns = ns_of_pid(r->owner_tgid);
+	r->owner_pidns_file = own_ns;
+	spin_lock_init(&r->spawn_lock);
+	INIT_LIST_HEAD(&r->spawn_queue);
+	INIT_LIST_HEAD(&r->reap_queue);
+	INIT_LIST_HEAD(&r->sessions);
+	init_waitqueue_head(&r->spawn_wq);
+	xa_init(&r->active_works);
+	return r;
 }
 
-static bool quota_take(struct ukn_quota *q)
+static bool quota_take(struct ukn_root *r)
 {
-	int cur = atomic_read(&q->tasks);
+	int cur = atomic_read(&r->tasks);
 
-	while (cur < (int)q->task_limit) {
-		if (atomic_try_cmpxchg(&q->tasks, &cur, cur + 1))
+	while (cur < (int)r->task_limit) {
+		if (atomic_try_cmpxchg(&r->tasks, &cur, cur + 1))
 			return true;
 	}
 	return false;
 }
 
-static void quota_put(struct ukn_quota *q)
+static void quota_put(struct ukn_root *r)
 {
-	atomic_dec(&q->tasks);
+	atomic_dec(&r->tasks);
 }
 
 /* Task records and their event nodes are allocated on demand. */
@@ -204,13 +320,18 @@ struct session {
 	struct rcu_head rcu;
 	struct pid *owner;
 	struct hlist_node owner_node;
-	struct ukn_quota *quota;
+	struct ukn_root *root;
+	struct list_head root_link;
+	bool is_root;
 	u32 task_limit, queue_limit;
 	atomic64_t private_bytes, peak_private_bytes;
 	union private_frame *cache[8];
 	unsigned int cached;
 	u32 fail_alloc;
 	spinlock_t lock;
+	spinlock_t pidns_lock;
+	struct xarray pidns_table;
+	u32 pidns_count;
 	struct xarray bound;
 	struct list_head members;
 	u32 member_count;
@@ -296,6 +417,12 @@ COUNTER(queued_requests);
 COUNTER(queued_controls);
 COUNTER(waiting_space);
 COUNTER(awaiting_replies);
+COUNTER(pidns_active);
+COUNTER(pidns_created);
+COUNTER(pidns_reclaimed);
+COUNTER(pid1_takeovers);
+COUNTER(set_tid_retries);
+COUNTER(set_tid_collisions);
 
 static int get_total(char *buf, const struct kernel_param *param)
 {
@@ -413,6 +540,13 @@ static void finish_fd_copy(struct runtime_files *rt)
 
 static struct workqueue_struct *ring_wq;
 static void ring_free_work_fn(struct work_struct *work);
+static void stop_session_pidns(struct session *s);
+static void cancel_session_spawn_works(struct session *s, bool stopping_root);
+static void pidns_put_task_locked(struct ukn_pidns *pns);
+static void pidns_put_task(struct ukn_pidns *pns);
+static bool root_enqueue_reap(struct ukn_root *root, struct ukn_reap_node *node);
+static bool pidns_is_valid_target(struct ukn_root *root, struct ukn_pidns *pns);
+static atomic_t nr_active_spawns;
 
 static void free_session(struct kref *refs)
 {
@@ -422,8 +556,17 @@ static void free_session(struct kref *refs)
 	atomic64_sub(s->cached * sizeof(struct ukn_slot), &nr_cached_bytes);
 	for (i = 0; i < s->cached; i++)
 		kvfree_rcu(s->cache[i], rcu);
-	if (s->quota)
-		kref_put(&s->quota->refs, free_quota);
+	if (s->root) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&s->root->spawn_lock, flags);
+		list_del_init(&s->root_link);
+		if (s->root->root_session == s)
+			s->root->root_session = NULL;
+		spin_unlock_irqrestore(&s->root->spawn_lock, flags);
+		kref_put(&s->root->refs, free_root);
+	}
+	xa_destroy(&s->pidns_table);
 	xa_destroy(&s->bound);
 	put_pid(s->owner);
 	if (s->ring_kaddr || s->irq_kaddr) {
@@ -477,7 +620,8 @@ static int signal_task(struct session *s, const struct ukn_signal *request)
 	struct binding *b;
 	int err;
 
-	if ((request->flags & ~UKN_SIGNAL_FORCE) || !valid_signal(request->sig))
+	if ((request->flags & ~UKN_SIGNAL_FORCE) || request->reserved ||
+	    !valid_signal(request->sig))
 		return -EINVAL;
 	if (request->flags & UKN_SIGNAL_FORCE) {
 		if (request->sig != SIGKILL)
@@ -516,7 +660,7 @@ static int signal_task(struct session *s, const struct ukn_signal *request)
 		clear_siginfo(&info);
 		info.si_signo = request->sig;
 		info.si_code = SI_USER;
-		info.si_pid = 0;
+		info.si_pid = request->sender_pid;
 		info.si_uid = from_kuid_munged(current_user_ns(), current_uid());
 		err = deliver_guest_signal(request->sig, &info, tgid);
 		put_pid(tgid);
@@ -607,11 +751,27 @@ fail:
 static void unbind(struct binding *b, int status, bool group_exit)
 {
 	struct session *s = b->session;
-	struct binding *handoff = xchg(&b->pending_handoff, NULL);
+	struct ukn_pidns *pns;
+	struct ukn_spawn_work *w;
+	pid_t reap_pid;
 
 	spin_lock(&bind_lock);
 	spin_lock(&s->lock);
 	hash_del_rcu(&b->node);
+	pns = b->pidns;
+	b->pidns = NULL;
+	if (pns) {
+		spin_lock(&s->pidns_lock);
+		if (b->is_takeover) {
+			pns->takeover_in_flight = false;
+			b->is_takeover = false;
+		}
+		pidns_put_task_locked(pns);
+		spin_unlock(&s->pidns_lock);
+	}
+	w = xchg(&b->spawn_work, NULL);
+	reap_pid = b->reap_outer_pid;
+	b->reap_outer_pid = 0;
 	if (b->state == BIND_ACTIVE && !s->stopped) {
 		/* Keep the embedded notifications and index through EXIT read. */
 		WRITE_ONCE(b->state, BIND_EXIT_PENDING);
@@ -625,22 +785,21 @@ static void unbind(struct binding *b, int status, bool group_exit)
 	spin_unlock(&s->lock);
 	spin_unlock(&bind_lock);
 	wake_up_all(&s->readable);
-	if (handoff) {
-		struct session *hs = handoff->session;
-
-		spin_lock(&hs->lock);
-		WRITE_ONCE(handoff->state, BIND_EXIT_PENDING);
-		release_index(handoff);
-		spin_unlock(&hs->lock);
-		if (handoff->handoff_placeholder)
-			fput(handoff->handoff_placeholder);
-		put_runtime(handoff->runtime, false);
-		put_pid(handoff->tgid);
-		release_binding(handoff);
-		atomic_dec(&nr_bindings);
-		kref_put(&hs->refs, free_session);
-		module_put(THIS_MODULE);
+	if (w) {
+		w->exec_ok = false;
+		complete(&w->exec_done);
 	}
+	if (reap_pid > 0 && s->root) {
+		b->reap_node.outer_pid = reap_pid;
+		b->reap_node.pns_id = 0;
+		b->reap_node.owner_pns = NULL;
+		b->reap_node.owner_binding = b;
+		refcount_inc(&b->refs);
+		if (!root_enqueue_reap(s->root, &b->reap_node))
+			release_binding(b);
+	}
+	if (pns)
+		kref_put(&pns->refs, free_pidns);
 	if (b->resolved_exec) {
 		fput(b->resolved_exec);
 		b->resolved_exec = NULL;
@@ -669,6 +828,7 @@ static struct binding *new_binding(struct session *s, u32 slot, u32 generation)
 	INIT_LIST_HEAD(&b->request.link);
 	INIT_LIST_HEAD(&b->cancel.link);
 	INIT_LIST_HEAD(&b->exit.link);
+	INIT_LIST_HEAD(&b->reap_node.link);
 	init_waitqueue_head(&b->replied);
 	b->session = s;
 	b->generation = generation;
@@ -701,8 +861,8 @@ static int bind_launcher(struct session *s, const struct ukn_bind *bind)
 {
 	struct task_struct *owner;
 	struct runtime_files *rt;
-	struct file *image = NULL, *placeholder = NULL;
-	struct binding *b, *outer_b;
+	struct file *image = NULL;
+	struct binding *b;
 	int err = -EBUSY;
 
 	if (bind->slot >= s->task_limit)
@@ -715,38 +875,26 @@ static int bind_launcher(struct session *s, const struct ukn_bind *bind)
 		return -EPERM;
 	if (READ_ONCE(s->stopped))
 		return -ESHUTDOWN;
-
 	rcu_read_lock();
-	outer_b = lookup(current);
+	if (lookup(current))
+		err = -EBUSY;
+	else
+		err = 0;
 	rcu_read_unlock();
+	if (err)
+		return err;
 
-	if (outer_b) {
-		/* Inductive step: nested launcher stays under outer_b until
-		 * kernel_execve() commits through parent :rx validation.
-		 */
-		if (outer_b->state != BIND_ACTIVE || outer_b->session == s ||
-		    outer_b->pending_handoff)
-			return -EBUSY;
-		placeholder = guest_file(outer_b, bind->image_fd);
-		if (!placeholder)
-			return -EBADF;
-	} else {
-		err = ukn_pin_image(&image, bind->image_fd, true);
-		if (err)
-			return err;
-	}
+	err = ukn_pin_image(&image, bind->image_fd, true);
+	if (err)
+		return err;
 	rt = new_runtime();
 	if (!rt) {
-		if (placeholder)
-			fput(placeholder);
 		ukn_unpin_image(&image);
 		return -ENOMEM;
 	}
 	b = new_binding(s, bind->slot, bind->generation);
 	if (!b) {
 		put_runtime(rt, false);
-		if (placeholder)
-			fput(placeholder);
 		ukn_unpin_image(&image);
 		return -ENOMEM;
 	}
@@ -757,26 +905,6 @@ static int bind_launcher(struct session *s, const struct ukn_bind *bind)
 	owner = pid_task(s->owner, PIDTYPE_TGID);
 	if (!owner || !atomic_read(&owner->signal->live) || s->stopped) {
 		err = -ESHUTDOWN;
-	} else if (outer_b) {
-		if (lookup(current) == outer_b && !outer_b->pending_handoff) {
-			err = reserve_binding(b);
-			if (!err) {
-				__module_get(THIS_MODULE);
-				kref_get(&s->refs);
-				b->thread = current;
-				b->tgid = get_pid(task_tgid(current));
-				b->task = atomic64_inc_return(&next_id);
-				b->family = b->task;
-				b->process_id = b->task;
-				b->runtime = rt;
-				b->handoff_placeholder = placeholder;
-				b->handoff_streams = bind->streams;
-				rt = NULL;
-				placeholder = NULL;
-				outer_b->pending_handoff = b;
-				atomic_inc(&nr_bindings);
-			}
-		}
 	} else if (!lookup(current)) {
 		err = reserve_binding(b);
 		if (!err) {
@@ -793,17 +921,13 @@ static int bind_launcher(struct session *s, const struct ukn_bind *bind)
 	if (err) {
 		xa_release(&s->bound, b->slot);
 		put_runtime(rt, false);
-		if (placeholder)
-			fput(placeholder);
 		ukn_unpin_image(&image);
 		kfree(b);
 		return err;
 	}
-	if (!outer_b) {
-		err = install_streams(b, bind->streams);
-		if (err)
-			unbind(b, 0, false);
-	}
+	err = install_streams(b, bind->streams);
+	if (err)
+		unbind(b, 0, false);
 	return err;
 }
 
@@ -820,15 +944,48 @@ static void on_exec(void *data, struct task_struct *task, pid_t old_pid,
 							    &b->image->f_path);
 	} else if (b && b->state == BIND_RESERVED) {
 		struct session *s = b->session;
+		struct ukn_spawn_work *w;
+		struct pid *old_anchor = NULL;
 
 		ukn_unpin_image(&b->image);
 		spin_lock(&s->lock);
+		if (b->is_takeover && b->pidns) {
+			struct ukn_pidns *pns = b->pidns;
+
+			spin_lock(&s->pidns_lock);
+			pns->has_anchor = false;
+			pns->init_is_native = true;
+			pns->takeover_in_flight = false;
+			old_anchor = pns->anchor_tgid;
+			pns->anchor_tgid = NULL;
+			spin_unlock(&s->pidns_lock);
+			b->is_takeover = false;
+			atomic_inc(&nr_pid1_takeovers);
+		}
+		w = xchg(&b->spawn_work, NULL);
 		WRITE_ONCE(b->state, BIND_ACTIVE);
 		publish_locked(b, UKN_EXEC, 0, 0, 0, 0, 0, 0);
 		spin_unlock(&s->lock);
+		if (old_anchor)
+			put_pid(old_anchor);
+		if (w) {
+			w->exec_ok = true;
+			complete(&w->exec_done);
+		}
 		wake_up_all(&s->readable);
 	}
 	rcu_read_unlock();
+}
+
+static void restore_child_creds(struct task_struct *task, const struct cred *orig)
+{
+	const struct cred *old_real = rcu_dereference_protected(task->real_cred, 1);
+	const struct cred *old_eff = rcu_dereference_protected(task->cred, 1);
+
+	rcu_assign_pointer(task->real_cred, get_cred(orig));
+	rcu_assign_pointer(task->cred, get_cred(orig));
+	put_cred(old_real);
+	put_cred(old_eff);
 }
 
 /* kernel_clone has assigned the child's PID but has not woken it. All
@@ -843,10 +1000,18 @@ static void on_fork(void *data, struct task_struct *parent, struct task_struct *
 	if (b && b->child) {
 		struct binding *child = b->child;
 		struct session *s = b->session;
+		const struct cred *orig = b->clone_orig_cred;
 		bool stopped;
 
 		b->child = NULL;
+		b->clone_orig_cred = NULL;
+		if (orig)
+			restore_child_creds(task, orig);
 		child->family = b->family;
+		if (b->pidns) {
+			kref_get(&b->pidns->refs);
+			child->pidns = b->pidns;
+		}
 		if (child->runtime) {
 			/* Process clone: independent FD table and fresh process_id. */
 			atomic_add(child->inherited_fds, &nr_runtime_opens);
@@ -872,6 +1037,59 @@ static void on_fork(void *data, struct task_struct *parent, struct task_struct *
 		if (stopped)
 			send_sig(SIGKILL, task, 1);
 		wake_up_all(&s->readable);
+	} else if (!b && atomic_read(&nr_active_spawns)) {
+		struct pid *owner = task_tgid(parent);
+		struct session *s;
+		struct ukn_root *root = NULL;
+		const struct cred *orig = NULL;
+		struct binding *child = NULL;
+		struct ukn_pidns *pns = NULL;
+		struct ukn_spawn_work *w = NULL;
+		unsigned long flags;
+
+		spin_lock(&bind_lock);
+		hash_for_each_possible(owners, s, owner_node, (unsigned long)owner) {
+			if (s->is_root && s->owner == owner && s->root) {
+				root = s->root;
+				break;
+			}
+		}
+		spin_unlock(&bind_lock);
+		if (root) {
+			spin_lock_irqsave(&root->spawn_lock, flags);
+			if (root->fork_parent == parent) {
+				orig = root->fork_orig_cred;
+				child = root->fork_binding;
+				pns = root->fork_pns;
+				w = root->fork_work;
+				root->fork_parent = NULL;
+				root->fork_orig_cred = NULL;
+				root->fork_binding = NULL;
+				root->fork_pns = NULL;
+				root->fork_work = NULL;
+			}
+			spin_unlock_irqrestore(&root->spawn_lock, flags);
+		}
+		if (orig)
+			restore_child_creds(task, orig);
+		if (child && pns && w) {
+			struct session *ts = child->session;
+			bool stopped;
+
+			kref_get(&pns->refs);
+			child->pidns = pns;
+			child->spawn_work = w;
+			child->reap_outer_pid = pid_vnr(task_tgid(task));
+			spin_lock(&bind_lock);
+			spin_lock(&ts->lock);
+			attach_binding(child, task);
+			w->binding_attached = true;
+			stopped = ts->stopped || READ_ONCE(root->stopped);
+			spin_unlock(&ts->lock);
+			spin_unlock(&bind_lock);
+			if (stopped)
+				send_sig(SIGKILL, task, 1);
+		}
 	}
 	rcu_read_unlock();
 }
@@ -899,17 +1117,30 @@ static void on_exit(void *data, struct task_struct *task, bool last)
 	rcu_read_unlock();
 
 	/* Do not rely on release: a dead Runtime may have left inherited
-	 * FDs or mappings. Serialize against bind_launcher's liveness check.
+	 * FDs or mappings. Collect matching sessions outside bind_lock so
+	 * stop_session() can safely tear down descendant sessions and pidns.
 	 */
 	if (last) {
 		struct pid *owner = task_tgid(task);
 		struct session *s;
 
-		spin_lock(&bind_lock);
-		hash_for_each_possible(owners, s, owner_node, (unsigned long)owner)
-			if (s->owner == owner)
-				stop_session(s);
-		spin_unlock(&bind_lock);
+		for (;;) {
+			struct session *target = NULL;
+
+			spin_lock(&bind_lock);
+			hash_for_each_possible(owners, s, owner_node, (unsigned long)owner) {
+				if (s->owner == owner && !READ_ONCE(s->stopped) &&
+				    kref_get_unless_zero(&s->refs)) {
+					target = s;
+					break;
+				}
+			}
+			spin_unlock(&bind_lock);
+			if (!target)
+				break;
+			stop_session(target);
+			kref_put(&target->refs, free_session);
+		}
 	}
 }
 
@@ -1186,8 +1417,14 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 	if (exec_call(req->nr) &&
 	    (req->type == UKN_SYSCALL || (req->type == UKN_HOST_RESULT && req->result > 0)))
 		return valid_exec_reply(b, resp);
-	if (req->type == UKN_EMU_WAIT)
-		return b->emu_waiter && valid_wait_status(resp);
+	if (req->type == UKN_EMU_WAIT) {
+		if (!b->emu_waiter)
+			return false;
+		if (resp->action == UKN_CONTINUE_REPORT)
+			return b->stage && !resp->len && !resp->result &&
+			       !(resp->arg & ~UKN_STREAMS_MASK);
+		return valid_wait_status(resp);
+	}
 	if (req->nr == __NR_ioctl && b->exec_total) {
 		if (resp->action == UKN_EXEC_MORE)
 			return !resp->len && !resp->arg &&
@@ -1251,9 +1488,14 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 			return !resp->len && !resp->arg;
 		return resp->action == UKN_RETURN && !resp->len && resp->result < 0;
 	}
-	if (resp->action == UKN_CONTINUE_REPORT)
-		return req->type == UKN_SYSCALL && is_clone_call(req->nr) && req->result > 0 &&
-		       !resp->len && resp->arg < b->session->task_limit && resp->generation;
+	if (resp->action == UKN_CONTINUE_REPORT) {
+		if (req->type != UKN_SYSCALL || !is_clone_call(req->nr) || req->result <= 0 ||
+		    resp->len || resp->arg >= b->session->task_limit || !resp->generation)
+			return false;
+		if (b->pidns)
+			return resp->result >= 1 && resp->result < PID_MAX_LIMIT;
+		return resp->result == 0 || (resp->result >= 1 && resp->result < PID_MAX_LIMIT);
+	}
 	if (is_clone_call(req->nr))
 		return resp->action == UKN_RETURN && !resp->len && resp->result < 0;
 	return true;
@@ -1628,6 +1870,13 @@ static int provide_exec(struct session *s, const struct ukn_provide_exec __user 
 static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
 static int ring_wait_vcpu(struct session *s, struct ukn_ring_wait __user *uarg);
 static int ring_commit_slot(struct session *s, u32 slot_idx);
+static int set_pid1_image(struct session *s, const struct ukn_pid1_image __user *uarg);
+static int launch_native(struct session *s, const struct ukn_launch_native __user *uarg);
+static int spawn_next(struct session *s, struct ukn_spawn_task __user *uarg);
+static long spawn_anchor(struct session *s, struct ukn_spawn_task __user *uarg);
+static long spawn_child(struct session *s, struct ukn_spawn_task __user *uarg);
+static int spawn_setup(struct session *s, u64 work_id);
+static int spawn_complete(struct session *s, const struct ukn_spawn_done __user *uarg);
 
 static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -1635,6 +1884,7 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	struct binding *b;
 	struct ukn_bind bind;
 	struct ukn_signal request;
+	u64 work_id;
 	u32 slot, state;
 	int err = 0;
 
@@ -1642,6 +1892,11 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		if (copy_from_user(&bind, (void __user *)arg, sizeof(bind)))
 			return -EFAULT;
 		return bind_launcher(s, &bind);
+	}
+	if (cmd == UKN_SPAWN_SETUP) {
+		if (copy_from_user(&work_id, (void __user *)arg, sizeof(work_id)))
+			return -EFAULT;
+		return spawn_setup(s, work_id);
 	}
 	if (task_tgid(current) != s->owner)
 		return -EPERM;
@@ -1695,6 +1950,18 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -EFAULT;
 		return ring_commit_slot(s, rslot);
 	}
+	case UKN_SET_PID1_IMAGE:
+		return set_pid1_image(s, (const struct ukn_pid1_image __user *)arg);
+	case UKN_LAUNCH_NATIVE:
+		return launch_native(s, (const struct ukn_launch_native __user *)arg);
+	case UKN_SPAWN_NEXT:
+		return spawn_next(s, (struct ukn_spawn_task __user *)arg);
+	case UKN_SPAWN_ANCHOR:
+		return spawn_anchor(s, (struct ukn_spawn_task __user *)arg);
+	case UKN_SPAWN_CHILD:
+		return spawn_child(s, (struct ukn_spawn_task __user *)arg);
+	case UKN_SPAWN_COMPLETE:
+		return spawn_complete(s, (const struct ukn_spawn_done __user *)arg);
 	case UKN_SIGNAL:
 		if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
 			return -EFAULT;
@@ -1743,35 +2010,41 @@ static const struct file_operations session_fops = {
 };
 
 static struct file *alloc_session_file(const struct ukn_config *cfg,
-				       struct ukn_quota *parent_quota)
+				       struct ukn_root *parent_root)
 {
-	struct ukn_quota *quota = parent_quota;
+	struct ukn_root *root = parent_root;
 	struct session *s;
 	struct file *f;
+	bool is_root = !parent_root;
+	unsigned long flags;
 
-	if (!quota) {
-		quota = alloc_quota(cfg->task_limit);
-		if (!quota)
-			return ERR_PTR(-ENOMEM);
+	if (!root) {
+		root = alloc_root(cfg->task_limit);
+		if (IS_ERR(root))
+			return ERR_CAST(root);
 	} else {
-		kref_get(&quota->refs);
+		kref_get(&root->refs);
 	}
 	s = kvzalloc(sizeof(*s), GFP_KERNEL_ACCOUNT);
 	if (!s) {
-		kref_put(&quota->refs, free_quota);
+		kref_put(&root->refs, free_root);
 		return ERR_PTR(-ENOMEM);
 	}
 	s->owner = get_pid(task_tgid(current));
-	s->quota = quota;
-	s->task_limit = min(cfg->task_limit, quota->task_limit);
+	s->root = root;
+	s->is_root = is_root;
+	INIT_LIST_HEAD(&s->root_link);
+	s->task_limit = min(cfg->task_limit, root->task_limit);
 	s->queue_limit = min(cfg->queue_limit, s->task_limit);
 	atomic_inc(&nr_sessions);
 	kref_init(&s->refs);
 	mutex_init(&s->reader);
 	mutex_init(&s->signal_lock);
 	spin_lock_init(&s->lock);
+	spin_lock_init(&s->pidns_lock);
 	spin_lock_init(&s->ring_sq_lock);
 	INIT_WORK(&s->ring_free_work, ring_free_work_fn);
+	xa_init(&s->pidns_table);
 	xa_init(&s->bound);
 	INIT_LIST_HEAD(&s->members);
 	INIT_LIST_HEAD(&s->control);
@@ -1779,6 +2052,11 @@ static struct file *alloc_session_file(const struct ukn_config *cfg,
 	init_waitqueue_head(&s->readable);
 	init_waitqueue_head(&s->space);
 	init_waitqueue_head(&s->vcpu_wq);
+	spin_lock_irqsave(&root->spawn_lock, flags);
+	if (is_root)
+		root->root_session = s;
+	list_add_tail(&s->root_link, &root->sessions);
+	spin_unlock_irqrestore(&root->spawn_lock, flags);
 	spin_lock(&bind_lock);
 	hash_add(owners, &s->owner_node, (unsigned long)s->owner);
 	spin_unlock(&bind_lock);
@@ -1828,11 +2106,18 @@ static const struct proc_ops control_ops = {
 	.proc_ioctl = create_session,
 };
 
-/* Resolve the three unexported kernel entries (sys_clone, kernel_execve,
+/* Resolve unexported kernel entries (kernel_clone, sys_setns, kernel_execve,
  * kill_pid_info) via disabled temporary kprobes.
  */
 typedef long (*native_wrapper)(const struct pt_regs *);
-static native_wrapper host_clone __ro_after_init;
+static native_wrapper host_setns __ro_after_init;
+
+#ifdef CONFIG_HAVE_STATIC_CALL_INLINE
+DEFINE_STATIC_CALL_NULL(ukn_kernel_clone, kernel_clone);
+#define run_clone static_call(ukn_kernel_clone)
+#else
+static typeof(&kernel_clone) run_clone __ro_after_init;
+#endif
 
 static int __init find_entry(const char *name, unsigned long *target, bool direct)
 {
@@ -1893,6 +2178,21 @@ static int __init init_guest_signal(void)
 	return 0;
 }
 
+static int __init init_host_clone(void)
+{
+	unsigned long addr;
+	int err = find_entry("kernel_clone", &addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE));
+
+	if (err)
+		return err;
+#ifdef CONFIG_HAVE_STATIC_CALL_INLINE
+	static_call_update(ukn_kernel_clone, (typeof(&kernel_clone))addr);
+#else
+	run_clone = (typeof(&kernel_clone))addr;
+#endif
+	return 0;
+}
+
 static int __init find_wrapper(const char *name, native_wrapper *target)
 {
 	unsigned long addr;
@@ -1903,40 +2203,24 @@ static int __init find_wrapper(const char *name, native_wrapper *target)
 	return err;
 }
 
-/* The redirected application's real syscall frame is never exempted. */
-static long invoke_native(struct binding *b, native_wrapper wrapper, struct pt_regs *frame)
-{
-	long result;
-
-	WRITE_ONCE(b->native_frame, frame);
-	result = wrapper(frame);
-	WRITE_ONCE(b->native_frame, NULL);
-	return result;
-}
-
-/* Mirror kernel/fork.c's clone3 checks for the supported subset. Translate
- * the single snapshot to native clone registers so that racing stores to
- * the user's clone_args cannot change flags or pointers after validation.
- * The real syscall frame, copied by copy_thread(), stays untouched.
+/* Mirror kernel/fork.c's clone/clone3 checks for the supported subset and
+ * normalize fork/vfork/clone/clone3 into a zero-initialized kernel_clone_args.
  */
-static long prepare_clone(struct pt_regs *frame, unsigned int nr,
+static long prepare_clone(struct kernel_clone_args *kargs, unsigned int nr,
 			  const unsigned long *args)
 {
 	u64 flags = args[0];
 	int kind;
 
-	*frame = *task_pt_regs(current);
+	memset(kargs, 0, sizeof(*kargs));
 #ifdef CONFIG_X86_64
-	/* fork and vfork take no arguments. Registers in their caller's
-	 * frame must never become stack, TLS or tid arguments to clone.
-	 */
 	if (nr == __NR_fork || nr == __NR_vfork) {
 		flags = SIGCHLD;
 		if (nr == __NR_vfork)
 			flags |= CLONE_VM | CLONE_VFORK;
-		frame->orig_ax = __NR_clone;
-		frame->di = flags;
-		frame->si = frame->dx = frame->r10 = frame->r8 = 0;
+		kargs->flags = flags & ~CSIGNAL;
+		kargs->exit_signal = SIGCHLD;
+		goto classify;
 	}
 #endif
 	if (nr == __NR_clone3) {
@@ -1964,29 +2248,36 @@ static long prepare_clone(struct pt_regs *frame, unsigned int nr,
 			return -EINVAL;
 		if (a.set_tid || (flags & CLONE_NEWTIME))
 			return -EOPNOTSUPP;
-		/* Legacy sys_clone truncates its flags to 32 bits. Let glibc
-		 * retry spawn with its signal-resetting fallback instead of
-		 * silently dropping CLEAR_SIGHAND.
+		/* Keep glibc's signal-resetting spawn fallback until Guest
+		 * supports CLONE_CLEAR_SIGHAND.
 		 */
 		if (flags & CLONE_CLEAR_SIGHAND)
 			return -ENOSYS;
+		kargs->flags = flags;
+		kargs->exit_signal = a.exit_signal;
+		kargs->stack = a.stack + a.stack_size;
+		kargs->stack_size = a.stack_size;
+		kargs->parent_tid = u64_to_user_ptr(a.parent_tid);
+		kargs->child_tid = u64_to_user_ptr(a.child_tid);
+		kargs->tls = a.tls;
 		flags |= a.exit_signal;
+	} else {
+		kargs->flags = flags & ~CSIGNAL;
+		kargs->exit_signal = flags & CSIGNAL;
+		kargs->stack = args[1];
+		kargs->stack_size = 0;
+		kargs->parent_tid = (int __user *)args[2];
 #ifdef CONFIG_X86_64
-		frame->orig_ax = __NR_clone;
-		frame->di = flags;
-		frame->si = a.stack + a.stack_size;
-		frame->dx = a.parent_tid;
-		frame->r10 = a.child_tid;
-		frame->r8 = a.tls;
+		kargs->child_tid = (int __user *)args[3];
+		kargs->tls = args[4];
 #else
-		frame->syscallno = __NR_clone;
-		frame->orig_x0 = frame->regs[0] = flags;
-		frame->regs[1] = a.stack + a.stack_size;
-		frame->regs[2] = a.parent_tid;
-		frame->regs[3] = a.tls;
-		frame->regs[4] = a.child_tid;
+		kargs->tls = args[3];
+		kargs->child_tid = (int __user *)args[4];
 #endif
 	}
+#ifdef CONFIG_X86_64
+classify:
+#endif
 	kind = ukn_clone_classify(flags);
 	return kind < 0 ? kind : (long)flags;
 }
@@ -2037,16 +2328,22 @@ out:
 	return err;
 }
 
-static long create_task(struct binding *b, struct pt_regs *frame, u32 slot,
-			u32 generation, u64 flags)
+static long create_task(struct binding *b, struct kernel_clone_args *kargs, u32 slot,
+			u32 generation, u64 flags, pid_t target_tid)
 {
 	struct session *s = b->session;
+	struct ukn_pidns *pns = b->pidns;
 	struct binding *child;
 	int kind = ukn_clone_classify(flags);
 	long result;
 
 	if (kind < 0)
 		return kind;
+	if (pns) {
+		if (!pidns_is_valid_target(s->root, pns) ||
+		    target_tid < 1 || target_tid >= PID_MAX_LIMIT)
+			return -EPERM;
+	}
 	child = new_binding(s, slot, generation);
 	if (!child)
 		return -ENOMEM;
@@ -2058,21 +2355,77 @@ static long create_task(struct binding *b, struct pt_regs *frame, u32 slot,
 		return result;
 	}
 
+	if (pns) {
+		spin_lock(&s->pidns_lock);
+		if (pns->dying) {
+			spin_unlock(&s->pidns_lock);
+			result = -ESHUTDOWN;
+			goto rollback;
+		}
+		pns->active_tasks++;
+		spin_unlock(&s->pidns_lock);
+	}
+
 	if (kind == UKN_CLONE_PROCESS) {
 		result = copy_runtime(b->runtime, &child->runtime, &child->inherited_fds);
 		if (result)
-			goto rollback;
+			goto rollback_pidns;
 	}
-	b->child = child;
-	result = invoke_native(b, host_clone, frame);
-	/* A successful clone consumed the reservation in on_fork. The child
-	 * may already have exited and its slot may have been reused.
-	 */
-	if (!b->child)
-		return result;
-	b->child = NULL;
+
+	if (pns) {
+		const struct cred *orig = get_cred(current_cred());
+		pid_t tid = target_tid;
+		int attempt;
+
+		for (attempt = 0; attempt < 4; attempt++) {
+			struct cred *elevated = prepare_creds();
+			const struct cred *old;
+
+			if (!elevated) {
+				result = -ENOMEM;
+				break;
+			}
+			cap_raise(elevated->cap_effective, CAP_CHECKPOINT_RESTORE);
+			kargs->set_tid = &tid;
+			kargs->set_tid_size = 1;
+			b->child = child;
+			b->clone_orig_cred = orig;
+
+			old = override_creds(elevated);
+			result = run_clone(kargs);
+			revert_creds(old);
+			put_cred(elevated);
+
+			if (!b->child) {
+				put_cred(orig);
+				return result;
+			}
+			b->child = NULL;
+			b->clone_orig_cred = NULL;
+			if (result != -EEXIST || attempt == 3)
+				break;
+			atomic_inc(&nr_set_tid_retries);
+			usleep_range(50, 200);
+		}
+		put_cred(orig);
+		if (result == -EEXIST)
+			atomic_inc(&nr_set_tid_collisions);
+	} else {
+		b->child = child;
+		result = run_clone(kargs);
+		/* A successful clone consumed the reservation in on_fork. The child
+		 * may already have exited and its slot may have been reused.
+		 */
+		if (!b->child)
+			return result;
+		b->child = NULL;
+	}
+
 	if (child->runtime)
 		finish_fd_copy(b->runtime);
+rollback_pidns:
+	if (pns)
+		pidns_put_task(pns);
 rollback:
 	spin_lock(&s->lock);
 	release_index(child);
@@ -2426,6 +2779,7 @@ static u32 prepare_resident_io(struct ukn_slot *slot, const unsigned long *args,
 
 #include "guest_fds.h"
 #include "guest_exec.h"
+#include "guest_pidns.h"
 #include "guest_rights.h"
 #include "guest_socket.h"
 #include "guest_message.h"
@@ -2510,9 +2864,9 @@ static long guest_rlimit(struct binding *b, struct ukn_slot *slot,
 }
 
 static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *args,
-		       struct stream_io *io, struct runtime_fd *library, bool *handed_off)
+		       struct stream_io *io, struct runtime_fd *library)
 {
-	struct pt_regs frame;
+	struct kernel_clone_args kargs;
 	struct ukn_slot *slot = b->data;
 	struct ukn_response resp;
 	size_t copied, request_len;
@@ -2524,7 +2878,7 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 	if (library)
 		return runtime_sync_call(b, library, nr, args);
 	if (exec_call(nr))
-		return guest_exec(b, slot, nr, args, handed_off);
+		return guest_exec(b, slot, nr, args);
 	if (nr == __NR_close_range)
 		return guest_close_range(b, args[0], args[1], args[2]);
 	if (nr == __NR_copy_file_range)
@@ -2562,7 +2916,7 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 	if (nr == __NR_getrlimit || nr == __NR_setrlimit || nr == __NR_prlimit64)
 		return guest_rlimit(b, slot, nr, args);
 	if (is_clone_call(nr)) {
-		result = prepare_clone(&frame, nr, args);
+		result = prepare_clone(&kargs, nr, args);
 	} else {
 		result = prepare_stream(io, nr, args);
 		if (result >= 0 && vector_call(nr)) {
@@ -2607,7 +2961,8 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 				return update_fd(b, nr, args, io->placeholder, NULL);
 			if (!is_clone_call(nr))
 				return -EPROTO;
-			result = create_task(b, &frame, resp.arg, resp.generation, result);
+			result = create_task(b, &kargs, resp.arg, resp.generation, result,
+					     (pid_t)resp.result);
 			type = UKN_HOST_RESULT;
 			req_flags = 0;
 			in_len = 0;
@@ -2829,7 +3184,6 @@ static long proxy(struct pt_regs *regs)
 	unsigned long args[6];
 	unsigned int nr;
 	u32 fd = 0;
-	bool handed_off = false;
 	long result;
 
 	if (unlikely(regs != task_pt_regs(current)))
@@ -2846,10 +3200,9 @@ static long proxy(struct pt_regs *regs)
 		result = signal_thread(args[0], args[1]);
 		goto out_stop;
 	}
-	if (native_process_query_call(nr)) {
-		result = native_process_query(b, nr, args);
+	if (native_process_query_call(nr) &&
+	    native_process_query(b, nr, args, &result))
 		goto out_stop;
-	}
 	if (nr == __NR_prctl && is_canonical_arch_seccomp(args)) {
 		result = 0;
 		goto out_stop;
@@ -2904,17 +3257,11 @@ static long proxy(struct pt_regs *regs)
 	if (nr == __NR_kill)
 		result = native_process_kill(b, args);
 	else
-		result = proxy_call(b, nr, args, &io, library, &handed_off);
-	if (!handed_off) {
-		b->call_id = 0;
-		release_private(b);
-		if (is_clone_call(nr) && result < 0)
-			atomic_inc(&nr_thread_failures);
-	} else {
-		rcu_read_lock();
-		b = lookup(current);
-		rcu_read_unlock();
-	}
+		result = proxy_call(b, nr, args, &io, library);
+	b->call_id = 0;
+	release_private(b);
+	if (is_clone_call(nr) && result < 0)
+		atomic_inc(&nr_thread_failures);
 	atomic_dec(&nr_pending_requests);
 out_cleanup:
 	if (io.placeholder)
@@ -2998,8 +3345,6 @@ static void notrace redirect(unsigned long ip, unsigned long parent,
 		return;
 
 	regs = (struct pt_regs *)ftrace_regs_get_argument(fregs, 0);
-	if (unlikely(regs && regs == READ_ONCE(b->native_frame)))
-		return;
 	if (unlikely(regs != task_pt_regs(current)))
 		goto intercept;
 	nr = syscall_get_nr(current, regs);
@@ -3136,13 +3481,13 @@ static int __init ukn_init(void)
 	BUILD_BUG_ON(sizeof(struct ukn_response) != 40);
 	BUILD_BUG_ON(sizeof(struct ukn_config) != 16);
 	BUILD_BUG_ON(sizeof(struct ukn_transfer) != 56);
-	BUILD_BUG_ON(sizeof(struct ukn_exec) != 64);
+	BUILD_BUG_ON(sizeof(struct ukn_exec) != 72);
 	BUILD_BUG_ON(sizeof(struct ukn_exec_input) != 40);
 	BUILD_BUG_ON(sizeof(struct ukn_stage_exec) != 48);
 	BUILD_BUG_ON(sizeof(struct ukn_provide_exec) != 32);
 	BUILD_BUG_ON(sizeof(struct ukn_exchange) != 144);
 	BUILD_BUG_ON(sizeof(struct ukn_bind) != 16);
-	BUILD_BUG_ON(sizeof(struct ukn_signal) != 16);
+	BUILD_BUG_ON(sizeof(struct ukn_signal) != 24);
 	BUILD_BUG_ON(sizeof(struct ukn_sock) != 132);
 	BUILD_BUG_ON(sizeof(struct ukn_wait) != 24);
 	BUILD_BUG_ON(offsetof(struct ukn_slot, msg.control) != 232);
@@ -3160,9 +3505,14 @@ static int __init ukn_init(void)
 	for_each_kernel_tracepoint(find_tracepoint, NULL);
 	if (!exec_tp || !exit_tp || !fork_tp)
 		return -ENOENT;
-	err = find_wrapper(WRAPPER "sys_clone", &host_clone);
+	err = init_host_clone();
 	if (err) {
-		pr_err("cannot verify native clone wrapper: %d\n", err);
+		pr_err("cannot verify kernel_clone: %d\n", err);
+		return err;
+	}
+	err = find_wrapper(WRAPPER "sys_setns", &host_setns);
+	if (err) {
+		pr_err("cannot verify sys_setns wrapper: %d\n", err);
 		return err;
 	}
 	err = init_guest_signal();
@@ -3178,6 +3528,13 @@ static int __init ukn_init(void)
 		return err;
 	ring_wq = alloc_workqueue("unkernel-ring", WQ_UNBOUND, 1);
 	if (!ring_wq) {
+		exit_guest_map_fs();
+		exit_builtin_waiter();
+		return -ENOMEM;
+	}
+	pidns_wq = alloc_workqueue("unkernel-pidns", WQ_UNBOUND, 0);
+	if (!pidns_wq) {
+		destroy_workqueue(ring_wq);
 		exit_guest_map_fs();
 		exit_builtin_waiter();
 		return -ENOMEM;
@@ -3210,6 +3567,7 @@ unhook:
 	unregister_ftrace_function(&hooks);
 free_filter:
 	ftrace_free_filter(&hooks);
+	destroy_workqueue(pidns_wq);
 	destroy_workqueue(ring_wq);
 	exit_guest_map_fs();
 	exit_builtin_waiter();
@@ -3225,6 +3583,7 @@ static void __exit ukn_exit(void)
 	tracepoint_synchronize_unregister();
 	unregister_ftrace_function(&hooks);
 	ftrace_free_filter(&hooks);
+	destroy_workqueue(pidns_wq);
 	destroy_workqueue(ring_wq);
 	exit_guest_map_fs();
 	exit_builtin_waiter();

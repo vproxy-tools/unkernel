@@ -78,7 +78,7 @@ static long guest_ukn_ioctl(struct binding *b, struct ukn_slot *slot,
 		err = exchange_scalar(b, UKN_HOST_RESULT, __NR_ioctl, -EINVAL, &resp);
 		return err ?: -EINVAL;
 	}
-	session_file = alloc_session_file(&cfg, b->session->quota);
+	session_file = alloc_session_file(&cfg, b->session->root);
 	if (IS_ERR(session_file)) {
 		long ferr = PTR_ERR(session_file);
 

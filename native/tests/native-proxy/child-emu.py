@@ -87,8 +87,8 @@ def check(cpus):
     after = counters(before)
     delta = {name: after[name] - before[name] for name in before}
     # Only the second return in the round trip already has a waiting Host.
-    assert delta == dict(emu_waits=len(modes) + 10, reexec_emu=1,
-                         reexec_failures=0, guest_signals=1), delta
+    assert delta == dict(emu_waits=len(modes) + 11, reexec_emu=0,
+                         reexec_failures=0, guest_signals=0), delta
     print('PASS', kernel, 'Native parent and EMU children', delta)
 
 

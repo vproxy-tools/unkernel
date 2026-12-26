@@ -187,7 +187,7 @@ struct uk_task_identity {
 };
 ```
 
-内核内部以持有引用的 `struct pid` 等稳定对象识别进程和线程，协议中使用唯一任务 ID，避免 PID 重用及 PID namespace 编号冲突。Host PID/TID 与 Guest PID/TID 分别保存，并建立双向关联。
+内核内部以持有引用的 `struct pid` 等稳定对象识别进程和线程，协议中使用唯一任务 ID，避免 PID 重用及 PID namespace 编号冲突。自 ABI v13 起，按 Guest 侧 PID namespace 映射平级 Level-1 Host PID namespace，并通过 `kernel_clone(&kargs)` 注入 `set_tid` 使 Host PID/TID 与 Guest PID/TID 严格对齐（详见 [NATIVE_SYSCALL_PIDNS.md](NATIVE_SYSCALL_PIDNS.md) 与第 15.26 节）。
 
 任务状态：
 
@@ -199,7 +199,7 @@ struct uk_task_identity {
 
 Host 子任务的绑定必须在它开始访问代理资源前完成；未激活的子任务在进入需要代理或生命周期同步的 syscall 时等待绑定结果。
 
-每个 Native 启动树视为独立的 PID 域（语义类似独立的 PID namespace），不统一 Host 与 Guest 两侧的 PID/TID 数值。Native 线程和进程直接使用自己的 Host PID/TID：`getpid`、`gettid`、线程与进程创建返回值、TID 写回、定向信号、futex 以及本树内的 `wait`、`kill` 均保持 Host 身份一致；树外父进程的 `getppid()` 返回 `0`。EMU 进程继续使用 Guest PID。跨模式的 `wait`、`kill` 和模式切换通过协议中的稳定任务 ID 和绑定记录定位目标，绝不混用两侧数字，也不支持将一侧的 PID 数值直接拿到另一侧使用。
+每个 Guest `pid_namespace`（按 Linux 7.3 单调 64 位 `ns.ns_id` 标识）映射到一个由根会话 `U0` Spawner 维护的平级 Level-1 Host PID namespace：同 Guest pidns 内所有 Native 进程与线程的 `getpid()`、`gettid()`、`fork`/`clone`/`clone3` 返回值、TID 写回及 `/proc/<pid>/task/<tid>` 与 Guest 侧完全一致；同 pidns 内跨启动树的 Native 进程可按真实 PID 互相 `kill`，查询树外父进程 `getppid()` / `getpgid()` / `getsid()` 及向 EMU 进程发送 `kill` 时自动转发 Guest 侧解析（且 Host Anchor `uk-pid1` 不可被误杀）。跨模式的 `wait`、进程生命周期与模式切换仍由协议中的稳定任务 ID 和绑定记录保障原子性。
 
 ## 6. 系统调用拦截与分流
 
@@ -2282,6 +2282,15 @@ struct ukn_exchange {
 | 阶段 2 (`166e998`) | OrbStack AArch64 | 26.91 µs | 35.34 µs | 33.78 µs | 72.03 µs | 76.73 µs | 110.5 kops/s | 6737 MiB/s | 6390 MiB/s | 3104 MiB/s | **PASS**（`verify.sh` + `nest-go.py`） |
 | 阶段 3 | WSL2 x86-64 | **0.75 µs** (-98.5%) | **10.90 µs** (-81.6%) | **9.13 µs** (-84.8%) | **17.57 µs** (-85.8%) | **18.29 µs** (-86.4%) | **293.3 kops/s** (+128.5%) | **6319 MiB/s** (+11.9%) | **5844 MiB/s** (+24.5%) | **3631 MiB/s** (+53.1%) | **PASS**（`verify.sh` + `nest-go.py`，空闲 CPU ≤ 0.5%） |
 | 阶段 3 | OrbStack AArch64 | **0.87 µs** (-97.3%) | **7.69 µs** (-81.1%) | **5.51 µs** (-84.0%) | **11.12 µs** (-86.6%) | **12.35 µs** (-86.2%) | **135.1 kops/s** (+76.3%) | **6847 MiB/s** (+73.3%) | **5835 MiB/s** (+50.1%) | **3071 MiB/s** (+58.5%) | **PASS**（`verify.sh` + `nest-go.py`，空闲 CPU ≤ 0.5%） |
+
+### 15.26 扁平 Level-1 PIDNS 与 Guest/Native PID/TID 统一（ABI v13，已实施，2026-12-26）
+
+针对早期隔离 PID 域下 Native 与 EMU 进程 PID/TID 数值不互通、`getppid()` 返回 `0`、跨启动树无法按 PID 互相发信号的问题，已完成 ABI v13 全栈重构（完整架构与双平台验证明细见 [NATIVE_SYSCALL_PIDNS.md](NATIVE_SYSCALL_PIDNS.md)）：
+
+1. **`kernel_clone` 迁移与 `set_tid` 对齐**：[unkernel.c](native/module/unkernel.c) 全面迁移至 `kernel_clone(&kargs)`（移除 `sys_clone` wrapper、`b->native_frame` 与 `invoke_native()`），由 Guest `native_clone()` 经 `UKN_CONTINUE_REPORT.result` 回传精确 Guest TID，Host 注入 `set_tid = [target_tid]`（最小范围临时 `CAP_CHECKPOINT_RESTORE`，`on_fork` 原子还原凭证），实现进程 PID 与线程 TID 100% 一致；Guest 启动时通过 `UK_YIELD_NATIVE_PID_MAX` 将 `init_pid_ns.pid_max` 钳制至 Host `/proc/sys/kernel/pid_max`。
+2. **扁平 Level-1 Host PIDNS + `U0` Spawner + 内嵌无 libc `uk-pid1`**：新增 [guest_pidns.h](native/module/guest_pidns.h) 与 [pid1_helper.c](native/runtime/pid1_helper.c)（x86-64 约 3.2 KiB / AArch64 约 3.0 KiB，零 `PT_INTERP`），经 `UKN_SET_PID1_IMAGE`（`0x9b`）加载至 `ukn_root` 只读 `shmem`。所有会话（含任意深度嵌套 `S1..Sk`）的 Guest `pid_namespace`（按 64 位单调 `ns.ns_id` 键控）统一由 `U0` Spawner 线程在 `L_base` 下创建为平级 Level-1 Host pidns（新增 ioctl `0x9c..0xa1`），淘汰旧 `pending_handoff` / `commit_handoff`，彻底消除嵌套外层撞号与 32 层深度上限；`sched_process_exit` 事件精确驱动空 pidns 自动回收与 Anchor 收尸。
+3. **PID 1 执行、跨 `family` 信号与 `emu_waiter` 原地往返**：支持 Guest PID 1 直接占位（场景 B）及 `uk-pid1` 经 `AF_UNIX` `SCM_RIGHTS` 原地 `execveat` 接管与失败回滚（场景 C）；PID 1 `Native -> EMU` 强制以 `emu_waiter` 保活防 `zap_pid_ns_processes` 误杀子进程；`emu_waiter` 再次 `EMU -> Native` 原地经 `UKN_EXEC_REPLACE` 换像避免 `set_tid` 撞号。[guest_process.h](native/module/guest_process.h) 按同 `ukn_pidns` 判定本地 `kill`/`getppid`/`getpgid`/`getsid`，非同 pidns Native 目标转发 Guest，保护 Anchor 不被误伤。
+4. **双平台验收**：WSL2 Linux 6.6.114 x86-64 与 OrbStack Linux 7.2.12 AArch64 上全量 [verify.sh](native/tests/native-proxy/verify.sh)（含新增 [pidns.py](native/tests/native-proxy/pidns.py) 与 `check.sh` UP/SMP）、[nest-go.py](native/tests/native-proxy/nest-go.py) 及非 root `uid=1000` [dynamic-limit-nonroot.py](native/tests/native-proxy/dynamic-limit-nonroot.py) + `pidns.py` 全部 100% 通过，`set_tid_collisions=0`、`pidns_active=0`、`bindings=0`、`sessions=0`，模块干净卸载。
 
 ## 源码参考
 

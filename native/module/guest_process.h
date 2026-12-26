@@ -42,10 +42,12 @@ struct waiter_target {
 };
 
 /* A leader can already have exited while a sibling is still running.
- * Check all live bindings in this launch tree under the session lock.
+ * When b->pidns is set (flat Level-1 PIDNS mode), match any live Native task
+ * in the same session and pidns across all launch trees (excluding Anchor PID 1,
+ * which is never in s->members). Otherwise fall back to same-family matching.
  * Waiters are guaranteed to be the sole active binding for their TGID.
  */
-static bool native_family_member(struct binding *b, struct pid *tgid,
+static bool native_domain_member(struct binding *b, struct pid *tgid,
 				 struct waiter_target *waiter)
 {
 	struct session *s = b->session;
@@ -54,16 +56,17 @@ static bool native_family_member(struct binding *b, struct pid *tgid,
 
 	spin_lock(&s->lock);
 	list_for_each_entry(other, &s->members, member) {
-		if (other->state == BIND_ACTIVE && other->family == b->family &&
-		    other->tgid == tgid) {
-			if (waiter && other->emu_waiter) {
-				waiter->task = other->task;
-				waiter->slot = other->slot;
-				waiter->generation = other->generation;
-			}
-			found = true;
-			break;
+		if (other->state != BIND_ACTIVE || other->tgid != tgid)
+			continue;
+		if (b->pidns ? other->pidns != b->pidns : other->family != b->family)
+			continue;
+		if (waiter && other->emu_waiter) {
+			waiter->task = other->task;
+			waiter->slot = other->slot;
+			waiter->generation = other->generation;
 		}
+		found = true;
+		break;
 	}
 	spin_unlock(&s->lock);
 	return found;
@@ -74,8 +77,12 @@ static bool native_process_query_call(unsigned int nr)
 	return nr == __NR_getppid || nr == __NR_getpgid || nr == __NR_getsid;
 }
 
-/* Queries run locally without allocating a 68 KiB transport frame. */
-static long native_process_query(struct binding *b, unsigned int nr, const unsigned long *args)
+/* Queries run locally without allocating a 68 KiB transport frame when the
+ * target is a live Native task in our PID domain. In PIDNS mode, return false
+ * to forward to Guest when the parent/target is outside Native (e.g. EMU).
+ */
+static bool native_process_query(struct binding *b, unsigned int nr,
+				 const unsigned long *args, long *out)
 {
 	struct pid *pid;
 	struct task_struct *target;
@@ -83,42 +90,73 @@ static long native_process_query(struct binding *b, unsigned int nr, const unsig
 	long ret = -ESRCH;
 
 	if (nr == __NR_getppid) {
+		bool local;
+
 		rcu_read_lock();
 		pid = task_tgid(rcu_dereference(current->real_parent));
-		/* The launcher itself is outside the application's PID domain. */
-		number = native_family_member(b, pid, NULL) ? pid_vnr(pid) : 0;
+		local = native_domain_member(b, pid, NULL);
+		number = local ? pid_vnr(pid) : 0;
 		rcu_read_unlock();
-		return number;
+		if (local || !b->pidns) {
+			*out = number;
+			return true;
+		}
+		return false;
 	}
 	number = args[0];
-	if (number < 0)
-		return -ESRCH;
+	if (number < 0) {
+		*out = -ESRCH;
+		return true;
+	}
 	pid = find_get_pid(number);
-	if (!pid)
-		return -ESRCH;
+	if (!pid) {
+		if (!b->pidns) {
+			*out = -ESRCH;
+			return true;
+		}
+		return false;
+	}
 	rcu_read_lock();
 	target = pid_task(pid, PIDTYPE_PID);
-	if (target && native_family_member(b, task_tgid(target), NULL))
+	if (target && native_domain_member(b, task_tgid(target), NULL))
 		ret = pid_vnr(nr == __NR_getpgid ? task_pgrp(target) : task_session(target));
 	rcu_read_unlock();
 	put_pid(pid);
-	return ret;
+	if (ret >= 0 || !b->pidns) {
+		*out = ret;
+		return true;
+	}
+	return false;
 }
 
 /* Keep the routing decision stable through local delivery, but never
  * hold signal_lock across a guest RPC. A waiter carries the original
  * child's host identity until the emulated process exits.
  */
-static long signal_member(struct binding *b, struct pid *pid, const unsigned long *args)
+static long signal_member(struct binding *b, struct pid *pid, const unsigned long *args,
+			  bool *found_out)
 {
 	struct waiter_target waiter = { };
+	struct pid *tgid = pid;
+	struct task_struct *t;
 	int ret;
 
+	rcu_read_lock();
+	t = pid_task(pid, PIDTYPE_PID);
+	if (t)
+		tgid = get_pid(task_tgid(t));
+	else
+		tgid = get_pid(pid);
+	rcu_read_unlock();
+
 	mutex_lock(&b->session->signal_lock);
-	ret = native_family_member(b, pid, &waiter) ? 0 : -ESRCH;
+	ret = native_domain_member(b, tgid, &waiter) ? 0 : -ESRCH;
+	if (found_out)
+		*found_out = (ret == 0);
 	if (!ret && !waiter.task)
-		ret = kill_pid(pid, (int)args[1], 0);
+		ret = kill_pid(tgid, (int)args[1], 0);
 	mutex_unlock(&b->session->signal_lock);
+	put_pid(tgid);
 	if (waiter.task) {
 		struct ukn_slot *slot = b->data;
 		struct ukn_response resp;
@@ -136,6 +174,7 @@ static long signal_member(struct binding *b, struct pid *pid, const unsigned lon
 
 /* Snapshot each TGID once, even if several threads are bound. Never
  * pass a group number or a broadcast to the host signal API.
+ * Anchor PID 1 is not in s->members and can never be signalled here.
  */
 static long signal_members(struct binding *b, pid_t number, const unsigned long *args)
 {
@@ -159,7 +198,9 @@ retry:
 	group = number < -1 ? find_get_pid(-number) : get_pid(task_pgrp(current));
 	spin_lock(&s->lock);
 	list_for_each_entry(other, &s->members, member) {
-		if (other->state != BIND_ACTIVE || other->family != b->family)
+		if (other->state != BIND_ACTIVE)
+			continue;
+		if (b->pidns ? other->pidns != b->pidns : other->family != b->family)
 			continue;
 		if (number != -1 && (!group || task_pgrp(other->thread) != group))
 			continue;
@@ -192,7 +233,7 @@ retry:
 	if (self)
 		targets[count++] = get_pid(b->tgid);
 	for (i = 0; i < count; i++) {
-		int err = signal_member(b, targets[i], args);
+		int err = signal_member(b, targets[i], args, NULL);
 
 		put_pid(targets[i]);
 		if (!err || result == -ESRCH)
@@ -211,6 +252,7 @@ static long native_process_kill(struct binding *b, const unsigned long *args)
 {
 	pid_t number = args[0];
 	struct pid *pid;
+	bool found = false;
 	long ret;
 
 	if (!valid_signal((int)args[1]))
@@ -218,11 +260,27 @@ static long native_process_kill(struct binding *b, const unsigned long *args)
 	if (number <= 0)
 		return signal_members(b, number, args);
 	pid = find_get_pid(number);
-	if (!pid)
+	if (pid) {
+		ret = signal_member(b, pid, args, &found);
+		put_pid(pid);
+		if (found || !b->pidns)
+			return ret;
+	} else if (!b->pidns) {
 		return -ESRCH;
-	ret = signal_member(b, pid, args);
-	put_pid(pid);
-	return ret;
+	}
+	/* Target is not an active Native task in b->pidns (e.g. EMU process or
+	 * Guest PID 1 while Host PID 1 is Anchor): forward to Guest.
+	 */
+	{
+		struct ukn_slot *slot = b->data;
+		struct ukn_response resp;
+
+		memset(slot->args, 0, sizeof(slot->args));
+		slot->args[0] = (u64)number;
+		slot->args[1] = args[1];
+		ret = exchange_pull(b, UKN_SYSCALL, __NR_kill, 0, 0, &resp);
+		return ret ?: resp.result;
+	}
 }
 
 #endif

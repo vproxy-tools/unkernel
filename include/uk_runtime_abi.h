@@ -113,6 +113,7 @@ enum uk_yield_kind {
     UK_YIELD_NATIVE_REG_POOL = 29, /* a0: u64 slot GPAs array GPA, a1: count, a2: 0 */
     UK_YIELD_NATIVE_REG_RING = 30, /* a0: ring GPA, a1: ring bytes, a2: 0 */
     UK_YIELD_NATIVE_RING_WAKE = 31, /* a0: ring slot index, a1: 0, a2: 0 */
+    UK_YIELD_NATIVE_PID_MAX = 32, /* returns host /proc/sys/kernel/pid_max */
 };
 
 struct uk_kernel_reg {

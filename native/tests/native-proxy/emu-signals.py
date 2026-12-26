@@ -65,7 +65,7 @@ def check(cpus):
     # restart and leader cases must all interrupt an in-flight read.
     assert delta['guest_signals'] == 7 and delta['cancellations'] >= 3, delta
     assert delta['thread_creates'] == delta['thread_reports'] == 1, delta
-    print('PASS', kernel, 'EMU to Native SI_USER with si_pid=0', delta)
+    print('PASS', kernel, 'EMU to Native SI_USER with unified si_pid', delta)
 
 
 if __name__ == '__main__':

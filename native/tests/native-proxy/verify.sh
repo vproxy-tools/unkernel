@@ -15,7 +15,7 @@ case ${1:-} in
         bash "$here/build.sh"
         for suite in libc dynamic files paths file-ops compat maps sockets socket-options socket-signals \
                      waits messages interfaces rights rights-exec runtime-dup process unshare \
-                     splice file-hold reexec exec-emu child-emu exec-shared emu-signals emu-groups; do
+                     splice file-hold reexec exec-emu child-emu exec-shared emu-signals emu-groups pidns; do
             bash "$here/build-$suite.sh"
         done
         cc -O2 -Wall -Wextra -Werror "$here/emu-pidfd.c" -o "$out/emu-pidfd-native"
@@ -55,7 +55,7 @@ python3 -B "$here/threads.py" --direct
 for suite in files paths file-ops compat maps map-lifetime sockets socket-options socket-signals \
              waits wait-lifetime messages rights rights-exec runtime-dup process process-races \
              unshare splice reexec exec-lifetime exec-emu child-emu exec-shared waiter-lifetime \
-             exec-threads emu-signals emu-groups emu-pidfd signal-exec parallel \
+             exec-threads emu-signals emu-groups emu-pidfd signal-exec pidns parallel \
              mount threads limits libc dynamic pressure; do
     echo "Running $suite"
     python3 -B "$here/$suite.py"
@@ -89,10 +89,13 @@ transport = counters(('waiting_space', 'awaiting_replies', 'queued_controls', 'q
                       'active_windows', 'pool_bytes', 'private_bytes', 'cached_bytes'))
 assert not any(transport.values()), transport
 counts = counters(('bindings', 'sessions', 'pending_requests', 'streams', 'active_maps',
+                   'pidns_active', 'pidns_created', 'pidns_reclaimed',
+                   'pid1_takeovers', 'set_tid_retries', 'set_tid_collisions',
                    'guest_maps', 'guest_faults', 'guest_drops',
                    'guest_installs', 'guest_closes', 'runtime_opens', 'runtime_closes',
                    'thread_creates', 'thread_reports', 'thread_failures', 'cancellations',
                    'reexecs', 'reexec_failures', 'reexec_emu', 'emu_waits', 'guest_signals'))
 assert counts['runtime_opens'] == counts['runtime_closes'], counts
+assert counts['pidns_active'] == 0 and counts['pidns_created'] == counts['pidns_reclaimed'], counts
 print('PASS all native proxy checks', counts)
 PY

@@ -65,7 +65,7 @@ def check(cpus):
     delta = {key: after[key] - before[key] for key in before}
     # Four USR signals to Native receivers, two to the returning child, and SIGTERM. The
     # unprivileged sender can only reach the matching EMU group member.
-    assert delta == dict(guest_signals=7, thread_creates=8, thread_reports=8, reexecs=2, emu_waits=3,
+    assert delta == dict(guest_signals=5, thread_creates=8, thread_reports=8, reexecs=2, emu_waits=3,
                          thread_failures=0), delta
     print('PASS', kernel, 'mixed EMU and Native process groups', delta)
 

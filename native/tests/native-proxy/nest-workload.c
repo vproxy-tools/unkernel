@@ -66,8 +66,8 @@ int main(int argc, char **argv)
             pause();
     }
 
-    /* 1. PID isolation check: parent Unkernel must be outside our PID family. */
-    CHECK(getppid() == 0);
+    /* 1. PID alignment check: getppid() returns our Guest EMU parent PID (>0). */
+    CHECK(getppid() > 0);
 
     /* 2. Multi-threaded pthread + futex test. */
     pthread_t th[4];

@@ -19,7 +19,7 @@ static int byte_options(int fd)
 	memcpy(large, &one, sizeof(one));
 	CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_CORK, large, 65536));
 	if (setsockopt(fd, IPPROTO_TCP, TCP_CORK, large, sizeof(large)))
-		CHECK(errno == EINVAL && !getppid());
+		CHECK(errno == EINVAL && getenv("KW_TEST_NATIVE"));
 	large[sizeof(one)] = 0x5a;
 	CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_CORK, large, &capacity));
 	CHECK(capacity == sizeof(one) && large[sizeof(one)] == 0x5a);

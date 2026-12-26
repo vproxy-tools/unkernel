@@ -338,7 +338,9 @@ int main(int argc, char **argv)
     guest = !strcmp(argv[1], "guest");
     identity(0);
     if (guest) {
-        FAILS(kill(1, 0), ESRCH);
+        /* With unified PIDNS, Guest PID 1 (EMU init) is visible via kill(1, 0),
+         * while kill(-1, 0) only targets other Native tasks in this pidns (none). */
+        CHECK(!kill(1, 0));
         FAILS(kill(-1, 0), ESRCH);
     }
     int limit = atoi(argv[2]);

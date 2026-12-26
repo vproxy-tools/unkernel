@@ -89,7 +89,15 @@ static int run_child(void)
     errno = 0;
     CHECK(ioctl(sfd, _IOW('U', 0x8c, __u32), &dummy_w) == -1 && errno == ENOTTY);
 
-    /* 4. UKN_BIND_SLOT followed by FD swap before execveat MUST fail with -EACCES! */
+    /* 4. Delegated nested session: UKN_SET_PID1_IMAGE returns 0 (shares root),
+     *    UKN_SPAWN_NEXT is strictly forbidden (-EPERM, only U0 root Spawner),
+     *    and obsolete UKN_BIND_SLOT from inside BIND_ACTIVE returns -EBUSY. */
+    struct ukn_pid1_image p1 = { 0 };
+    CHECK(ioctl(sfd, UKN_SET_PID1_IMAGE, &p1) == 0);
+    struct ukn_spawn_task sp = { 0 };
+    errno = 0;
+    CHECK(ioctl(sfd, UKN_SPAWN_NEXT, &sp) == -1 && errno == EPERM);
+
     pid_t cpid = fork();
     CHECK(cpid >= 0);
     if (cpid == 0) {
@@ -97,24 +105,15 @@ static int run_child(void)
         struct ukn_bind bind = {
             .slot = 2, .generation = 5,
             .streams = UKN_STREAM(0) | UKN_STREAM(1) | UKN_STREAM(2),
-            .image_fd = 1, /* placeholder FD 1 */
+            .image_fd = 1,
         };
-        CHECK(ioctl(sfd, UKN_BIND_SLOT, &bind) == 0);
-        /* Slot 2 is now RESERVED (state == 1) on delegated session. */
-        __u32 bst = 2;
-        CHECK(ioctl(sfd, UKN_SLOT_STATE, &bst) == -1 && errno == EPERM);
-        /* Attempt execveat on a DIFFERENT placeholder FD 2 (FD-swap attack!). */
-        char *const argv[] = { "swap", NULL };
-        char *const envp[] = { NULL };
         errno = 0;
-        long rc = syscall(SYS_execveat, 2, "", argv, envp, AT_EMPTY_PATH);
-        CHECK(rc == -1 && errno == EACCES);
+        CHECK(ioctl(sfd, UKN_BIND_SLOT, &bind) == -1 && errno == EBUSY);
         _exit(42);
     }
     int status = 0;
     CHECK(waitpid(cpid, &status, 0) == cpid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
 
-    /* After child exit, pending_handoff was rolled back cleanly (slot 2 -> state 0). */
     st = 2;
     CHECK(ioctl(sfd, UKN_SLOT_STATE, &st) == 0 && st == 0);
 
@@ -211,7 +210,7 @@ int main(int argc, char **argv)
     struct ukn_request req = next_event(session);
     CHECK(req.type == UKN_EXEC && req.slot == 0);
 
-    int seen_delegate = 0, seen_resolve = 0, seen_fd_swap_eacces = 0, seen_clone_result = 0;
+    int seen_delegate = 0, seen_resolve = 0, seen_clone_result = 0;
     int delegated_fd = -1;
     int child_exited = 0, parent_exited = 0;
     static struct ukn_slot slot;
@@ -284,11 +283,6 @@ int main(int argc, char **argv)
 #endif
                        ) {
                 reply(session, &req, UKN_CONTINUE_REPORT, 0, 1, 1);
-            } else if (req.nr == SYS_execveat) {
-                /* snapshot_exec already rejected the FD-swap attack with -EACCES! */
-                CHECK(req.result == -EACCES);
-                seen_fd_swap_eacces++;
-                reply(session, &req, UKN_RETURN, -EACCES, 0, 0);
             } else if (req.nr == SYS_write && slot.args[0] == 2) {
                 fwrite(slot.data, 1, req.input_len, stderr);
                 reply(session, &req, UKN_RETURN, (long)req.input_len, 0, 0);
@@ -303,8 +297,8 @@ int main(int argc, char **argv)
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(close(session) == 0);
-    CHECK(seen_delegate == 1 && seen_resolve == 1 && seen_fd_swap_eacces == 1 &&
+    CHECK(seen_delegate == 1 && seen_resolve == 1 &&
           seen_clone_result == 1 && child_exited == 1);
-    puts("PASS direct session delegation, zero-hop local fops, pending_handoff FD-swap & UKN_RESOLVE_EXEC");
+    puts("PASS direct session delegation, zero-hop local fops, flat-spawn auth & UKN_RESOLVE_EXEC");
     return 0;
 }

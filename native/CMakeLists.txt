@@ -51,7 +51,35 @@ add_library(libunkernel SHARED
 
 target_compile_definitions(libunkernel PRIVATE UK_BUILD_DLL)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(libunkernel PRIVATE runtime/native_spawn.c)
+    set(UK_PID1_BIN "${CMAKE_CURRENT_BINARY_DIR}/generated/uk-pid1")
+    set(UK_PID1_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/uk_pid1_bin.h")
+    add_custom_command(
+        OUTPUT "${UK_PID1_BIN}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        COMMAND "${CMAKE_C_COMPILER}"
+            -O2 -s -nostdlib -static
+            -fno-stack-protector -fno-asynchronous-unwind-tables
+            -Wall -Wextra -Werror
+            -Wl,--build-id=none -Wl,-z,max-page-size=4096 -Wl,-z,noseparate-code
+            -o "${UK_PID1_BIN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/pid1_helper.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/pid1_helper.c"
+        COMMENT "Building freestanding static uk-pid1 ELF"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${UK_PID1_HDR}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${UK_PID1_BIN}"
+            "-DOUTPUT=${UK_PID1_HDR}"
+            "-DSYMBOL=uk_pid1_elf"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
+        DEPENDS "${UK_PID1_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
+        COMMENT "Embedding uk-pid1 ELF into uk_pid1_bin.h"
+        VERBATIM
+    )
+    target_sources(libunkernel PRIVATE runtime/native_spawn.c "${UK_PID1_HDR}")
+    target_include_directories(libunkernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 endif()
 target_include_directories(libunkernel
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../include"

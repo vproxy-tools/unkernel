@@ -117,7 +117,7 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < 32; i++)
         run(i, argv[1], argv[2]);
-    if (!getppid() || getenv("UK_GUEST"))
+    if (access("/proc/kw_native_stats", F_OK) == 0 || getenv("UK_GUEST"))
         run_rejected(argv[1], argv[2]);
     puts("PASS-SIGNAL-EXEC");
     return 0;

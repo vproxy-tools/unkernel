@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 12U
+#define UKN_VERSION 13U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -35,6 +35,13 @@ struct ukn_memory {
 #define UKN_RING_WAIT _IOWR('U', 0x98, struct ukn_ring_wait)
 #define UKN_WAKE_VCPU _IO('U', 0x99)
 #define UKN_RING_COMMIT _IOW('U', 0x9a, __u32)
+#define UKN_SET_PID1_IMAGE _IOW('U', 0x9b, struct ukn_pid1_image)
+#define UKN_LAUNCH_NATIVE  _IOW('U', 0x9c, struct ukn_launch_native)
+#define UKN_SPAWN_NEXT     _IOWR('U', 0x9d, struct ukn_spawn_task)
+#define UKN_SPAWN_ANCHOR   _IOWR('U', 0x9e, struct ukn_spawn_task)
+#define UKN_SPAWN_CHILD    _IOWR('U', 0x9f, struct ukn_spawn_task)
+#define UKN_SPAWN_SETUP    _IOW('U', 0xa0, __u64)
+#define UKN_SPAWN_COMPLETE _IOW('U', 0xa1, struct ukn_spawn_done)
 /* Deprecated ioctl numbers 0x81, 0x83, 0x85, 0x87, 0x88, 0x8c must not be reused. */
 #define UKN_STOP       _IO('U', 0x82)
 #define UKN_BIND_SLOT  _IOW('U', 0x84, struct ukn_bind)
@@ -53,6 +60,8 @@ struct ukn_provide_exec {
 struct ukn_signal {
     __u64 task;
     __u32 sig, flags;
+    __s32 sender_pid;
+    __u32 reserved;
 };
 
 struct ukn_bind {
@@ -154,8 +163,9 @@ struct ukn_exec {
     __u32 slot, generation, argc, envc, bytes, kind;
     union {
         struct {
-            __u32 streams, reserved;
-            __u64 blocked, ignored; /* Linux signal bitmaps for the initial launcher */
+            __u32 streams, target_pid;     /* Guest task_tgid_vnr(current) */
+            __u64 blocked, ignored;        /* Linux signal bitmaps for the initial launcher */
+            __u64 guest_pidns_id;          /* Guest task_active_pid_ns(current)->ns.inum */
         } launch;
         struct {
             __u64 task, id;
@@ -451,5 +461,46 @@ struct ukn_ring_config {
 struct ukn_ring_wait {
     __s64 timeout_ns;
     __u32 out_flags;
+    __u32 reserved;
+};
+
+/* Flat Level-1 PIDNS + U0 Spawner protocol (ABI v13). */
+#define UKN_SETUP_PID1_FD  (~0ULL)
+#define UKN_PID1_MAGIC     0x554B5031U /* "UKP1" */
+
+struct ukn_pid1_image {
+    __u64 addr;
+    __u32 len, reserved;
+};
+
+struct ukn_launch_native {
+    __u64 guest_pidns_id, strings;
+    __u64 blocked, ignored;
+    __u32 slot, generation, streams, target_pid;
+    __u32 argc, envc, bytes;
+    __s32 exe_fd;
+};
+
+#define UKN_SPAWN_OP_ANCHOR    1U
+#define UKN_SPAWN_OP_CHILD     2U
+#define UKN_SPAWN_OP_TAKEOVER  3U
+#define UKN_SPAWN_OP_REAP      4U
+
+#define UKN_SPAWN_F_NEW_PIDNS  (1U << 0) /* target_pid == 1 creates new Level-1 pidns */
+
+struct ukn_spawn_task {
+    __u64 work_id, pns_id;
+    __u64 blocked, ignored;
+    __u64 strings_buf;
+    __u32 strings_cap;
+    __u32 op, target_pid, argc, envc, bytes;
+    __s32 exe_fd;
+    __s32 reap_pid;
+    __u32 flags, reserved;
+};
+
+struct ukn_spawn_done {
+    __u64 work_id;
+    __s32 error;
     __u32 reserved;
 };

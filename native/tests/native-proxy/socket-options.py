@@ -22,12 +22,13 @@ def check(cpus, emu_only):
             before = counters(('runtime_opens', 'runtime_closes'))
             emu = mode == 'emu'
             exe = '/work/socket-options' + ('-emu' if emu else '')
+            env_prefix = 'KW_TEST_LINUX_HOST=1' if emu else 'KW_TEST_LINUX_HOST=1 KW_TEST_NATIVE=1'
             cmd = [out / 'unkernel', '--dll', out / 'build/Release/libunkernel.so',
                    '--kernel', out / kernel, '--initrd', out.parent / 'base.cpio',
                    '--cpus', str(cpus), '--distro', 'none', '--user', 'root',
                    '--syscall-mount', f'{root}:/work:' + ('r' if emu else 'rx'),
                    '--syscall-netns=worknet', '--no-net', '--timeout', '30s',
-                   '--exec', f'KW_TEST_LINUX_HOST=1 {exe}']
+                   '--exec', f'{env_prefix} {exe}']
             proc = subprocess.run(cmd, capture_output=True, timeout=45)
             (out / f'socket-options-{mode}-{cpus}.log').write_bytes(proc.stdout + proc.stderr)
             if proc.returncode or not proc.stdout.endswith(b'PASS-OPTIONS\n'):

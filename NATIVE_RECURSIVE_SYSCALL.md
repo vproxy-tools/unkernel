@@ -536,3 +536,13 @@ if (rb && rb->state == RELAY_ACTIVE) {
 - **ABI v9 `UKN_EXCHANGE` 与调度直投**：`transport` 线程常驻 `UKN_EXCHANGE(RECV | PULL_INLINE)` 配合 4 × 68 KiB 预拉取缓冲池（`UK_YIELD_NATIVE_TAKE_FRAME`），vCPU 线程直发 `UKN_EXCHANGE(REPLY | PUSH_DATA)`（`UK_YIELD_NATIVE_REPLY`），热路径 0 次 `poll()`、0 次 `UKN_TRANSFER`；叠加 `UK_CFG_FLAG_C_IDLE_WAIT` 与 `native_irq` 数据面直投，双平台实测：
   - **WSL2 Linux 6.6 x86-64**：$U_0$ UP `read(/dev/zero)` 由 149 µs 降至 **61.7 µs**、SMP 由 294 µs 降至 **69.4 µs**，$U_5$（第 6 层）**13.43 s** 流畅启动（层内 `54.7 µs`），$U_9$（第 10 层）**23.46 s** 稳定启动且层内仍为 **$48.2\text{ µs}$（$O(1)$ 恒定）**。
   - **OrbStack Linux 7.2.12 AArch64**：$U_0$ UP `read(/dev/zero)` **30.3 µs**（启动 `0.47 s`）、SMP **46.4 µs**（`stat` `23.1 µs`），$U_5$（第 6 层）**3.32 s** 流畅启动（层内 `26.6 µs`），$U_9$（第 10 层）**6.34 s** 稳定启动且层内仍为 **$38.1\text{ µs}$（$O(1)$ 恒定）**、跨层 10 跳 `pread(kwfilefs)` 为 `643.5 µs`（严格线性 $O(N)$），全量 `verify.sh`、`nest-go.py`、`dynamic-limit-nonroot.py` 及安全专项测试 100% 通过、卸载零泄漏。
+
+---
+
+### 扁平 Level-1 PIDNS 与统一 PID/TID（ABI v13，已实施，2026-12-26）
+
+在直投会话委派基础上，ABI v13 将整棵嵌套树共享的 `ukn_quota` 升级为 `ukn_root`，并将全部层（$S_0, S_1, \dots, S_k$）的 Native 进程创建统一收口至根实例 $U_0$ 的专用 Level-0 Spawner 线程（完整设计见 [NATIVE_SYSCALL_PIDNS.md](NATIVE_SYSCALL_PIDNS.md)）：
+
+- **彻底扁平 `L_base + 1` 拓扑**：无论递归深度为几层，任意层 $U_k$ 的每一个 Guest `pid_namespace`（按 Linux 7.3 单调 64 位 `ns.ns_id` 键控）均在 $U_0$ 所在的 `L_base` 下创建为平级兄弟 Level-1 Host pidns（由内嵌无 libc 静态 C ELF `uk-pid1` 占位），彻底消除嵌套外层 PID 撞号，并突破 Linux `MAX_PID_NS_LEVEL=32` 深度限制。
+- **消除 `pending_handoff` / `commit_handoff`**：任意子会话 $S_k$ 通过 `UKN_LAUNCH_NATIVE` 经严格无环 DAG（阶段 1 `resolve_exec_file` 沿父链验证 `:rx` $\to$ 阶段 2 入队 `root->spawn_queue` 由 $U_0$ Spawner 一步绑定至 $S_k$ 并注入 `set_tid = [guest_tgid]`）直接拉起，无需再经由外层 `outer_b->pending_handoff` 临时借道；强杀中间层 $U_1$ 仅清空 $S_1$ 下全部 pidns 与进程，强杀 $U_0$ 全树零孤儿零僵尸。
+- **双平台全量嵌套验收（2026-12-26）**：在 WSL2 Linux 6.6.114 x86-64 与 OrbStack Linux 7.2.12 AArch64 上，root 与非 root（`uid=1000`）模式下 `nest-go.py`（UP $d=0..3$、SMP $d=1..2$、纯 Go NAT、三层 PTY `U0->U1->U2`、`SIGKILL U0/U1`）、`dynamic-limit-nonroot.py`（全层零 root `U0->U1->U2`）与 `pidns.py`（`U0->U1` 并发零撞号与双层 PID/TID 对齐）全部 100% 通过（`set_tid_collisions=0`、`pidns_active=0`、`bindings=0`、`sessions=0`）。

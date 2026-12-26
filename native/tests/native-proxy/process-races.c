@@ -140,7 +140,7 @@ static void snapshots(void)
             CHECK(flags == 0 || flags == FD_CLOEXEC);
         }
     }
-    if (!getppid())
+    if (access("/proc/kw_native_stats", F_OK) == 0)
         FAILS(syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0), EOPNOTSUPP);
     atomic_store(&stop, 1);
     CHECK(!pthread_join(thread, NULL) && atomic_load(&rounds) > 1);
@@ -163,12 +163,14 @@ static void rollback(void)
     }
 }
 
-/* Two independent execs share the VM and communicate over a guest pipe.
- * The writer stays alive until the reader has tested its real PID. */
+/* Two independent execs in the same Guest pidns share the same flat Level-1
+ * Host pidns and communicate over a guest pipe. Cross-family visibility allows
+ * kill(pid, 0), getpgid(pid), getsid(pid), and kill(-1, 0) while waitpid()
+ * remains restricted to real children (ECHILD). */
 static void separate_trees(int writer)
 {
     pid_t pid = getpid();
-    CHECK(getppid() == 0 && !kill(pid, 0));
+    CHECK(getppid() > 0 && !kill(pid, 0));
     if (writer) {
         CHECK(write(STDOUT_FILENO, &pid, sizeof(pid)) == sizeof(pid));
         for (int i = 0; i < 500; ++i) {
@@ -184,12 +186,12 @@ static void separate_trees(int writer)
     }
     CHECK(read(STDIN_FILENO, &pid, sizeof(pid)) == sizeof(pid));
     CHECK(pid > 0 && pid != getpid());
-    FAILS(kill(pid, 0), ESRCH);
+    CHECK(!kill(pid, 0));
     CHECK(getpgrp() == getpid() && getsid(0) == getpid());
-    FAILS(kill(-pid, 0), ESRCH);
-    FAILS(getpgid(pid), ESRCH);
-    FAILS(getsid(pid), ESRCH);
-    FAILS(kill(-1, 0), ESRCH);
+    CHECK(!kill(-pid, 0));
+    CHECK(getpgid(pid) == pid);
+    CHECK(getsid(pid) == pid);
+    CHECK(!kill(-1, 0));
     FAILS(waitpid(pid, NULL, WNOHANG), ECHILD);
     int fd = open("ack", O_WRONLY | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0 && !close(fd));

@@ -549,6 +549,7 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         case UK_YIELD_NATIVE_REG_POOL:
         case UK_YIELD_NATIVE_REG_RING:
         case UK_YIELD_NATIVE_RING_WAKE:
+        case UK_YIELD_NATIVE_PID_MAX:
             req->basic.ret = vc->ctx.yield_ret = vm_native_call(vm, vc->cpu_id, req);
             continue;
 #endif
@@ -1152,6 +1153,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_NATIVE_REG_POOL:
         case UK_YIELD_NATIVE_REG_RING:
         case UK_YIELD_NATIVE_RING_WAKE:
+        case UK_YIELD_NATIVE_PID_MAX:
             req->basic.ret = cpu0->ctx.yield_ret = vm_native_call(vm, 0, req);
             continue;
 #endif

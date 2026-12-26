@@ -110,10 +110,10 @@ int main(int argc, char **argv)
 {
     char sender[32];
     CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "forwarded")));
-    snprintf(sender, sizeof(sender), "%d", argc == 3 ? 0 : getpid());
+    snprintf(sender, sizeof(sender), "%d", getpid());
     char *modes[] = {"interrupt", "restart", "blocked", "ignore", "term", "kill", "leader"};
     for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i)
-        run_case(argv[1], modes[i], sender);
+        run_case(argv[1], modes[i], argc == 3 ? "forwarded" : sender);
     return 0;
 }
 
@@ -188,8 +188,12 @@ static void *survivor(void *unused)
 int main(int argc, char **argv)
 {
     CHECK(argc == 3 && getpid() == syscall(SYS_gettid));
-    expected_pid = atoi(argv[2]);
-    CHECK(getppid() == expected_pid);
+    int forwarded = !strcmp(argv[2], "forwarded");
+    expected_pid = forwarded ? 0 : atoi(argv[2]);
+    if (forwarded)
+        CHECK(getppid() > 1);
+    else
+        CHECK(getppid() == expected_pid);
     if (!strcmp(argv[1], "leader")) {
         pthread_t thread;
         leader = pthread_self();

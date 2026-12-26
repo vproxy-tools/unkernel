@@ -84,3 +84,4 @@ wasm-replace-multi-hop-native-relay-with-direct-sess.patch
 wasm-upgrade-native-proxy-to-ABI-v9-UKN_EXCHANGE-wit.patch
 wasm-use-kernel-buffers-for-native-syscall-forwardin.patch
 wasm-exchange-native-calls-through-the-arena-ring.patch
+wasm-align-native-task-IDs-with-the-guest-PID-namesp.patch

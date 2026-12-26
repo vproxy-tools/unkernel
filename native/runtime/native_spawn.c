@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "internal.h"
 #include "uk_native.h"
+#include "uk_pid1_bin.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -47,12 +49,12 @@ UK_STATIC_ASSERT(offsetof(struct ukn_slot, reserved) == 2280, "native reserved A
 UK_STATIC_ASSERT(offsetof(struct ukn_slot, data) == UKN_PAGE_SIZE, "native data ABI");
 UK_STATIC_ASSERT(sizeof(struct ukn_slot) == UKN_SLOT_SIZE, "native slot ABI");
 UK_STATIC_ASSERT(UK_MAX_CPUS <= UKN_MAX_CPUS, "native vCPU limit");
-UK_STATIC_ASSERT(sizeof(struct ukn_exec) == 64, "native exec ABI");
+UK_STATIC_ASSERT(sizeof(struct ukn_exec) == 72, "native exec ABI");
 UK_STATIC_ASSERT(sizeof(struct ukn_exec_input) == 40, "native exec input ABI");
 UK_STATIC_ASSERT(sizeof(struct ukn_stage_exec) == 48, "native staged image ABI");
 UK_STATIC_ASSERT(sizeof(struct ukn_provide_exec) == 32, "native provide exec ABI");
 UK_STATIC_ASSERT(sizeof(struct ukn_exchange) == 144, "native exchange ABI");
-UK_STATIC_ASSERT(sizeof(struct ukn_signal) == 16, "native signal ABI");
+UK_STATIC_ASSERT(sizeof(struct ukn_signal) == 24, "native signal ABI");
 
 #define UKN_PREFETCH_SLOTS 4U
 
@@ -83,31 +85,33 @@ struct launch_job {
     struct launch_job *next;
     struct ukn_exec exec;
     char *strings;
-    char *args[]; /* empty for UKN_EXEC_REPLACE */
-};
-
-/* A leader can exit long before its thread group becomes waitable. */
-struct child {
-    struct child *next;
-    pid_t pid;
-    uint32_t generation;
 };
 
 struct launch_record {
-    struct child *child;
     struct launch_job *job;
+};
+
+struct pid1_takeover_hdr {
+    uint32_t magic;
+    uint32_t argc;
+    uint32_t envc;
+    uint32_t bytes;
+    uint64_t work_id;
+    uint64_t blocked;
+    uint64_t ignored;
 };
 
 struct uk_native {
     int fd;
-    pthread_t reader, launcher;
+    int has_spawner;
+    uint32_t host_pid_max;
+    pthread_t reader, launcher, spawner;
     pthread_mutex_t lock;
     pthread_cond_t work;
     struct ukn_config config;
     struct launch_record *records;
     unsigned records_cap;
     struct launch_job *first, *last;
-    struct child *exited;
     struct ukn_request *queue;
     unsigned reader_limit, capacity, max_capacity;
     unsigned head, count;
@@ -116,6 +120,25 @@ struct uk_native {
     int error;
     uk_atomic_i32_t stopping;
 };
+
+static uint32_t read_host_pid_max(void)
+{
+    int fd = open("/proc/sys/kernel/pid_max", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 32768U;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 32768U;
+    buf[n] = '\0';
+    unsigned long val = strtoul(buf, NULL, 10);
+    if (val < 32768UL)
+        val = 32768UL;
+    if (val > 4194304UL)
+        val = 4194304UL;
+    return (uint32_t)val;
+}
 
 static int ensure_records_locked(struct uk_native *n, unsigned slot)
 {
@@ -134,43 +157,6 @@ static int ensure_records_locked(struct uk_native *n, unsigned slot)
     n->records = grown;
     n->records_cap = new_cap;
     return 0;
-}
-
-static int reap_child(struct child *child, int options)
-{
-    pid_t rc;
-    do {
-        rc = waitpid(child->pid, NULL, options);
-    } while (rc < 0 && errno == EINTR);
-    if (!rc)
-        return 0;
-    free(child);
-    return 1;
-}
-
-static void sweep_exited_locked(struct uk_native *n)
-{
-    struct child *list = n->exited;
-    if (!list)
-        return;
-    n->exited = NULL;
-    pthread_mutex_unlock(&n->lock);
-    struct child *still = NULL;
-    while (list) {
-        struct child *next = list->next;
-        if (!reap_child(list, WNOHANG)) {
-            list->next = still;
-            still = list;
-        }
-        list = next;
-    }
-    pthread_mutex_lock(&n->lock);
-    while (still) {
-        struct child *next = still->next;
-        still->next = n->exited;
-        n->exited = still;
-        still = next;
-    }
 }
 
 static void enqueue_locked(struct uk_native *n, const struct ukn_request *event)
@@ -204,13 +190,10 @@ static void enqueue_locked(struct uk_native *n, const struct ukn_request *event)
         uk_a_store_rel_u32(&n->ring_ctrl->legacy_pending, 1);
 }
 
-/* Shared enqueue + empty-to-nonempty IRQ transition for launcher notifications. */
-static int enqueue_and_notify(uk_vm_t *vm, const struct ukn_request *events, size_t n_events,
-                              int handle_exit)
+static int enqueue_and_notify(uk_vm_t *vm, const struct ukn_request *events, size_t n_events)
 {
     struct uk_native *n = vm->native;
     int notify = !n->count;
-    (void)handle_exit;
     for (size_t i = 0; i < n_events; i++)
         enqueue_locked(n, &events[i]);
     int error = n->error;
@@ -287,7 +270,6 @@ static void *receive_events(void *arg)
             }
         }
 
-        struct child *reap_now = NULL;
         pthread_mutex_lock(&n->lock);
         if (ex.req.slot >= n->config.task_limit ||
             (ex.req.type != UKN_DROP_MAP && !ex.req.generation)) {
@@ -296,26 +278,11 @@ static void *receive_events(void *arg)
             uk_raise_irq_mask(vm, 1U << UKN_IRQ);
             break;
         }
-        if (ex.req.type == UKN_EXIT && ex.req.slot < n->records_cap) {
-            struct launch_record *record = &n->records[ex.req.slot];
-            struct child *child = record->child;
-            if (child && ex.req.generation == child->generation) {
-                record->child = NULL;
-                reap_now = child;
-            }
-        }
         int notify = !n->count;
         enqueue_locked(n, &ex.req);
         int err = n->error;
         pthread_mutex_unlock(&n->lock);
 
-        if (reap_now && !reap_child(reap_now, WNOHANG)) {
-            pthread_mutex_lock(&n->lock);
-            reap_now->next = n->exited;
-            n->exited = reap_now;
-            pthread_cond_broadcast(&n->work);
-            pthread_mutex_unlock(&n->lock);
-        }
         if (notify || err)
             uk_raise_irq_mask(vm, 1U << UKN_IRQ);
         if (err)
@@ -335,41 +302,47 @@ static void *receive_events(void *arg)
     return NULL;
 }
 
-/* A runtime may itself have missing standard streams. Reserve 0..2 for
- * the launcher's placeholders even when the kernel reuses those numbers. */
-static int above_stdio(int fd)
+static int move_fd_above(int fd, int min_fd)
 {
-    if (fd < 0 || fd > STDERR_FILENO)
+    if (fd < 0 || fd >= min_fd)
         return fd;
-    int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, min_fd);
     int error = errno;
     close(fd);
     errno = error;
     return moved;
 }
 
-/* Leave 0..2 empty for Guest streams. Keep only CLOEXEC descriptors. */
-static int close_inherited(int session, int report, int exe)
+static int above_stdio(int fd)
 {
-    unsigned keep[] = { session, report, exe };
-    unsigned start = 0;
-    for (unsigned i = 0; i < 3; i++) {
-        for (unsigned j = i + 1; j < 3; j++) {
+    return move_fd_above(fd, STDERR_FILENO + 1);
+}
+
+static int close_inherited_n(const unsigned *keep_in, unsigned count)
+{
+    unsigned keep[4];
+    for (unsigned i = 0; i < count; i++)
+        keep[i] = keep_in[i];
+    for (unsigned i = 0; i < count; i++) {
+        for (unsigned j = i + 1; j < count; j++) {
             if (keep[j] < keep[i]) {
                 unsigned tmp = keep[i];
                 keep[i] = keep[j];
                 keep[j] = tmp;
             }
         }
+    }
+    unsigned start = 0;
+    for (unsigned i = 0; i < count; i++) {
         if (start < keep[i] && syscall(SYS_close_range, start, keep[i] - 1, 0))
             return -1;
+        if (keep[i] == UINT_MAX)
+            return 0;
         start = keep[i] + 1;
     }
     return syscall(SYS_close_range, start, UINT_MAX, 0);
 }
 
-/* Use raw per-thread credential changes after fork. A privileged VM
- * launcher must not grant its credentials to a writable export. */
 static int drop_privileges(void)
 {
     if (geteuid())
@@ -381,10 +354,7 @@ static int drop_privileges(void)
            syscall(SYS_setresuid, uid, uid, uid);
 }
 
-/* exec preserves ignored dispositions and the caller's signal mask.
- * Replace the VM launcher's state, including signals reserved by libc.
- * Both supported Linux ABIs use this layout for rt_sigaction. */
-static int inherit_signals(const struct ukn_exec *exec)
+static int inherit_signals_raw(uint64_t blocked, uint64_t ignored)
 {
     struct {
         void (*handler)(int);
@@ -397,139 +367,627 @@ static int inherit_signals(const struct ukn_exec *exec)
     for (int sig = 1; sig <= 64; sig++) {
         if (sig == SIGKILL || sig == SIGSTOP)
             continue;
-        action.handler = exec->launch.ignored & (UINT64_C(1) << (sig - 1)) ? SIG_IGN : SIG_DFL;
+        action.handler = ignored & (UINT64_C(1) << (sig - 1)) ? SIG_IGN : SIG_DFL;
         if (syscall(SYS_rt_sigaction, sig, &action, NULL, sizeof(action.mask)))
             return -1;
     }
-    return syscall(SYS_rt_sigprocmask, SIG_SETMASK, &exec->launch.blocked, NULL,
-                   sizeof(exec->launch.blocked));
+    return syscall(SYS_rt_sigprocmask, SIG_SETMASK, &blocked, NULL, sizeof(blocked));
 }
 
-static void launch(struct uk_native *n, int report, int exe, struct launch_job *job)
+/* ---- U0 Level-0 Spawner Thread ---- */
+
+struct anchor_entry {
+    uint64_t pns_id;
+    int ctrl_fd;
+};
+
+struct u0_child {
+    pid_t outer_pid;
+    uint64_t pns_id;
+    uint32_t inner_pid;
+};
+
+struct spawner_state {
+    struct anchor_entry *anchors;
+    size_t n_anchors, cap_anchors;
+    struct u0_child *children;
+    size_t n_children, cap_children;
+    pid_t *reap_pids;
+    size_t n_reap, cap_reap;
+};
+
+static void spawner_track_child(struct spawner_state *st, pid_t outer_pid,
+                                uint64_t pns_id, uint32_t inner_pid)
 {
-    int session = n->fd;
-    struct ukn_bind bind = {
-        .slot = job->exec.slot,
-        .generation = job->exec.generation,
-        .streams = job->exec.launch.streams,
-        .image_fd = exe,
-    };
-    struct sock_filter filter[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-#ifdef __x86_64__
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1),
-#else
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
-#endif
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-    struct sock_fprog prog = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
-    /* Give each mounted launch tree its own job-control session. A
-     * child can create process groups without joining the runtime's. */
-    if (setsid() < 0 || close_inherited(session, report, exe) ||
-        inherit_signals(&job->exec) ||
-        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
-        drop_privileges() ||
-        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) ||
-        ioctl(session, UKN_BIND_SLOT, &bind) || close(session) ||
-        syscall(SYS_execveat, exe, "", job->args,
-                job->args + job->exec.argc + 1, AT_EMPTY_PATH)) {
-        int error = errno;
-        while (write(report, &error, sizeof(error)) < 0 && errno == EINTR) {}
+    if (outer_pid <= 0)
+        return;
+    if (st->n_children == st->cap_children) {
+        size_t ncap = st->cap_children ? st->cap_children * 2 : 32;
+        struct u0_child *g = realloc(st->children, ncap * sizeof(*g));
+        if (!g)
+            return;
+        st->children = g;
+        st->cap_children = ncap;
     }
-    _exit(127);
+    st->children[st->n_children].outer_pid = outer_pid;
+    st->children[st->n_children].pns_id = pns_id;
+    st->children[st->n_children].inner_pid = inner_pid;
+    st->n_children++;
 }
 
-static int start_child(struct uk_native *n, int exe, struct launch_job *job)
+static int spawner_untrack_child(struct spawner_state *st, pid_t outer_pid)
 {
-    unsigned slot = job->exec.slot;
-    int p[2];
-    if (pipe2(p, O_CLOEXEC))
+    for (size_t i = 0; i < st->n_children; i++) {
+        if (st->children[i].outer_pid == outer_pid) {
+            st->children[i] = st->children[--st->n_children];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int spawner_has_child(struct spawner_state *st, pid_t outer_pid)
+{
+    for (size_t i = 0; i < st->n_children; i++) {
+        if (st->children[i].outer_pid == outer_pid)
+            return 1;
+    }
+    return 0;
+}
+
+static void spawner_reap_pns_children(struct spawner_state *st, uint64_t pns_id, pid_t anchor_pid)
+{
+    size_t i = 0;
+    while (i < st->n_children) {
+        if (st->children[i].pns_id == pns_id && st->children[i].outer_pid != anchor_pid) {
+            pid_t opid = st->children[i].outer_pid;
+            while (waitpid(opid, NULL, 0) < 0 && errno == EINTR) {}
+            st->children[i] = st->children[--st->n_children];
+            continue;
+        }
+        i++;
+    }
+}
+
+static void spawner_reap_slot(struct spawner_state *st, uint64_t pns_id, uint32_t inner_pid)
+{
+    size_t i = 0;
+    while (i < st->n_children) {
+        if (st->children[i].pns_id == pns_id && st->children[i].inner_pid == inner_pid) {
+            pid_t opid = st->children[i].outer_pid;
+            pid_t rc;
+            do {
+                rc = waitpid(opid, NULL, WNOHANG);
+            } while (rc < 0 && errno == EINTR);
+            if (rc != 0) {
+                st->children[i] = st->children[--st->n_children];
+                continue;
+            }
+        }
+        i++;
+    }
+}
+
+static int spawner_add_anchor(struct spawner_state *st, uint64_t pns_id, int fd)
+{
+    if (st->n_anchors == st->cap_anchors) {
+        size_t ncap = st->cap_anchors ? st->cap_anchors * 2 : 16;
+        struct anchor_entry *g = realloc(st->anchors, ncap * sizeof(*g));
+        if (!g)
+            return -ENOMEM;
+        st->anchors = g;
+        st->cap_anchors = ncap;
+    }
+    st->anchors[st->n_anchors].pns_id = pns_id;
+    st->anchors[st->n_anchors].ctrl_fd = fd;
+    st->n_anchors++;
+    return 0;
+}
+
+static int spawner_find_anchor(struct spawner_state *st, uint64_t pns_id)
+{
+    for (size_t i = 0; i < st->n_anchors; i++) {
+        if (st->anchors[i].pns_id == pns_id)
+            return st->anchors[i].ctrl_fd;
+    }
+    return -1;
+}
+
+static void spawner_remove_anchor(struct spawner_state *st, uint64_t pns_id)
+{
+    for (size_t i = 0; i < st->n_anchors; i++) {
+        if (st->anchors[i].pns_id == pns_id) {
+            close(st->anchors[i].ctrl_fd);
+            st->anchors[i] = st->anchors[--st->n_anchors];
+            return;
+        }
+    }
+}
+
+static void spawner_add_reap(struct spawner_state *st, pid_t pid)
+{
+    if (pid <= 0 || !spawner_has_child(st, pid))
+        return;
+    pid_t rc;
+    do {
+        rc = waitpid(pid, NULL, WNOHANG);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        spawner_untrack_child(st, pid);
+        return;
+    }
+    if (st->n_reap == st->cap_reap) {
+        size_t ncap = st->cap_reap ? st->cap_reap * 2 : 32;
+        pid_t *g = realloc(st->reap_pids, ncap * sizeof(*g));
+        if (!g)
+            return;
+        st->reap_pids = g;
+        st->cap_reap = ncap;
+    }
+    st->reap_pids[st->n_reap++] = pid;
+}
+
+static void spawner_sweep_reaps(struct spawner_state *st, int blocking)
+{
+    size_t i = 0;
+    while (i < st->n_reap) {
+        pid_t pid = st->reap_pids[i];
+        if (!spawner_has_child(st, pid)) {
+            st->reap_pids[i] = st->reap_pids[--st->n_reap];
+            continue;
+        }
+        pid_t rc;
+        do {
+            rc = waitpid(pid, NULL, blocking ? 0 : WNOHANG);
+        } while (rc < 0 && errno == EINTR);
+        if (rc != 0) {
+            spawner_untrack_child(st, pid);
+            st->reap_pids[i] = st->reap_pids[--st->n_reap];
+        } else {
+            i++;
+        }
+    }
+}
+
+static void spawner_complete(int sfd, uint64_t work_id, int err)
+{
+    struct ukn_spawn_done done = { .work_id = work_id, .error = err, .reserved = 0 };
+    while (ioctl(sfd, UKN_SPAWN_COMPLETE, &done) < 0 && errno == EINTR) {}
+}
+
+static int spawner_run_anchor(struct uk_native *n, struct spawner_state *st,
+                              struct ukn_spawn_task *task)
+{
+    int sp[2], sync_p[2], rep_p[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
         return -errno;
-    p[1] = above_stdio(p[1]);
-    if (p[1] < 0) {
-        int error = errno;
-        close(p[0]);
-        return -error;
+    if (pipe2(sync_p, O_CLOEXEC) < 0) {
+        int e = errno;
+        close(sp[0]); close(sp[1]);
+        return -e;
     }
-    /* Serialize publication with an immediate exit in the reader. */
-    pthread_mutex_lock(&n->lock);
-    if (ensure_records_locked(n, slot) ||
-        n->records[slot].child || uk_a_load_i32(&n->stopping)) {
-        pthread_mutex_unlock(&n->lock);
-        close(p[1]);
-        close(p[0]);
-        return -EBUSY;
+    if (pipe2(rep_p, O_CLOEXEC) < 0) {
+        int e = errno;
+        close(sp[0]); close(sp[1]); close(sync_p[0]); close(sync_p[1]);
+        return -e;
     }
-    struct child *child = malloc(sizeof(*child));
-    if (!child) {
-        pthread_mutex_unlock(&n->lock);
-        close(p[1]);
-        close(p[0]);
-        return -ENOMEM;
+    rep_p[1] = move_fd_above(rep_p[1], 4);
+    sync_p[0] = move_fd_above(sync_p[0], 4);
+    if (rep_p[1] < 0 || sync_p[0] < 0) {
+        int e = errno;
+        close(sp[0]); close(sp[1]);
+        if (sync_p[0] >= 0) close(sync_p[0]);
+        close(sync_p[1]);
+        close(rep_p[0]);
+        if (rep_p[1] >= 0) close(rep_p[1]);
+        return -e;
     }
-    pid_t pid = fork();
-    if (!pid)
-        launch(n, p[1], exe, job);
-    int error = errno;
-    if (pid > 0) {
-        child->pid = pid;
-        child->generation = job->exec.generation;
-        n->records[slot].child = child;
+
+    long rc = ioctl(n->fd, UKN_SPAWN_ANCHOR, task);
+    if (rc < 0) {
+        int e = errno;
+        close(sp[0]); close(sp[1]);
+        close(sync_p[0]); close(sync_p[1]);
+        close(rep_p[0]); close(rep_p[1]);
+        return -e;
     }
-    pthread_mutex_unlock(&n->lock);
-    close(p[1]);
-    if (pid < 0) {
-        free(child);
-        close(p[0]);
-        return -error;
+    if (rc == 0) {
+        /* Anchor child in new Level-1 pidns (PID 1). */
+        close(sp[0]);
+        close(sync_p[1]);
+        close(rep_p[0]);
+        char c;
+        ssize_t rn;
+        do {
+            rn = read(sync_p[0], &c, 1);
+        } while (rn < 0 && errno == EINTR);
+        close(sync_p[0]);
+
+        uint64_t magic = UKN_SETUP_PID1_FD;
+        int p1fd = ioctl(n->fd, UKN_SPAWN_SETUP, &magic);
+        if (p1fd < 0) {
+            int e = errno;
+            while (write(rep_p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}
+            _exit(127);
+        }
+        p1fd = move_fd_above(p1fd, 4);
+        if (p1fd < 0 || (sp[1] != 3 && dup2(sp[1], 3) != 3)) {
+            int e = errno;
+            while (write(rep_p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}
+            _exit(127);
+        }
+        if (sp[1] != 3)
+            close(sp[1]);
+        else
+            fcntl(3, F_SETFD, 0);
+
+        unsigned keep[3] = { 3U, (unsigned)rep_p[1], (unsigned)p1fd };
+        if ((setsid() < 0 && errno != EPERM) ||
+            close_inherited_n(keep, 3) ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+            drop_privileges()) {
+            int e = errno;
+            while (write(rep_p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}
+            _exit(127);
+        }
+        char *argv[2] = { "uk-pid1", NULL };
+        char *envp[1] = { NULL };
+        syscall(SYS_execveat, p1fd, "", argv, envp, AT_EMPTY_PATH);
+        int e = errno;
+        while (write(rep_p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}
+        _exit(127);
     }
+
+    /* Parent (U0 Spawner). */
+    close(sp[1]);
+    close(sync_p[0]);
+    close(rep_p[1]);
+    char go = 1;
+    while (write(sync_p[1], &go, 1) < 0 && errno == EINTR) {}
+    close(sync_p[1]);
+
+    int child_err = 0;
     ssize_t got;
     do {
-        got = read(p[0], &error, sizeof(error));
+        got = read(rep_p[0], &child_err, sizeof(child_err));
     } while (got < 0 && errno == EINTR);
-    close(p[0]);
-    /* CLOEXEC precedes sched_process_exec. EOF can also mean death
-     * before activation, without an EXEC or EXIT notification. */
-    if (got != sizeof(error))
-        error = EIO;
-    unsigned zero_retries = 0;
-    while (!got) {
-        unsigned state = slot;
-        pthread_mutex_lock(&n->lock);
-        struct child *cur = slot < n->records_cap ? n->records[slot].child : NULL;
-        int exited = !cur || cur->pid != pid;
-        int rc = ioctl(n->fd, UKN_SLOT_STATE, &state);
-        pthread_mutex_unlock(&n->lock);
-        if (exited || (!rc && state == 2))
-            return 0;
-        if (rc && errno == EINTR)
-            continue;
-        if (rc || uk_a_load_i32(&n->stopping))
-            break;
-        if (!state && ++zero_retries > 20)
-            break;
-        usleep(100);
+    close(rep_p[0]);
+
+    if (got != 0) {
+        int e = (got == (ssize_t)sizeof(child_err) && child_err > 0) ? child_err : EIO;
+        close(sp[0]);
+        while (waitpid((pid_t)rc, NULL, 0) < 0 && errno == EINTR) {}
+        return -e;
     }
-    pthread_mutex_lock(&n->lock);
-    child = slot < n->records_cap ? n->records[slot].child : NULL;
-    if (child && child->pid == pid)
-        n->records[slot].child = NULL;
-    else
-        child = NULL;
-    pthread_mutex_unlock(&n->lock);
-    if (child)
-        reap_child(child, 0);
-    return -error;
+    if (spawner_add_anchor(st, task->pns_id, sp[0]) < 0) {
+        close(sp[0]);
+        kill((pid_t)rc, SIGKILL);
+        while (waitpid((pid_t)rc, NULL, 0) < 0 && errno == EINTR) {}
+        return -ENOMEM;
+    }
+    spawner_track_child(st, (pid_t)rc, task->pns_id, 1);
+    return 0;
 }
 
-/* The existing Host task will execute the new file itself. Keep the
- * token lookup and file checks off the vCPU, just as for a new launcher.
- * The ioctl takes references before this worker releases its snapshot. */
+static int spawner_run_child(struct uk_native *n, struct spawner_state *st,
+                             struct ukn_spawn_task *task, char *strings_buf)
+{
+    uint64_t total = (uint64_t)task->argc + (uint64_t)task->envc;
+    char **argv = malloc((size_t)(total + 2) * sizeof(char *));
+    if (!argv)
+        return -ENOMEM;
+    char *p = strings_buf;
+    char *end = strings_buf + task->bytes;
+    for (uint64_t i = 0; i < total; i++) {
+        argv[i + (i >= task->argc)] = p;
+        char *nul = memchr(p, 0, (size_t)(end - p));
+        if (!nul) {
+            free(argv);
+            return -EINVAL;
+        }
+        p = nul + 1;
+    }
+    if (p != end) {
+        free(argv);
+        return -EINVAL;
+    }
+    argv[task->argc] = NULL;
+    argv[total + 1] = NULL;
+
+    int rep_p[2], sync_p[2] = { -1, -1 };
+    int new_pidns = !!(task->flags & UKN_SPAWN_F_NEW_PIDNS);
+    if (pipe2(rep_p, O_CLOEXEC) < 0) {
+        int e = errno;
+        free(argv);
+        return -e;
+    }
+    rep_p[1] = above_stdio(rep_p[1]);
+    if (rep_p[1] < 0) {
+        int e = errno;
+        close(rep_p[0]);
+        free(argv);
+        return -e;
+    }
+    if (new_pidns) {
+        if (pipe2(sync_p, O_CLOEXEC) < 0) {
+            int e = errno;
+            close(rep_p[0]); close(rep_p[1]);
+            free(argv);
+            return -e;
+        }
+        sync_p[0] = above_stdio(sync_p[0]);
+        if (sync_p[0] < 0) {
+            int e = errno;
+            close(sync_p[1]);
+            close(rep_p[0]); close(rep_p[1]);
+            free(argv);
+            return -e;
+        }
+    }
+
+    if (!new_pidns) {
+        spawner_reap_slot(st, task->pns_id, task->target_pid);
+        spawner_sweep_reaps(st, 0);
+    }
+
+    long rc = -1;
+    int last_err = EEXIST;
+    for (int attempt = 0; attempt < 40; attempt++) {
+        rc = ioctl(n->fd, UKN_SPAWN_CHILD, task);
+        if (rc >= 0)
+            break;
+        last_err = errno;
+        if (last_err != EEXIST || new_pidns)
+            break;
+        /* A prior Host task owned by U0 at (pns_id, target_pid) (e.g. a
+         * retiring Native->EMU process during rapid round-trip re-entry)
+         * may be exiting or zombie waiting for U0 to reap it. Reap and retry. */
+        spawner_reap_slot(st, task->pns_id, task->target_pid);
+        spawner_sweep_reaps(st, 0);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000 };
+        nanosleep(&ts, NULL);
+    }
+    if (rc < 0) {
+        close(rep_p[0]); close(rep_p[1]);
+        if (new_pidns) { close(sync_p[0]); close(sync_p[1]); }
+        free(argv);
+        return -last_err;
+    }
+    if (rc == 0) {
+        /* Child launcher inside target Level-1 pidns with assigned Guest PID! */
+        close(rep_p[0]);
+        if (new_pidns) {
+            close(sync_p[1]);
+            char c;
+            ssize_t rn;
+            do {
+                rn = read(sync_p[0], &c, 1);
+            } while (rn < 0 && errno == EINTR);
+            close(sync_p[0]);
+        }
+
+        struct sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+#ifdef __x86_64__
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1),
+#else
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+#endif
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = {
+            .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+            .filter = filter,
+        };
+        unsigned keep[2] = { (unsigned)n->fd, (unsigned)rep_p[1] };
+        uint64_t wid = task->work_id;
+        int exe_fd = -1;
+        if ((setsid() < 0 && errno != EPERM) ||
+            close_inherited_n(keep, 2) ||
+            inherit_signals_raw(task->blocked, task->ignored) ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+            drop_privileges() ||
+            prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) ||
+            (exe_fd = ioctl(n->fd, UKN_SPAWN_SETUP, &wid)) < 0 ||
+            close(n->fd) ||
+            syscall(SYS_execveat, exe_fd, "", argv, argv + task->argc + 1, AT_EMPTY_PATH)) {
+            int e = errno;
+            while (write(rep_p[1], &e, sizeof(e)) < 0 && errno == EINTR) {}
+        }
+        _exit(127);
+    }
+
+    /* Parent (U0 Spawner). */
+    free(argv);
+    close(rep_p[1]);
+    if (new_pidns) {
+        close(sync_p[0]);
+        char go = 1;
+        while (write(sync_p[1], &go, 1) < 0 && errno == EINTR) {}
+        close(sync_p[1]);
+    }
+    int child_err = 0;
+    ssize_t got;
+    do {
+        got = read(rep_p[0], &child_err, sizeof(child_err));
+    } while (got < 0 && errno == EINTR);
+    close(rep_p[0]);
+
+    if (got == 0) {
+        spawner_track_child(st, (pid_t)rc, task->pns_id, task->target_pid);
+        return 0;
+    }
+    int e = (got == (ssize_t)sizeof(child_err) && child_err > 0) ? child_err : EIO;
+    while (waitpid((pid_t)rc, NULL, 0) < 0 && errno == EINTR) {}
+    return -e;
+}
+
+static int spawner_run_takeover(struct uk_native *n, struct spawner_state *st,
+                                struct ukn_spawn_task *task, const char *strings_buf)
+{
+    int ctrl_fd = spawner_find_anchor(st, task->pns_id);
+    if (ctrl_fd < 0) {
+        if (task->exe_fd >= 0)
+            close(task->exe_fd);
+        return -ESRCH;
+    }
+    int rep_p[2];
+    if (pipe2(rep_p, O_CLOEXEC) < 0) {
+        int e = errno;
+        if (task->exe_fd >= 0)
+            close(task->exe_fd);
+        return -e;
+    }
+
+    struct pid1_takeover_hdr hdr = {
+        .magic = UKN_PID1_MAGIC,
+        .argc = task->argc,
+        .envc = task->envc,
+        .bytes = task->bytes,
+        .work_id = task->work_id,
+        .blocked = task->blocked,
+        .ignored = task->ignored,
+    };
+    struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
+    union {
+        struct cmsghdr hdr;
+        char buf[CMSG_SPACE(3 * sizeof(int))];
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.buf;
+    msg.msg_controllen = sizeof(cbuf.buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    int send_fds[3] = { task->exe_fd, rep_p[1], n->fd };
+    memcpy(CMSG_DATA(cm), send_fds, sizeof(send_fds));
+
+    ssize_t sn;
+    do {
+        sn = sendmsg(ctrl_fd, &msg, MSG_NOSIGNAL);
+    } while (sn < 0 && errno == EINTR);
+    int send_err = sn < 0 ? errno : 0;
+    close(task->exe_fd);
+    close(rep_p[1]);
+    if (sn != (ssize_t)sizeof(hdr)) {
+        close(rep_p[0]);
+        return -(send_err ? send_err : EIO);
+    }
+
+    size_t off = 0;
+    while (off < task->bytes) {
+        ssize_t wn;
+        do {
+            wn = send(ctrl_fd, strings_buf + off, task->bytes - off, MSG_NOSIGNAL);
+        } while (wn < 0 && errno == EINTR);
+        if (wn <= 0) {
+            int e = wn < 0 ? errno : EIO;
+            close(rep_p[0]);
+            return -e;
+        }
+        off += (size_t)wn;
+    }
+
+    int child_err = 0;
+    ssize_t got;
+    do {
+        got = read(rep_p[0], &child_err, sizeof(child_err));
+    } while (got < 0 && errno == EINTR);
+    close(rep_p[0]);
+
+    if (got == 0) {
+        spawner_remove_anchor(st, task->pns_id);
+        return 0;
+    }
+    return -((got == (ssize_t)sizeof(child_err) && child_err > 0) ? child_err : EIO);
+}
+
+static void *spawner_loop(void *arg)
+{
+    uk_vm_t *vm = arg;
+    struct uk_native *n = vm->native;
+    struct spawner_state st = {0};
+    char *strings_buf = malloc(UKN_ARG_MAX);
+    if (!strings_buf) {
+        vm_release(vm);
+        return NULL;
+    }
+
+    while (!uk_a_load_i32(&n->stopping)) {
+        spawner_sweep_reaps(&st, 0);
+        struct ukn_spawn_task task;
+        memset(&task, 0, sizeof(task));
+        task.strings_buf = (uintptr_t)strings_buf;
+        task.strings_cap = UKN_ARG_MAX;
+
+        int rc = ioctl(n->fd, UKN_SPAWN_NEXT, &task);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+
+        if (task.op == UKN_SPAWN_OP_REAP) {
+            if (task.pns_id) {
+                spawner_remove_anchor(&st, task.pns_id);
+                /* Reap all non-anchor children of this torn-down pidns FIRST:
+                 * Linux zap_pid_ns_processes() blocks PID 1 exit until every
+                 * child in the pidns has been reaped by its parent (U0). */
+                spawner_reap_pns_children(&st, task.pns_id, task.reap_pid);
+                if (task.reap_pid > 0 && spawner_has_child(&st, task.reap_pid)) {
+                    while (waitpid(task.reap_pid, NULL, 0) < 0 && errno == EINTR) {}
+                    spawner_untrack_child(&st, task.reap_pid);
+                }
+            } else if (task.reap_pid > 0) {
+                spawner_add_reap(&st, task.reap_pid);
+            }
+            continue;
+        }
+
+        int err = 0;
+        if (task.op == UKN_SPAWN_OP_ANCHOR) {
+            err = spawner_run_anchor(n, &st, &task);
+            if (!err)
+                err = spawner_run_child(n, &st, &task, strings_buf);
+        } else if (task.op == UKN_SPAWN_OP_CHILD) {
+            err = spawner_run_child(n, &st, &task, strings_buf);
+        } else if (task.op == UKN_SPAWN_OP_TAKEOVER) {
+            err = spawner_run_takeover(n, &st, &task, strings_buf);
+        } else {
+            err = -EINVAL;
+        }
+        spawner_complete(n->fd, task.work_id, err);
+    }
+
+    for (size_t i = 0; i < st.n_anchors; i++)
+        close(st.anchors[i].ctrl_fd);
+    free(st.anchors);
+    spawner_sweep_reaps(&st, 0);
+    /* Reap non-PID-1 children before PID-1 anchors so zap_pid_ns_processes()
+     * never blocks waiting on an unreaped child owned by U0. */
+    for (size_t i = 0; i < st.n_children; i++) {
+        if (st.children[i].inner_pid != 1)
+            while (waitpid(st.children[i].outer_pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    for (size_t i = 0; i < st.n_children; i++) {
+        if (st.children[i].inner_pid == 1)
+            while (waitpid(st.children[i].outer_pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    free(st.children);
+    free(st.reap_pids);
+    free(strings_buf);
+    vm_release(vm);
+    return NULL;
+}
+
 static int stage_exec(struct uk_native *n, const struct launch_job *job, int fd)
 {
     struct ukn_stage_exec stage = {
@@ -546,27 +1004,37 @@ static int stage_exec(struct uk_native *n, const struct launch_job *job, int fd)
     return ioctl(n->fd, UKN_STAGE_EXEC, &stage) < 0 ? -errno : 0;
 }
 
+static int start_child_flat(struct uk_native *n, int exe, const struct launch_job *job)
+{
+    struct ukn_launch_native ln = {
+        .guest_pidns_id = job->exec.launch.guest_pidns_id,
+        .strings = (uintptr_t)job->strings,
+        .blocked = job->exec.launch.blocked,
+        .ignored = job->exec.launch.ignored,
+        .slot = job->exec.slot,
+        .generation = job->exec.generation,
+        .streams = job->exec.launch.streams,
+        .target_pid = job->exec.launch.target_pid,
+        .argc = job->exec.argc,
+        .envc = job->exec.envc,
+        .bytes = job->exec.bytes,
+        .exe_fd = exe,
+    };
+    int rc;
+    do {
+        rc = ioctl(n->fd, UKN_LAUNCH_NATIVE, &ln);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? -errno : 0;
+}
+
 static void *launch_jobs(void *arg)
 {
     uk_vm_t *vm = arg;
     struct uk_native *n = vm->native;
     pthread_mutex_lock(&n->lock);
     while (!uk_a_load_i32(&n->stopping)) {
-        if (n->exited)
-            sweep_exited_locked(n);
         if (!n->first) {
-            if (n->exited) {
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 20000000L;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec += 1;
-                    ts.tv_nsec -= 1000000000L;
-                }
-                pthread_cond_timedwait(&n->work, &n->lock, &ts);
-            } else {
-                pthread_cond_wait(&n->work, &n->lock);
-            }
+            pthread_cond_wait(&n->work, &n->lock);
             continue;
         }
         struct launch_job *job = n->first;
@@ -608,7 +1076,7 @@ static void *launch_jobs(void *arg)
         int fd = vm_native_exec_fd(vm, job->exec.token);
         int rc = fd;
         if (fd >= 0) {
-            rc = replacing ? stage_exec(n, job, fd) : start_child(n, fd, job);
+            rc = replacing ? stage_exec(n, job, fd) : start_child_flat(n, fd, job);
             close(fd);
         }
         free(job);
@@ -617,7 +1085,7 @@ static void *launch_jobs(void *arg)
                 event.type = UKN_LAUNCH_FAILED;
             event.result = rc;
             pthread_mutex_lock(&n->lock);
-            enqueue_and_notify(vm, &event, 1, 0);
+            enqueue_and_notify(vm, &event, 1);
         }
         pthread_mutex_lock(&n->lock);
     }
@@ -626,7 +1094,6 @@ static void *launch_jobs(void *arg)
     return NULL;
 }
 
-/* Snapshot all Guest memory before returning control to the vCPU. */
 static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uint64_t size)
 {
     struct ukn_exec e;
@@ -667,7 +1134,8 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uin
             e.replace.arch != NATIVE_ARCH ||
             (e.replace.nr != SYS_execve && e.replace.nr != SYS_execveat))
             return -EINVAL;
-    } else if (!e.token || (e.launch.streams & ~UKN_STREAMS_MASK) || e.launch.reserved) {
+    } else if (!e.token || (e.launch.streams & ~UKN_STREAMS_MASK) ||
+               !e.launch.target_pid || !e.launch.guest_pidns_id) {
         return -EINVAL;
     }
     uint64_t count = (uint64_t)e.argc + e.envc;
@@ -676,30 +1144,13 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uin
         return -EINVAL;
     if (!validate_rw_range(arena, e.strings_gpa, e.bytes))
         return -EFAULT;
-    size_t ptr_bytes = replacing ? 0 : (size_t)(count + 2) * sizeof(char *);
-    struct launch_job *job = calloc(1, sizeof(*job) + ptr_bytes + e.bytes);
+    struct launch_job *job = calloc(1, sizeof(*job) + e.bytes);
     if (!job)
         return -ENOMEM;
     job->exec = e;
-    job->strings = (char *)job->args + ptr_bytes;
+    job->strings = (char *)(job + 1);
     memcpy(job->strings, arena->base + e.strings_gpa, e.bytes);
-    if (!replacing) {
-        char *ptr = job->strings;
-        char *end = ptr + e.bytes;
-        for (unsigned i = 0; i < count; i++) {
-            job->args[i + (i >= e.argc)] = ptr;
-            ptr = memchr(ptr, 0, end - ptr);
-            if (!ptr) {
-                free(job);
-                return -EINVAL;
-            }
-            ptr++;
-        }
-        if (ptr != end) {
-            free(job);
-            return -EINVAL;
-        }
-    }
+
     pthread_mutex_lock(&n->lock);
     int rerr = ensure_records_locked(n, e.slot);
     if (rerr) {
@@ -708,7 +1159,7 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa, uin
         return rerr;
     }
     struct launch_record *record = &n->records[e.slot];
-    if (record->job || (!replacing && record->child) || uk_a_load_i32(&n->stopping)) {
+    if (record->job || uk_a_load_i32(&n->stopping)) {
         pthread_mutex_unlock(&n->lock);
         free(job);
         return -EBUSY;
@@ -737,9 +1188,9 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
             return -EPROTO;
         return n->config.task_limit;
     }
+    if (req->kind == UK_YIELD_NATIVE_PID_MAX)
+        return (int64_t)n->host_pid_max;
     if (req->kind == UK_YIELD_NATIVE_TRANSFER) {
-        /* This runs inline on the yielding vCPU. Never wait for the
-         * reader, launcher, another vCPU or an application thread. */
         struct ukn_transfer xfer;
         (void)cpu;
         if (req->basic.a1 || req->basic.a2 ||
@@ -759,10 +1210,16 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
         return ioctl(n->fd, UKN_TRANSFER, &xfer) ? -errno : 0;
     }
     if (req->kind == UK_YIELD_NATIVE_SIGNAL) {
-        if (!gpa || req->basic.a1 > 64 || (req->basic.a2 & ~UKN_SIGNAL_FORCE))
+        uint32_t sig = (uint32_t)(req->basic.a1 & 0xffffffffULL);
+        int32_t sender_pid = (int32_t)(req->basic.a1 >> 32);
+        if (!gpa || sig > 64 || (req->basic.a2 & ~UKN_SIGNAL_FORCE))
             return -EINVAL;
         struct ukn_signal signal = {
-            .task = gpa, .sig = req->basic.a1, .flags = req->basic.a2,
+            .task = gpa,
+            .sig = sig,
+            .flags = (uint32_t)req->basic.a2,
+            .sender_pid = sender_pid,
+            .reserved = 0,
         };
         return ioctl(n->fd, UKN_SIGNAL, &signal) ? -errno : 0;
     }
@@ -918,8 +1375,6 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
                 (rarg.push_len && !validate_rw_range(arena, rarg.push_gpa, rarg.push_len)))
                 return -EFAULT;
         }
-        /* Direct non-blocking reply on the vCPU: avoids a 4th OS thread wakeup
-         * on the critical path while transport stays parked in RECV|PULL_INLINE. */
         struct ukn_exchange ex;
         memset(&ex, 0, sizeof(ex));
         ex.flags = UKN_EX_REPLY | (has_push ? UKN_EX_PUSH_DATA : 0);
@@ -971,33 +1426,30 @@ void vm_native_join(uk_vm_t *vm)
 {
     struct uk_native *n = vm->native;
     if (n) {
+        if (n->has_spawner) {
+            if (pthread_equal(n->spawner, pthread_self()))
+                pthread_detach(n->spawner);
+            else
+                pthread_join(n->spawner, NULL);
+        }
         if (pthread_equal(n->launcher, pthread_self()))
             pthread_detach(n->launcher);
         else
             pthread_join(n->launcher, NULL);
         if (pthread_equal(n->reader, pthread_self()))
-            pthread_detach(n->reader); /* destroy from notify */
+            pthread_detach(n->reader);
         else
             pthread_join(n->reader, NULL);
     }
 }
 
-/* Only after the launcher, reader and every vCPU have dropped their references. */
 void vm_native_free(uk_vm_t *vm)
 {
     struct uk_native *n = vm->native;
     if (!n)
         return;
-    for (unsigned i = 0; n->records && i < n->records_cap; i++) {
-        if (n->records[i].child)
-            reap_child(n->records[i].child, 0);
+    for (unsigned i = 0; n->records && i < n->records_cap; i++)
         free(n->records[i].job);
-    }
-    while (n->exited) {
-        struct child *child = n->exited;
-        n->exited = child->next;
-        reap_child(child, 0);
-    }
     pthread_cond_destroy(&n->work);
     close(n->fd);
     pthread_mutex_destroy(&n->lock);
@@ -1007,7 +1459,6 @@ void vm_native_free(uk_vm_t *vm)
     free(n);
 }
 
-/* Sample the limits once per VM, before allocating the session. */
 static unsigned native_limit(const char *name, unsigned fallback, unsigned max)
 {
     const char *s = getenv(name);
@@ -1047,12 +1498,28 @@ static int open_session(uk_vm_t *vm)
     close(control);
     if (fd < 0)
         return -error;
+
+    /* Upload embedded static uk-pid1 ELF if this is the root session (returns 1).
+     * Delegated nested sessions share root->pid1_image & U0's Spawner (returns 0). */
+    struct ukn_pid1_image p1 = {
+        .addr = (uintptr_t)uk_pid1_elf,
+        .len = (uint32_t)uk_pid1_elf_len,
+        .reserved = 0,
+    };
+    int is_root = ioctl(fd, UKN_SET_PID1_IMAGE, &p1);
+    if (is_root < 0) {
+        error = errno;
+        close(fd);
+        return -error;
+    }
+
     struct uk_native *n = calloc(1, sizeof(*n));
     if (!n) {
         close(fd);
         return -ENOMEM;
     }
     n->fd = fd;
+    n->host_pid_max = read_host_pid_max();
     error = pthread_mutex_init(&n->lock, NULL);
     if (error) {
         close(fd);
@@ -1068,8 +1535,6 @@ static int open_session(uk_vm_t *vm)
     }
     vm->native = n;
     n->config = config;
-    /* A launch, request, cancellation and exit can coexist per binding.
-     * Start small and grow records/queue dynamically on demand up to task_limit. */
     n->reader_limit = 4 * config.task_limit;
     n->max_capacity = n->reader_limit + config.task_limit;
     n->records_cap = config.task_limit < 64 ? config.task_limit : 64;
@@ -1097,6 +1562,18 @@ static int open_session(uk_vm_t *vm)
         vm_native_stop(vm);
         pthread_join(n->reader, NULL);
         goto fail;
+    }
+    if (is_root == 1) {
+        uk_a_inc_i32(&vm->refs);
+        error = pthread_create(&n->spawner, NULL, spawner_loop, vm);
+        if (error) {
+            vm_release(vm);
+            vm_native_stop(vm);
+            pthread_join(n->launcher, NULL);
+            pthread_join(n->reader, NULL);
+            goto fail;
+        }
+        n->has_spawner = 1;
     }
     struct uk_boot_info *boot = (void *)(uintptr_t)vm->vcpus[0].ctx.boot_info_va;
     boot->flags |= UK_BOOT_FLAG_NATIVE;

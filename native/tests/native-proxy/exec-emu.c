@@ -216,7 +216,7 @@ static void parent_rollback(const char *target, char **args, char **env)
     }
     CHECK(!close(gate[0]));
     FAILS(execve(target, args, env), EOPNOTSUPP);
-    CHECK(getpid() == parent && !getppid());
+    CHECK(getpid() == parent && getppid() > 0);
     check_signals(SIGUSR2, SIGUSR1);
     CHECK(!fcntl(DATA, F_GETFD) && lseek(DATA, 0, SEEK_CUR) == 1);
     CHECK(fcntl(CLOSE_DATA, F_GETFD) == FD_CLOEXEC);
@@ -260,7 +260,7 @@ int main(int argc, char **argv)
     else
         path(target, argv[6], "controller");
     /* The direct Linux reference has no execution-mode boundary. */
-    if (!strcmp(argv[1], "plain") && getppid() == 0)
+    if (!strcmp(argv[1], "plain") && access("/proc/kw_native_stats", F_OK) == 0)
         parent_rollback(target, argv, env);
     if (!strcmp(argv[1], "empty")) {
         int fd = open(target, O_RDONLY | O_CLOEXEC);
