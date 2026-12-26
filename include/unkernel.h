@@ -24,7 +24,7 @@ extern "C" {
 #  define UK_API __attribute__((visibility("default")))
 #endif
 
-#define UK_PUBLIC_ABI_VERSION 1U
+#define UK_PUBLIC_ABI_VERSION 3U
 
 typedef struct uk_vm uk_vm_t;
 typedef struct uk_syscall_table uk_syscall_table_t;

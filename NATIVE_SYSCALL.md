@@ -267,15 +267,14 @@ Host Application 调用 read
   → Host 调用线程睡眠等待
   → Unkernel 接收请求，唤醒对应 Guest Task
   → 若 Host 尚未确认输出范围，Guest Task 请求检查
-  → Guest Task 准备独立的 Guest 用户缓冲区
-  → Guest Task 执行 do_syscall(regs)，阻塞期间不持有共享窗口
-  → 有实际输出时，借用共享窗口传到 Host 请求私有页，随即归还
+  → Guest Task 直接在请求传输帧（`n->frame`）的 `slot->data` 上通过 native 内核入口执行调用
+  → 有实际输出时，通过复合回复将 `slot->data` 写回 Host 请求私有页
   → Unkernel 提交 RETURN 响应
   → Host 模块唤醒原线程
   → copy_to_user，返回 syscall 结果
 ```
 
-`write` 等输入型调用由原 Host 线程将用户数据复制到请求私有页。Guest 通过共享窗口取走本次输入，归还窗口后再访问 Guest 用户映射和执行写入。短拷贝、错误及数据报边界按第 8.3 节处理。
+`write` 等输入型调用由原 Host 线程将用户数据复制到请求私有页。Guest 将本次输入拉入请求传输帧后，直接从 `slot->data` 执行内核写入，不再经过任务私有的内核临时缓冲区。短拷贝、错误及数据报边界按第 8.3 节处理。
 
 挂载执行时，Runtime 根据 Guest 能力位向模块请求 `UKN_PREPARED_IO`。双方支持时，长度为 1 至 65,536 字节的标量读写、定位读写、`sendto` 和 `recvfrom` 可以省去一轮 `COPY_IN` 或 `CHECK_OUT`。原线程在提交前尝试无缺页地复制完整输入，或检查输出页可写后立即释放页引用。成功时首条请求的 `prepared` 标明完整长度，控制信息只复制参数和套接字地址所在的前 192 字节。Guest 仍校验 FD、参数及长度，原线程最终写回时仍处理地址失效。未协商、非驻留、部分可访问、向量及其他长度均走原有多轮路径，保留嵌套缺页处理。
 
@@ -331,7 +330,7 @@ Unkernel 的 Guest syscall ABI 为 Linux AArch64。**AArch64 Linux 应用直接�
 | AArch64 → AArch64 | 直接沿用调用号、参数顺序和数据布局 | 沿用结果布局和返回约定 |
 | x64 → AArch64 | 按 x64 调用号识别语义，映射到 Guest 入口，按需调整参数、常量和输入布局 | 按实际返回长度将输出字段、标志及结果转换回 x64 ABI |
 
-两条路径都要做资源身份映射、用户内存访问和长度检查。AArch64 透传仍需把应用 FD 映射到 Guest FD，并把 Host 指针替换为 Guest 可访问的地址。对于 Host 执行的 `clone` 等操作，Unkernel 从原生参数中提取 Guest 同步所需的信息，Host 继续用原始参数执行。
+两条路径都要做资源身份映射、Host 用户内存访问和长度检查。AArch64 透传仍需把应用 FD 映射到 Guest FD。Host 指针只用于描述传输范围；Guest 直接在当前请求的传输帧（`slot->data`）上以内核指针调用文件、路径、网络、等待和执行等接口，消除额外内核临时缓冲拷贝。对于 Host 执行的 `clone` 等操作，Unkernel 从原生参数中提取 Guest 同步所需的信息，Host 继续用原始参数执行。
 
 以 [syscalls 工具](kernel/tools/syscalls/) 生成的 `linux-x64.txt`、`linux-aarch64.txt`、`linux-diff.txt` 和 `linux-layout.txt` 核对两侧编号、签名及结构布局。报告由 [generate.py](kernel/tools/syscalls/generate.py) 按指定 Linux 源码生成。运行内核的入口覆盖和 Guest 配置需另外核对。
 
@@ -346,9 +345,9 @@ Unkernel 的 Guest syscall ABI 为 Linux AArch64。**AArch64 Linux 应用直接�
 
 同名、同号或相同的 `sizeof` 都不足以判定可以整块复制。对照表中指针的方括号给出所指类型的大小，实际传输长度由请求和结果决定。`void *`、整数槽中的地址、变长数组以及嵌套指针都需要按具体操作解释。
 
-为 Native Task 建立有效的 Guest 用户参数地址空间。将收到的数据复制到相应 Guest 用户地址，将原始 Host 指针替换为 Guest 有效指针，使现有 Guest `copy_from_user()`、`copy_to_user()` 及 syscall 实现可以正常使用。不得将可复用的传输窗口直接作为阻塞调用的用户缓冲区。
+Native Task 不再为每个任务预分配持久的内核临时缓冲区（`n->buffer`），热点路径直接以当前请求的 68 KiB 传输帧（`n->frame`，即 `struct ukn_slot`）中的 `slot->data` 配合 `ITER_KVEC`、内核 `sockptr_t`、内核路径对象及直接结构体输出在传输帧与 page/skb 之间单次拷贝，不建立模拟的 Guest 用户参数地址；仅 `execve`/`execveat` 的变长参数块按需通过 `kvzalloc()` 独立分配。传统 `.read`、`.write` 和 `.readlink` 等低频文件操作仍使用临时 Guest 用户映射，保留原实现的用户态复制及错误语义。KVEC 路径遇到完全或部分用户访问故障时，也回退到带有效前缀和不可访问页的临时 Guest 用户映射，通用 `iov_iter` 不携带故障状态。正常 kwemu 应用的系统调用仍使用原有用户地址和复制逻辑。Host 模块对应用内存的 `copy_from_user()`、`copy_to_user()` 及缺页处理保持不变。
 
-在 Native Arena 中为共享参数池预留一段页对齐的 GPA 范围，排除内核映像、启动数据和 Guest 通用页分配器使用的区域。Runtime 将会话 FD 的共享页映射到该范围。标准流代理为每个 Guest Task 单独建立匿名用户映射。共享地址空间的线程各有独立的参数区域。该映射与第 13 节的共享传输窗口分别计费，阻塞 syscall 引用的用户地址须保持有效。
+每个活跃调用按需分配一块页对齐的 68 KiB 传输帧（每 vCPU 缓存 1 个空闲帧），直接作为该调用的输入/输出缓冲区并持有至调用结束；空闲线程和未进入代理调用的线程不占用传输帧，多线程之间各自独立分配。
 
 ### 8.3 逐项审查变长参数
 
@@ -412,6 +411,10 @@ Guest 侧准备子任务不能同步等待 Guest vfork 完成；Host 创建失�
 模块通过 exec 请求和成功 exec 事件同步 Guest 状态：关闭 Guest CLOEXEC FD、解除必要的 FD 表共享、处理被 exec 销毁的其他线程、更新 Task 信息及身份绑定。非线程组 leader 执行 exec 可能导致 Host TID 发生变化，必须更新对应关系。
 
 exec 成功后，Guest 资源状态的同步必须先于新程序首次访问相关资源。到达不可回退点前失败时，撤销新绑定、Launcher 和临时 FD，保留原进程及其执行模式。不可回退点之后的失败按 Linux exec 失败语义处理。尚未支持的模式切换必须在提交前明确拒绝。
+
+EMU → Native 时，任务如启用了 Guest seccomp、ptrace 或 syscall tracking/audit，当前实现返回 `EOPNOTSUPP`，不会在切换时静默丢弃这些 Guest 限制。Host 自身的 seccomp 等机制仍由 Host 独立执行。
+
+`getrlimit`、`setrlimit` 和当前进程的 `prlimit64` 统一读写 Guest 的资源状态，包括同时设置新值并返回旧值。写入仅支持 Guest 实际执行的 `RLIMIT_NOFILE`、`RLIMIT_NPROC` 和 `RLIMIT_FSIZE`；其他资源返回 `EOPNOTSUPP`，避免把仅修改 Guest 状态误报为 Host 资源约束。所有可能改变文件大小的 kwfile 写入、truncate 和 `O_TRUNC` 在 Host 文件队列的实际执行点串行协调，包括资源限制为无限的请求；尺寸修改资格由队列状态管理，Windows 异步写入直到 IOCP 完成后才释放该资格，不涉及跨线程释放 SRW 锁。Host 仅在自身的 Guest `RLIMIT_FSIZE` 检查失败时标记 `UK_FILE_LIMIT_EXCEEDED`，Guest 只对该标记发送 `SIGXFSZ`。Guest 按预检额度准备 append 输入，同时携带原始 `input_len`；若执行时 EOF 缩小使可写额度增大，Host 以 `UK_FILE_RETRY_INPUT` 返回当前 EOF，且不写入数据，Guest 恢复原始 iterator 并重新准备。部分复制成功的 append 提交该前缀。不经过运行时的外部写入不属于该协调范围。
 
 Native → EMU 时，旧 Host 任务的退出只结束该绑定，不能触发第 10.2 节的 Guest `do_exit()`。通过绑定身份区分旧任务的迟到事件，保持 Guest 进程身份、父子关系和等待语义，父进程只收到新程序最终的退出状态。
 
@@ -553,15 +556,15 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 会话 FD 的共享映射位于 Native Arena 顶部的保留 GPA，每个 vCPU 使用 4 KiB 控制页和 64 KiB 数据区。双核共 136 KiB，与线程数无关。选择按 vCPU 划分，是因为同一 vCPU 同时只有一个 Guest 执行流进入同步传输。禁止中断处理程序重入传输。排队、调度、应用内存访问及所有可能睡眠的工作都在窗口外完成。
 
 1. Host 模块先发布请求头。六个原始参数、方向、容量和跨轮状态保存在请求上下文。无需搬运数据的调用及控制事件只传描述符。
-2. 传输前，Host 原调用线程完成必要的用户内存访问或备好接收页，Guest 任务也备好可直接访问的内核缓冲区。两侧先取得引用。涉及 Guest 用户地址的复制、缺页和内存分配均在窗口外执行。
-3. Guest 在短暂禁止抢占的区间内选择当前 vCPU 的窗口。通过 `UK_YIELD_NATIVE_TRANSFER` 同步让出执行权，由 Runtime 在当前 vCPU 线程上调用会话 ioctl。模块直接访问已映射池的内核地址，按请求 ID 将私有页与窗口之间的数据复制一次。输入由 Guest 随即取走，输出由 Guest 先填入。该路径只做有界校验和内存复制，不排队等待通知线程、不等待另一 Task、不访问应用指针、不执行文件或网络 I/O。返回后结束窗口访问并恢复抢占。下一轮重新选择当时所在的 vCPU。
-4. 调用 `do_syscall()`、等待 Host 执行、等待应用写回确认以及交接 FD 前，必须已归还窗口。任何一侧均不得跨轮保存窗口指针。普通文件和管道的读者保留预分配的输出页。`write`、`writev` 及定位写的输入交给 Guest 后，Host 直接回收私有页或唤醒原线程释放，Guest 把数据复制到自己的用户映射后也释放临时页。阻塞期间只需保留 Guest 用户映射中的输入和继续调用所需状态。
+2. 传输前，Host 原调用线程完成必要的用户内存访问或备好接收页，Guest 任务按需分配本次调用的 68 KiB 传输帧（`n->frame`）。两侧先取得引用。涉及 Host 用户地址的复制、缺页和内存分配均在传输切片外执行。
+3. Guest 通过 ABI v9 `UKN_EXCHANGE`（60–64 KiB 溢出切片回落 `UKN_TRANSFER`）在 Host 私有页与 Guest `n->frame` 之间直接复制切片，不再维护每 vCPU 共享窗口。该路径只做有界校验和内存复制，不等待另一 Task、不访问应用指针、不执行文件或网络 I/O。
+4. 普通文件、管道和套接字的读写直接以 `n->frame->data` 作为内核输入/输出缓冲区，无需复制到额外的任务私有内核临时缓冲区。`write`、`writev`、`sendto` 及定位写的输入交给 Guest 后，Host 立即回收私有页或唤醒原线程释放；Guest 在整个调用期间（含阻塞等待）直接持有当前 `n->frame`，回复结束后归还或释放。
 
 每轮传输显式标记准备完成、复制中和复制结束。进入复制前固定两侧页和请求引用，取消或退出只标记正在复制的请求，最后一个访问者负责释放。重复提交同一轮不得重复消费或写回。同步 ioctl 只传窗口编号，控制字段位于预先映射的控制页，避免在持有窗口时再次读取可缺页的用户参数。Runtime 的主、从 vCPU 均须在内部完成该 yield，不能把请求交回外部事件循环等待下一次 `uk_resume()`。
 
 按方向校验会话、任务、调用、轮次、窗口归属、偏移、长度及加法溢出。固定控制字段先取快照，按实际有效字节发布结果，使用 acquire/release 保证可见性。窗口切换所有者时不得暴露旧内容。超过窗口的数据按传输分段处理，保持原 syscall 的原子性、短读写、数据报、向量、超时和信号重启语义。传输分段不能擅自增加应用可见的 syscall 次数。
 
-**内存代价。** 共享池缩小后，Guest 内核栈、独立用户映射和阻塞操作实际持有的数据仍占内存。私有页按需分配，按 VM 统计活跃字节和峰值。Host 每个会话最多缓存 8 个空闲的 68 KiB 请求缓冲区，Guest 每个 vCPU 最多缓存 1 个。两端用 `cached_bytes` 单独统计。缓存耗尽时直接申请新缓冲区，后来者无需等待睡眠者归还。不可逆操作前备齐完成及回滚所需空间，分配失败及时返回，禁止持锁等其他调用释放内存。读取消耗管道数据、接收 FD 后不能因等待传输空间而丢失结果或重复执行。
+**内存代价。** 消除任务私有内核临时缓冲区后，空闲线程不再占用 68 KiB 缓冲区，仅活跃或阻塞中的调用按需持有 1 个 68 KiB 传输帧（计入 `private_bytes`）。私有页按需分配，按 VM 统计活跃字节和峰值。Host 每个会话最多缓存 8 个空闲的 68 KiB 请求缓冲区，Guest 每个 vCPU 最多缓存 1 个。两端用 `cached_bytes` 单独统计。缓存耗尽时直接申请新缓冲区，后来者无需等待睡眠者归还。不可逆操作前备齐完成及回滚所需空间，分配失败及时返回，禁止持锁等其他调用释放内存。读取消耗管道数据、接收 FD 后不能因等待传输空间而丢失结果或重复执行。
 
 ### 13.4 队列、缺页和退出的进度保证
 
@@ -581,7 +584,7 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 - [Runtime](native/runtime/native_spawn.c) 按任务上限 T 分配启动索引和描述符队列。接收线程在队列达到 4T 项时等待 Guest 取走描述符，另给启动结果预留 T 项。普通请求每个绑定至多一项，无法单独耗尽接收容量。接收线程分批读取当前就绪的描述符，队列由空变为非空时发出 IRQ。Guest 工作队列连续取出描述符并投递给任务，直到队列为空。整个路径不等待被投递任务的 syscall 返回。
 - [Runtime 主 vCPU](native/runtime/vm.c) 在收发 Native 请求后的空闲点短暂轮询 IRQ，单次最多 64 µs，限于同一次 `uk_resume` 首次轮询起的 500 µs 内。轮询时间计入空闲超时。短间隔往返可减少挂起和重新调度，代价是额外的 CPU 占用。
 - [Guest 实现](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch)按需分配绑定记录。分组信号在锁外分配目标数组，锁内按进程去重并取得引用。`/proc/kw_native_stats` 中的 `slots` 统计绑定。`/proc/kw_native_transport` 分别统计排队、执行、睡眠、等待程序、每个 vCPU 窗口、传输次数、字节、私有缓冲区、用户映射和缺页。
-- [模块计数器](native/module/unkernel.c)位于 `/sys/module/unkernel/parameters/`，跨会话统计。会话所有者可用 `UKN_MEMORY` 单独查询本 VM 的共享池大小、活跃请求申请字节数及峰值。Guest 按 VM 统计。计数不包括分配器的对齐、内核栈和页表。`buffer_bytes` 是 Guest 参数映射的虚拟长度，未计保护页和额外的 exec 参数映射。
+- [模块计数器](native/module/unkernel.c)位于 `/sys/module/unkernel/parameters/`，跨会话统计。会话所有者可用 `UKN_MEMORY` 单独查询本 VM 的共享池大小、活跃请求申请字节数及峰值。Guest 按 VM 统计。计数不包括分配器的对齐、内核栈和页表。消除任务私有临时内核缓冲区后，`/proc/kw_native_stats` 的 `buffers` 与 `/proc/kw_native_transport` 的 `buffer_bytes` 恒为 0，活跃调用持有的 68 KiB 传输帧统一计入 `private_bytes`（不含独立的 exec 参数块）。
 
 ## 14. 验证结果与边界
 
@@ -906,7 +909,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 | --- | --- |
 | 1. 会话与程序启动 | 两侧复测 `/proc/unkernel`、会话 FD、入口覆盖和参数池。先用显式 `native_spawn` 验证 Guest Task、Launcher 绑定及 Host exec，步骤 3a 再接入 Guest 的普通 exec。验证 exec 失败回滚、成功后立即生效，应用无法取得会话 FD |
 | 2. 内存直接放行 | 按第 6 节在 Host 分配、读写、保护、移动和释放匿名内存，核对真实地址与错误返回。确认放行操作没有产生代理 RPC，文件映射不能命中匿名内存规则 |
-| 3. 标准流代理 | 打通通知线程、Guest IRQ、Guest 用户映射与 `do_syscall()`。分开捕获 stdout 和 stderr，验证 stdin 阻塞与 EOF、短读写、零长度、跨页、坏指针、关闭和错误 FD。用与 Host 不同的输入输出验证实际归属 |
+| 3. 标准流代理 | 打通通知线程、Guest IRQ、请求传输帧与 native 内核入口。分开捕获 stdout 和 stderr，验证 stdin 阻塞与 EOF、短读写、零长度、跨页、坏指针、关闭和错误 FD。用与 Host 不同的输入输出验证实际归属 |
 | 3a. 挂载与 EMU → Native | 在 Ubuntu-WSL2 x64 和 Mac 的 OrbStack Linux AArch64 上分别跑单核、双核 Guest。覆盖第 4.1 节所有模式，核对 `rx` 禁写、`x` 等同 `rwx`、不含 `x` 时无 Native 启动请求。验证 shell 传参、环境、重定向、退出码、同一 VM 重复及并发启动 |
 | 3b. 最终目标与失败回滚 | 覆盖第 4.2 节的链接出入、相对链接、目录链接、已有硬链接、同源多次导出、dirfd 和按 FD 执行。验证链接循环、悬空链接、禁止跟随、`noexec`、缺执行位、架构不匹配、越权 token 和并发改名替换。失败不能误执行同名文件或破坏原进程 |
 | 4. 线程启动与运行 | 先打通第 9 节的 `CONTINUE_REPORT`，验证防重入、创建失败回滚和子任务先于父线程返回时的绑定。用原生 `clone`、`clone3` 创建共享地址空间和 FD 表的线程，独立设置栈与 TLS。用 TID 写回和 futex 等待线程结束。在线程 A 阻塞读时，线程 B 必须能完成写入，两个在途请求不能覆盖同一参数区 |
@@ -1210,7 +1213,7 @@ EMU → Native 和 Native → EMU 在 Guest 共用一个检查函数。按第 15
 
 #### 按目标槽位直接查找响应
 
-将[共享头文件](include/uk_native.h)中 `ukn_response.reserved` 改为目标 `slot`，保持 40 字节布局。`pad` 仍须为零。回复携带原请求的槽位，包括正常返回、续传、缺页、exec 和等待程序的最终通知。clone 回复中的目标是父线程，`arg` 和 `generation` 仍描述子任务预留，不能用于查找父线程。
+将[共享头文件](include/uk_native.h)中 `ukn_response.reserved` 改为目标 `slot`，保持 40 字节布局。回复携带原请求的槽位，包括正常返回、续传、缺页、exec 和等待程序的最终通知。clone 回复中的目标是父线程，`arg` 和 `generation` 仍描述子任务预留，不能用于查找父线程。`self_signal` 只允许出现在 `UKN_RETURN` 中，由 Host 向当前调用线程投递；其余三个保留字节必须为零。
 
 [Runtime](native/runtime/native_spawn.c)原样转交响应。`answer_locked()` 在会话锁内检查槽位范围，调用 `bound_slot()` 查找当前绑定，确认绑定有效、状态为 `AWAITING`、完整请求 ID 一致，再执行原有的传输互斥和 `valid_transition()` 校验。拒绝越界、空槽、旧响应和重复响应，不得改动其他请求或回退到遍历 `s->members`。其他需要枚举整个会话的操作继续保留成员链表。
 
@@ -1313,7 +1316,7 @@ Guest 使用 `bprm` 和最终执行文件做提交前校验。Host 保留只读�
 
 让 [native_stats_show()](kernel/patches/linux/wasm-pair-native-clone-requests-with-guest-threads.patch#L252) 和 [native_transport_show()](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L1098) 调用同一 `native_collect_stats()`。每次读取在 `native_lock` 下遍历一次绑定并返回计数快照，锁外格式化。除第 15.6 节替换的统计项外，保留 `/proc/kw_native_stats` 和 `/proc/kw_native_transport` 的字段名、单位和输出格式，两次读取各取当时的快照。
 
-统一活跃任务和缓冲区的判断，区分创建者暂持的预留、已关联子任务和脱离所有者的等待程序。`pending` 仍按满足排队、调用中或等待程序任一条件的绑定计一次，传输接口分别报告这些计数。`buffer_bytes` 由缓冲区数量与映射大小计算。每 vCPU 指标只在读取传输接口时收集。`runtime_objects` 直接读取第 15.6 节的对象计数。
+统一活跃任务的判断，区分创建者暂持的预留、已关联子任务和脱离所有者的等待程序。`pending` 仍按满足排队、调用中或等待程序任一条件的绑定计一次，传输接口分别报告这些计数。保留 `buffers` 与 `buffer_bytes` 字段名（恒为 0），活跃传输帧计入 `private_bytes`。每 vCPU 指标只在读取传输接口时收集。`runtime_objects` 直接读取第 15.6 节的对象计数。
 
 #### 实施与验收
 
@@ -1509,7 +1512,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 扩展 [input_consumed()](native/module/guest_transport.h)，让预备发送和经 `UKN_COPIED` 续传的 `sendto` 都在最后一次输入 PULL 成功后沿用普通写入的释放逻辑。非预备首轮仍须保留缓冲区供 `UKN_COPY_IN` 使用。Host 将返回值校验所需的可访问长度、标志和参数保存在缓冲区之外，释放后只接受标量结果，禁止再次访问旧 `slot` 或接受 PUSH。
 
-[Guest 发送路径](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L218) 固定套接字，复制目的地址和标志，将有效输入复制到线程的用户缓冲区后，在 `sock_sendmsg()` 前与 write 共用释放函数并清空 `n->frame`。保留用户缓冲区及套接字引用直到发送完成。取消、错误和退出只能清理仍持有的资源。保持空数据报、TCP 部分发送、数据报完整性、`MSG_NOSIGNAL` 和 `SIGPIPE` 语义。`recvfrom`、消息批次和仍须回传元数据的调用继续持有各自所需的缓冲区。
+[Guest 发送路径](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L218) 固定套接字，复制目的地址和标志后，直接以 `slot->data` 构造 `ITER_KVEC` 调用 `sock_sendmsg()`（遇到部分可访问故障时仍经临时用户映射回退），不再复制到额外的任务私有内核临时缓冲区；`n->frame` 与套接字引用保留至发送完成并由主循环统一释放（取消、错误和退出同样统一清理）。保持空数据报、TCP 部分发送、数据报完整性、`MSG_NOSIGNAL` 和 `SIGPIPE` 语义。`recvfrom`、消息批次和仍须回传元数据的调用同样直接在 `slot->data` 上操作。
 
 #### 缺页请求直接携带映射令牌
 
@@ -1621,8 +1624,8 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 先统一 [native_reexec_call()](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) 与退出路径对旧地址空间的判断，再删除为 Guest vfork 共享地址空间而提前执行的 `native_unmap()`。区分映像提交结果和映射归属。`current->mm` 改变只说明旧地址已经失效，不能单凭它认定 exec 成功。
 
-- 仍在原地址空间且可回退时，只解除本次参数映射 `ctx.map`，保留原 `buffer` 和 `guard` 供旧程序继续使用。线程退出时仍清理共享地址空间内本线程拥有的映射。
-- 地址空间替换后，在安装新缓冲区前统一清空旧 `ctx.map`、`buffer` 和 `guard` 的记录。成功返回、部分安装失败及致命退出均不得在新地址空间按旧地址执行 munmap，延迟清理也不得清空新缓冲区。保留成功 exec 的入口寄存器，避免走普通 syscall 重启处理。
+- 仍在原地址空间且可回退时，只用 `kvfree()` 释放本次内核参数块 `ctx.map`。
+- 地址空间替换后，`ctx.map` 与 exec 地址空间无关，在各出口统一由 `kvfree()` 释放（任务已不再持有持久的 `n->buffer`）。成功返回、部分安装失败及致命退出均不得按旧地址执行 munmap。保留成功 exec 的入口寄存器，避免走普通 syscall 重启处理。
 
 #### 实施与验收
 
@@ -2225,6 +2228,60 @@ struct ukn_exchange {
 | [dynamic-limit-nonroot.py](native/tests/native-proxy/dynamic-limit-nonroot.py)（`--require-nonroot --threads 200`）+ `uk_m1_test` + `go test` | **PASS**（11/11 + UP/SMP） | **PASS**（11/11 + UP/SMP） |
 | 专项安全：中层 `:ro` 阻断原生并回落 EMU、全局 `ukn_quota` 跨层封顶、`pending_handoff` 篡改 `-EACCES`、$U_0 \sim U_5$ `SIGKILL` 零泄漏 | **PASS**（零泄漏） | **PASS**（零泄漏，`opens == closes == 105`） |
 | 模块反复加载/卸载（`insmod`/`rmmod`、`kernel.panic_on_oops=1`） | **PASS**（零报错、refcnt 0） | **PASS**（零报错、refcnt 0） |
+
+### 15.25 热路径低延迟三阶段演进计划（已实施）
+
+在消除 Guest 任务级临时内核缓冲（提交 `6eae0eb`）后，WSL2 x86-64 实测显示：4 线程并发打满单 vCPU 时 `getcwd` 仅需 **10.2 µs**（~98 kops/s）、64 KiB `read(/dev/zero)` / `write(/dev/null)` 达 **~5.4 GiB/s**，但单线程串行 `getcwd` 往返仍需 **~52 µs**（OrbStack AArch64 约 **~22 µs**）。拆解可见：真正执行 Guest syscall 仅占 ~1–2 µs，其余 **>95%** 消耗在：
+
+1. **3 次串行 OS 线程唤醒**（`App → transport → vCPU0 → App`，占单线程延迟 >80%）；
+2. **控制面与拷贝冗余**：`ex.pull_cap = UKN_DATA_SIZE`（64 KiB）导致 60–64 KiB 写/发送溢出触发额外一次 `UKN_TRANSFER` ioctl；`prefetch_buf → Guest frame` 多余拷贝；`uk_raise_irq_mask()` 无条件调用 `uk_futex_wake_all()`；Host `alloc_private()` 固定清零整页 4 KiB；
+3. **Guest 侧调度往返**：单线程高频调用下每次都要经历 `IRQ → wake_up_process → context_switch(idle → task) → context_switch(task → idle)`。
+
+本节分三阶段推进热路径优化，**每阶段独立完成双平台（WSL2 Linux 6.6 x86-64 与 OrbStack Linux 7.2.12 AArch64）全量正确性回归（`verify.sh` + `nest-go.py` + `rmmod` 零泄漏）与同口径性能基准测试，留存实测数据并验收提交后再进入下一阶段**。
+
+#### 15.25.1 阶段 1：热路径微优化与 Arena 零拷贝预拉取
+
+1. **放宽 `UKN_EXCHANGE` 组合切片上限至 `UKN_SLOT_SIZE`（68 KiB）**：
+   - 将 [unkernel.c](native/module/unkernel.c) 与 [native_spawn.c](native/runtime/native_spawn.c) 中 `UKN_EX_PULL_INLINE` 的 `pull_cap` 及 `UKN_EX_PUSH_DATA` 的 `push_len` 上限由 `UKN_DATA_SIZE`（64 KiB）放宽至 `UKN_SLOT_SIZE`（68 KiB），并在 [native_transfer.h](kernel/patches/linux/wasm-use-kernel-buffers-for-native-syscall-forwardin.patch) 中放宽组合推送判断条件；`copy_transfer_user()` 仍只拷贝 `[0, meta)` 与 `[UKN_PAGE_SIZE, UKN_PAGE_SIZE + data_len)`（`data_len <= UKN_DATA_SIZE`），不传输预留空隙。由此 **64 KiB `write`/`pwrite`/`sendto` 全部一次内联拉取**，彻底消除溢出的二次 `UKN_TRANSFER` ioctl。同步更新 [exchange-session.c](native/tests/native-proxy/exchange-session.c) 边界校验。
+2. **消除 `uk_raise_irq_mask()` 的无条件 `futex_wake` 系统调用**：
+   - 在 `uk_vm_t` 中维护 `cpu0_sleeping`（及次级 vCPU 休眠标记）原子计数，进入 `uk_futex_wait_*` 前置 1 + 全内存屏障重查 `host_irqs` / `stop_requested`；[uk_raise_irq_mask()](native/runtime/vm.c) 在置位中断位后仅当存在休眠中的 vCPU 时才执行 `uk_futex_wake_all(word)`，彻底消除活跃期的无效 `SYS_futex(FUTEX_WAKE)`。
+3. **Host `alloc_private()` 仅清零有效元数据前缀**：
+   - 将 [guest_transport.h](native/module/guest_transport.h) 中 `alloc_private()` 的整页清零 `memset(frame, 0, UKN_PAGE_SIZE)`（4096 B）收缩至 `offsetof(struct ukn_slot, reserved)`（2280 B，覆盖 `args[6]` 与全部 union 元数据），减少 L1 cache 污染并严格保持所有元数据零初始化不变量。
+4. **Guest Arena 零拷贝预拉取池（消除 `prefetch → frame` 的 64 KiB `memcpy`）**：
+   - Guest 启动时预分配 `UKN_PREFETCH_SLOTS`（4 × 68 KiB）帧，通过 `UK_YIELD_NATIVE_CONFIG`（或 `UK_YIELD_NATIVE_REG_POOL`）将其 GPA 数组注册给 Runtime；`transport` 线程直接让 `unkernel.ko` 将内联输入 `copy_to_user` 到 Guest Arena 内的空闲槽位；Guest `native_pull()` 通过 `UK_YIELD_NATIVE_TAKE_FRAME` **零拷贝**接管该槽位指针作为 `n->frame`，syscall 结束后通过 `UK_YIELD_NATIVE_PUT_FRAME` 归还槽位池（同时省去热路径 `alloc_pages_exact`/`free_pages_exact` 与 `memcpy`）。
+
+#### 15.25.2 阶段 2：Arena 共享无锁 Ring，彻底消灭 `transport` 中转线程
+
+1. **匿名页固定注册（`UKN_REGISTER_RING`，100% 兼容任意深度递归嵌套）**：
+   - 在 Guest Arena 中划分会话级共享环形缓冲区（含控制头 `struct ukn_ring_hdr`、固定数量 `struct ukn_ring_slot` 数据槽、SQ/CQ 索引与 `irq_word` 指针），通过 `ioctl(s, UKN_REGISTER_RING, &cfg)` 注册给 `unkernel.ko`。
+   - Host 模块通过 `pin_user_pages_fast()` 固定这些普通匿名页（不依赖 `MAP_SHARED` `session_mmap`，与第 15.24.3 节直投会话委派的 `UKN_RT_SESSION` 本地直通天然兼容，任意深度递归嵌套零阻碍）。`stop_session()` 与 `release_session()` 保证先终止全部活跃成员并等待在途访问结束后再 `unpin_user_pages()`，零悬空页引用。
+2. **直接交接（3 次唤醒 → 2 次唤醒，零 `transport` 线程）**：
+   - `App` 拦截数据面 syscall 后，直接在 `App` 线程内申请空闲 Ring 槽位、写入 `ukn_request` 与输入切片（`open` 路径快照仍保留 Host 私有副本，杜绝 TOCTOU），原子推进 `sq_tail` 并置位 pinned `*irq_word` 的 `UKN_IRQ`；若 `vCPU0` 正休眠于 `UKN_RING_WAIT`，直接 `wake_up(&s->vcpu_wq)`。
+   - `vCPU0` 在 `UK_YIELD_IDLE` 时直接等待 `ioctl(n->fd, UKN_RING_WAIT, &wait)`（同时监听 `sq_head != sq_tail`、`*irq_word != 0`、`s->stopped` 与超时；非 native 中断由 `uk_raise_irq_mask()` 在 `vcpu0_in_ring_wait` 为真时调用轻量 `UKN_WAKE_VCPU` 唤醒）。唤醒后 Guest 直接在 Arena 共享槽位上原地执行 syscall 并写回输出，原子提交 CQE 并通知 `App`；`App` 醒来后快照 `resp` 执行完整 `valid_transition()` 与长度/权限校验再写回用户态。
+   - 保留传统 `UKN_EXCHANGE` / `read` / `write` / `poll` 路径以完全兼容未注册 Ring 的宿主与协议单元测试（`signal-session`、`queue-session`、`exchange-session`、`ukn-relay-r2`、`run.c`），并新增 `ring-session` 协议与并发单测。
+
+#### 15.25.3 阶段 3：双向动态自适应短自旋（`halt_poll`）+ Guest 连续快路径免切换
+
+1. **KVM 式动态自适应短自旋（突发期 0 唤醒、0 热路径 `ioctl`，空闲期 0% CPU）**：
+   - Host `App` 等待 Ring 回复与 Runtime `vCPU0` 进入 `UKN_RING_WAIT` 前，均引入 KVM `halt_poll_ns` 风格的自适应短自旋（默认上限 `50 µs`，可通过模块参数 `poll_ns` / 环境变量 `UK_NATIVE_POLL_NS` 配置，`0` 关闭）：命中则倍增窗口、超时则收缩归零；自旋中每步检查 `need_resched()`、`signal_pending()`、`stop_requested` 与 `host_irqs`，绝不阻塞调度或信号投递。
+   - 突发 syscall 期间，共享 Ring 直接内存可见交接，`App ↔ vCPU0` **彻底 0 次 OS 唤醒、0 次热路径 `ioctl`**。
+2. **Guest 侧连续同任务请求免调度切换（`uk_native_user_loop` fast-recycle）**：
+   - 在 `uk_native_user_loop()` 提交完一次 Ring 回复后、释放上下文切回 `idle` 之前，非阻塞检查共享 Ring 队首：若下一条请求仍属于当前 `native_task` 且 `!need_resched() && !signal_pending(current)`，直接原地消费下一条请求，跳过 `schedule() → idle → IRQ → try_to_wake_up → context_switch` 整套 Guest 调度往返（附带合理连续批处理上限保证公平调度）。
+
+#### 15.25.4 分阶段双平台性能与验收实测汇总
+
+> 下表在每阶段验收通过后回填真实数据（统一测试口径：同机 WSL2 Linux 6.6 x86-64 与 OrbStack Linux 7.2.12 AArch64，单线程端到端延迟与 4 线程并发饱和吞吐各取多轮独立 VM 运行中位数）。
+
+| 阶段 / 提交 | 平台 | 单线程 `getcwd` | 单线程 `read_zero_64k` | 单线程 `tmpfs_pw_64k` | 单线程 `unix_sr_64k` | 单线程 `tcp_lo_64k` | 4 线程 `getcwd` | 4 线程 `read_zero_64k` | 4 线程 `tmpfs_pw_64k` | 4 线程 `unix_sr_64k` | 验收结果 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 基线 (`6eae0eb`) | WSL2 x86-64 | 50.74 µs | 59.25 µs | 60.12 µs | 123.79 µs | 134.48 µs | 128.4 kops/s | 5649 MiB/s | 4692 MiB/s | 2372 MiB/s | 已通过 |
+| 基线 (`6eae0eb`) | OrbStack AArch64 | 32.33 µs | 40.76 µs | 34.39 µs | 82.94 µs | 89.41 µs | 76.6 kops/s | 3951 MiB/s | 3888 MiB/s | 1938 MiB/s | 已通过 |
+| 阶段 1 (`a7f00b8`) | WSL2 x86-64 | 50.30 µs | 60.48 µs | 64.54 µs | 131.77 µs | 134.77 µs | 96.2 kops/s | 5451 MiB/s | 4061 MiB/s | 2400 MiB/s | **PASS**（`verify.sh` + `nest-go.py`） |
+| 阶段 1 (`a7f00b8`) | OrbStack AArch64 | 35.05 µs | 42.62 µs | 42.29 µs | 85.94 µs | 85.20 µs | 78.2 kops/s | 4060 MiB/s | 3730 MiB/s | 1874 MiB/s | **PASS**（`verify.sh` + `nest-go.py`） |
+| 阶段 2 (`166e998`) | WSL2 x86-64 | 32.96 µs | 40.83 µs | 43.52 µs | 82.62 µs | 86.71 µs | 124.6 kops/s | 6822 MiB/s | 6035 MiB/s | 3171 MiB/s | **PASS**（`verify.sh` + `nest-go.py`） |
+| 阶段 2 (`166e998`) | OrbStack AArch64 | 26.91 µs | 35.34 µs | 33.78 µs | 72.03 µs | 76.73 µs | 110.5 kops/s | 6737 MiB/s | 6390 MiB/s | 3104 MiB/s | **PASS**（`verify.sh` + `nest-go.py`） |
+| 阶段 3 | WSL2 x86-64 | **0.75 µs** (-98.5%) | **10.90 µs** (-81.6%) | **9.13 µs** (-84.8%) | **17.57 µs** (-85.8%) | **18.29 µs** (-86.4%) | **293.3 kops/s** (+128.5%) | **6319 MiB/s** (+11.9%) | **5844 MiB/s** (+24.5%) | **3631 MiB/s** (+53.1%) | **PASS**（`verify.sh` + `nest-go.py`，空闲 CPU ≤ 0.5%） |
+| 阶段 3 | OrbStack AArch64 | **0.87 µs** (-97.3%) | **7.69 µs** (-81.1%) | **5.51 µs** (-84.0%) | **11.12 µs** (-86.6%) | **12.35 µs** (-86.2%) | **135.1 kops/s** (+76.3%) | **6847 MiB/s** (+73.3%) | **5835 MiB/s** (+50.1%) | **3071 MiB/s** (+58.5%) | **PASS**（`verify.sh` + `nest-go.py`，空闲 CPU ≤ 0.5%） |
 
 ## 源码参考
 

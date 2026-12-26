@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 9U
+#define UKN_VERSION 12U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -31,6 +31,10 @@ struct ukn_memory {
 #define UKN_MEMORY _IOR('U', 0x94, struct ukn_memory)
 #define UKN_EXCHANGE _IOWR('U', 0x95, struct ukn_exchange)
 #define UKN_PROVIDE_EXEC _IOW('U', 0x96, struct ukn_provide_exec)
+#define UKN_REGISTER_RING _IOW('U', 0x97, struct ukn_ring_config)
+#define UKN_RING_WAIT _IOWR('U', 0x98, struct ukn_ring_wait)
+#define UKN_WAKE_VCPU _IO('U', 0x99)
+#define UKN_RING_COMMIT _IOW('U', 0x9a, __u32)
 /* Deprecated ioctl numbers 0x81, 0x83, 0x85, 0x87, 0x88, 0x8c must not be reused. */
 #define UKN_STOP       _IO('U', 0x82)
 #define UKN_BIND_SLOT  _IOW('U', 0x84, struct ukn_bind)
@@ -348,7 +352,9 @@ struct ukn_response {
     __u64 id;
     __s64 result;
     __u32 action, arg, len, slot;
-    __u32 generation, pad; /* child reservation for clone, zero otherwise */
+    __u32 generation; /* child reservation for clone, zero otherwise */
+    __u8 self_signal; /* UKN_RETURN only: signal for the calling Host thread */
+    __u8 reserved[3];
 };
 
 /* Combined reply + push + recv + inline-pull ioctl (ABI v9). */
@@ -375,10 +381,75 @@ struct ukn_exchange {
 };
 
 /* Guest -> Runtime yield argument for UK_YIELD_NATIVE_REPLY. */
-#define UKN_REPLY_DEFER    (1U << 0)
+#define UKN_REPLY_DEFER      (1U << 0)
+#define UKN_REPLY_POOL_VALID (1U << 1)
+#define UKN_REPLY_POOL_SHIFT 8U
+#define UKN_REPLY_POOL_MASK  0xffU
+
+/* Special a2 flags for UK_YIELD_NATIVE_TAKE_FRAME when a1 is not a copy GPA. */
+#define UKN_TAKE_ZERO_COPY   (1U << 30)
+#define UKN_TAKE_RELEASE     (1U << 31)
+
 struct ukn_reply_arg {
     struct ukn_response resp;
     __u64 task, call_id;
     __u64 push_gpa;
     __u32 generation, push_offset, push_len, flags;
+};
+
+/* Arena shared lock-free ring (Stage 2: zero transport-thread hot path). */
+#define UKN_RING_VERSION      1U
+#define UKN_RING_SLOTS        8U
+#define UKN_RING_SQ_SIZE      16U
+#define UKN_RING_SQ_MASK      (UKN_RING_SQ_SIZE - 1U)
+#define UKN_RING_TOTAL_SIZE   (UKN_PAGE_SIZE + UKN_RING_SLOTS * UKN_SLOT_SIZE)
+
+#define UKN_RING_F_STOPPED    (1U << 0)
+
+#define UKN_RSLOT_FREE        0U
+#define UKN_RSLOT_GUEST_READY 1U
+#define UKN_RSLOT_GUEST_BUSY  2U
+#define UKN_RSLOT_REPLY_READY 3U
+
+struct ukn_ring_slot_meta {
+    __u32 state;
+    __u32 pull_off;
+    __u32 pull_len;
+    __u32 push_off;
+    __u32 push_len;
+    __u32 app_sleeping;
+    __u64 req_id;
+    struct ukn_request req;   /* 56 B */
+    struct ukn_response resp; /* 40 B */
+}; /* 128 B */
+
+struct ukn_ring_ctrl {
+    __u32 version;
+    __u32 flags;
+    __u32 sq_head;
+    __u32 sq_tail;
+    __u32 vcpu_sleeping;
+    __u32 legacy_pending;
+    __u32 poll_ns;            /* Stage 3 adaptive halt_poll hint */
+    __u32 reserved[9];
+    __u32 sq_ring[UKN_RING_SQ_SIZE];
+    struct ukn_ring_slot_meta slots[UKN_RING_SLOTS];
+}; /* fits inside 1 page (UKN_PAGE_SIZE) */
+
+struct ukn_ring_config {
+    __u64 ring_addr;
+    __u64 ring_bytes;
+    __u64 irq_word_addr;
+    __u32 irq_mask;
+    __u32 flags;
+};
+
+#define UKN_RWAIT_RING_SQ     (1U << 0)
+#define UKN_RWAIT_IRQ         (1U << 1)
+#define UKN_RWAIT_STOPPED     (1U << 2)
+
+struct ukn_ring_wait {
+    __s64 timeout_ns;
+    __u32 out_flags;
+    __u32 reserved;
 };

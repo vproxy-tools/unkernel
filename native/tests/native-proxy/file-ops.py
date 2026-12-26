@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 unkernel contributors
-"""Exercise openat2, positional vectors, copy_file_range and mixed close_range."""
+"""Exercise file operations, legacy proc I/O, EFAULT/EOF and I/O accounting."""
 import argparse
 import os
 from pathlib import Path
@@ -15,6 +15,17 @@ set -ex
 cd /tmp/ops
 mkdir local
 /rx/file-ops guest
+/plain/fuse-fault-emu server /tmp/fuse-fault /tmp/fuse-fault.ready /tmp/fuse-fault.counts &
+fuse_server=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if test -f /tmp/fuse-fault.ready; then break; fi
+    sleep 0.1
+done
+test -f /tmp/fuse-fault.ready
+/rx/fuse-fault-native client /tmp/fuse-fault
+kill -TERM "$fuse_server"
+wait "$fuse_server"
+test "$(cat /tmp/fuse-fault.counts)" = "0 0"
 test "$(cat local/data)" = abX123GHIJ
 test "$(cat local/partial)" = X123GHIJ
 test "$(cat local/from-rw)" = abX123GHIJ
@@ -59,11 +70,15 @@ def check(cpus):
         root = Path(folder)
         (root / 'bin').mkdir()
         (root / 'rw').mkdir()
-        shutil.copy(out / 'file-ops', root / 'bin')
+        (root / 'plain').mkdir()
+        for name in ('file-ops', 'fuse-fault-native'):
+            shutil.copy(out / name, root / 'bin')
+        shutil.copy(out / 'fuse-fault-emu', root / 'plain')
         cmd = [out / 'unkernel', '--dll', out / 'build/Release/libunkernel.so',
                '--kernel', out / kernel, '--initrd', out.parent / 'base.cpio',
                '--cpus', str(cpus), '--distro', 'none', '--user', 'root',
                '--syscall-mount', f'{root}/bin:/rx:rx',
+               '--syscall-mount', f'{root}/plain:/plain:r',
                '--syscall-mount', f'{root}/rw:/tmp/ops/rw:rw',
                '--timeout', '45s', '--no-net', '--exec', script]
         result = subprocess.run(cmd, capture_output=True, timeout=60)

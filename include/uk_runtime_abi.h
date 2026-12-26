@@ -12,7 +12,7 @@
 #include "uk_device_req.h"
 #include "uk_syscall_types.h"
 
-#define UK_RUNTIME_ABI_VERSION 2U
+#define UK_RUNTIME_ABI_VERSION 5U
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -59,8 +59,9 @@ struct uk_host_file_req {
     struct uk_host_file_target target[2];
     uint64_t offset, data_gpa, len;
     uint32_t flags, mode, uid, gid;
+    uint64_t limit, input_len;
 };
-UK_STATIC_ASSERT(sizeof(struct uk_host_file_req) == 144, "file request ABI");
+UK_STATIC_ASSERT(sizeof(struct uk_host_file_req) == 160, "file request ABI");
 
 #define UK_REPORT_MAX 32U
 
@@ -108,7 +109,10 @@ enum uk_yield_kind {
     UK_YIELD_NATIVE_CONFIG = 25, /* a0: version, a1: window size, a2: vCPUs -> task limit */
     UK_YIELD_NATIVE_TRANSFER = 26, /* a0: ukn_transfer GPA, synchronous */
     UK_YIELD_NATIVE_REPLY = 27, /* a0: ukn_reply_arg GPA (resp + optional inline push) */
-    UK_YIELD_NATIVE_TAKE_FRAME = 28, /* a0: req_id, a1: frame GPA (0=discard), a2: meta_len */
+    UK_YIELD_NATIVE_TAKE_FRAME = 28, /* a0: req_id, a1: frame GPA (0=discard/zero-copy), a2: meta_len/flags */
+    UK_YIELD_NATIVE_REG_POOL = 29, /* a0: u64 slot GPAs array GPA, a1: count, a2: 0 */
+    UK_YIELD_NATIVE_REG_RING = 30, /* a0: ring GPA, a1: ring bytes, a2: 0 */
+    UK_YIELD_NATIVE_RING_WAKE = 31, /* a0: ring slot index, a1: 0, a2: 0 */
 };
 
 struct uk_kernel_reg {

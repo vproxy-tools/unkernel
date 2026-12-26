@@ -99,12 +99,12 @@ def check(cpus, limit):
     delta = {key: after[key] - before[key] for key in names}
     assert delta['runtime_opens'] == delta['runtime_closes'] > 0, delta
     # Holders occupy every other slot during the two replacements,
-    # plus the separate vfork and posix_spawn children.
-    assert delta['thread_creates'] == limit + 1, delta
+    # plus the empty-argv, vfork and posix_spawn children.
+    assert delta['thread_creates'] == limit + len(modes) + 1, delta
     # Some glibc versions first attempt clone3 with CLONE_CLEAR_SIGHAND
     # before retrying posix_spawn with legacy clone.
-    assert delta['thread_reports'] in (limit + 1, limit + 2), delta
-    assert delta['reexecs'] == len(modes) + 1, delta
+    assert delta['thread_reports'] in (limit + len(modes) + 1, limit + len(modes) + 2), delta
+    assert delta['reexecs'] == 2 * len(modes) + 1, delta
     # Four invalid addresses, E2BIG, five path/flag errors, denied loader
     # and an unsupported transition to the emulated shell.
     assert delta['reexec_failures'] == 12, delta

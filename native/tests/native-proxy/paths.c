@@ -67,6 +67,48 @@ static void copy(int from, const char *source, int to, const char *dest)
     CHECK(!fsync(dst) && !close(dst) && !close(src));
 }
 
+static void null_paths(int dir, int fd)
+{
+    struct stat st;
+    struct statx sx;
+    struct statfs fs;
+    char buf[16];
+
+    FAILS(chdir(""), ENOENT);
+    FAILS(syscall(SYS_newfstatat, fd, "", &st, 0), ENOENT);
+    FAILS(syscall(SYS_faccessat2, fd, "", F_OK, 0), ENOENT);
+    FAILS(syscall(SYS_fchmodat2, fd, "", 0600, 0), ENOENT);
+    FAILS(syscall(SYS_fchownat, fd, "", -1, -1, 0), ENOENT);
+    FAILS(syscall(SYS_statfs, "", &fs), ENOENT);
+    FAILS(syscall(SYS_readlinkat, dir, "", buf, sizeof(buf)), ENOENT);
+    FAILS(syscall(SYS_mkdirat, dir, "", 0700), ENOENT);
+    FAILS(syscall(SYS_unlinkat, dir, "", 0), ENOENT);
+
+    FAILS(syscall(SYS_newfstatat, fd, NULL, &st, 0), EFAULT);
+    if (guest) CHECK(!syscall(SYS_newfstatat, fd, NULL, &st, AT_EMPTY_PATH));
+    FAILS(syscall(SYS_statx, fd, NULL, 0, STATX_BASIC_STATS, &sx), EFAULT);
+    if (guest) CHECK(!syscall(SYS_statx, fd, NULL, AT_EMPTY_PATH, STATX_BASIC_STATS, &sx));
+    FAILS(syscall(SYS_faccessat, fd, NULL, F_OK), EFAULT);
+    FAILS(syscall(SYS_faccessat2, fd, NULL, F_OK, 0), EFAULT);
+    if (guest) CHECK(!syscall(SYS_faccessat2, fd, NULL, F_OK, AT_EMPTY_PATH));
+    FAILS(syscall(SYS_fchmodat2, fd, NULL, 0600, 0), EFAULT);
+    if (guest) CHECK(!syscall(SYS_fchmodat2, fd, NULL, 0600, AT_EMPTY_PATH));
+    FAILS(syscall(SYS_fchownat, fd, NULL, -1, -1, 0), EFAULT);
+    if (guest) CHECK(!syscall(SYS_fchownat, fd, NULL, -1, -1, AT_EMPTY_PATH));
+    FAILS(syscall(SYS_statfs, NULL, &fs), EFAULT);
+    FAILS(syscall(SYS_readlinkat, dir, NULL, buf, sizeof(buf)), EFAULT);
+
+    FAILS(syscall(SYS_mkdirat, dir, NULL, 0700), EFAULT);
+    FAILS(syscall(SYS_mknodat, dir, NULL, 0600, 0), EFAULT);
+    FAILS(syscall(SYS_unlinkat, dir, NULL, 0), EFAULT);
+    FAILS(syscall(SYS_symlinkat, NULL, dir, "null-target"), EFAULT);
+    FAILS(syscall(SYS_symlinkat, "file", dir, NULL), EFAULT);
+    FAILS(syscall(SYS_linkat, dir, NULL, dir, "null-old", 0), EFAULT);
+    FAILS(syscall(SYS_linkat, dir, "file", dir, NULL, 0), EFAULT);
+    FAILS(syscall(SYS_renameat2, dir, NULL, dir, "null-old", 0), EFAULT);
+    FAILS(syscall(SYS_renameat2, dir, "file", dir, NULL, 0), EFAULT);
+}
+
 static void metadata(int dir, int fd)
 {
     struct stat st, orig;
@@ -93,6 +135,7 @@ static void metadata(int dir, int fd)
     CHECK((sx.stx_mask & STATX_SIZE) && sx.stx_size == 4 && sx.stx_ino == st.st_ino);
     CHECK(S_ISREG(sx.stx_mode) && (sx.stx_mode & 0777) == 0600);
     CHECK(!syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_SIZE, &sx) && sx.stx_size == 4);
+    null_paths(dir, fd);
 }
 
 static void filesystem(int dir, int fd, int kwfile)
@@ -106,6 +149,8 @@ static void filesystem(int dir, int fd, int kwfile)
         FAILS(fstatfs(fd, &by_fd), EOPNOTSUPP);
         FAILS(utimensat(dir, "file", times, 0), EOPNOTSUPP);
         FAILS(futimens(fd, times), EOPNOTSUPP);
+        FAILS(utimensat(dir, NULL, times, 0), EOPNOTSUPP);
+        FAILS(utimensat(dir, NULL, times, AT_EMPTY_PATH), EINVAL);
         FAILS(link("file", "hard"), EOPNOTSUPP);
         FAILS(linkat(dir, "file", dir, "hard", 0), EOPNOTSUPP);
         FAILS(access("hard", F_OK), ENOENT);
@@ -113,6 +158,8 @@ static void filesystem(int dir, int fd, int kwfile)
     }
     CHECK(!statfs("file", &fs) && !fstatfs(fd, &by_fd));
     CHECK(fs.f_type == by_fd.f_type && fs.f_bsize > 0 && fs.f_bsize == by_fd.f_bsize);
+    CHECK(!utimensat(dir, NULL, times, 0));
+    FAILS(utimensat(dir, NULL, times, AT_EMPTY_PATH), EINVAL);
     struct stat st;
     CHECK(!utimensat(dir, "file", times, 0) && !fstat(fd, &st));
     CHECK(st.st_mtim.tv_sec == times[1].tv_sec);
@@ -150,6 +197,12 @@ static void exercise(int root, int kwfile, const char *moved)
 #endif
     char buf[16];
     CHECK(readlink("chain", buf, sizeof(buf)) == 7 && !memcmp(buf, "sub/rel", 7));
+    if (!kwfile) {
+        int linkfd = openat(dir, "chain", O_PATH | O_NOFOLLOW);
+        CHECK(linkfd >= 0);
+        CHECK(readlinkat(linkfd, "", buf, sizeof(buf)) == 7 && !memcmp(buf, "sub/rel", 7));
+        CHECK(!close(linkfd));
+    }
     CHECK(readlinkat(dir, "sub/rel", buf, 2) == 2 && !memcmp(buf, "..", 2));
     CHECK(!stat("chain", &st) && S_ISREG(st.st_mode) && st.st_size == 4);
     expect(dir, "chain", "body");
@@ -207,6 +260,17 @@ static void boundaries(int local, int rw, int ro, int p9)
     FAILS(renameat(rw, "host-only", rw, "lost"), ENOENT);
 }
 
+static void proc_links(void)
+{
+    char buf[PATH_MAX], cwd[PATH_MAX];
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL);
+    int n = readlink("/proc/self/exe", buf, sizeof(buf));
+    CHECK(n > 0 && n >= 6 && !memcmp(buf + n - 6, "/paths", 6));
+    CHECK(readlink("/proc/self/cwd", buf, sizeof(buf)) == (int)strlen(cwd));
+    CHECK(!memcmp(buf, cwd, strlen(cwd)));
+    CHECK(readlink("/proc/self/root", buf, sizeof(buf)) == 1 && buf[0] == '/');
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 3 && (!strcmp(argv[1], "direct") || !strcmp(argv[1], "guest")));
@@ -227,6 +291,7 @@ int main(int argc, char **argv)
     copy(local, "inbound", p9, "output");
     copy(p9, "output", local, "again");
     copy(local, "again", rw, "roundtrip");
+    proc_links();
     CHECK(!close(p9) && !close(ro) && !close(rw) && !close(local));
     CHECK(puts("PASS-PATHS") >= 0);
     return 0;

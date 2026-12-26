@@ -542,12 +542,44 @@ int file_fsync(struct file_queue *q, struct file_object *o, bool data_only)
     return fsync(o->fd) ? file_error() : 0;
 }
 
+static int limit_write(struct file_job *job, host_file_t fd)
+{
+    if (!(job->flags & UK_FILE_LIMIT))
+        return 0;
+    off_t pos = (off_t)job->offset;
+    if (job->flags & UK_FILE_APPEND) {
+        struct stat st;
+        if (fstat(fd, &st))
+            return file_error();
+        pos = st.st_size;
+    }
+    if (pos < 0)
+        return -75;
+    if ((uint64_t)pos >= job->limit) {
+        job->result.flags |= UK_FILE_LIMIT_EXCEEDED;
+        return -27;
+    }
+    uint64_t left = job->limit - (uint64_t)pos;
+    if (left < job->capacity) {
+        job->capacity = (uint32_t)left;
+    } else if (left > job->capacity && job->input_len > job->capacity &&
+               (job->flags & UK_FILE_APPEND)) {
+        job->result.flags |= UK_FILE_RETRY_INPUT;
+        job->result.end_offset = (uint64_t)pos;
+        return -11;
+    }
+    return 0;
+}
+
 /* The worker holds the object's lock across changing O_APPEND, the
  * single native write, and sampling this open description's position.
  * Linux pwrite also appends with O_APPEND set, so clear it explicitly. */
 int file_write(struct file_queue *q, struct file_job *job, host_file_t fd)
 {
     bool append = (job->flags & UK_FILE_APPEND) != 0;
+    int rc = limit_write(job, fd);
+    if (rc)
+        return rc;
     int old = fcntl(fd, F_GETFL);
     if (old < 0)
         return file_error();
@@ -575,7 +607,7 @@ int file_write(struct file_queue *q, struct file_job *job, host_file_t fd)
     if (n < 0)
         return file_error();
     if (n && (job->flags & UK_FILE_UPDATE_POS)) {
-        file_append_gate(q);
+        file_append_gate(q, job);
         off_t end = lseek(fd, 0, SEEK_CUR);
         if (end < n)
             job->result.flags = UK_FILE_END_UNKNOWN;
@@ -585,19 +617,39 @@ int file_write(struct file_queue *q, struct file_job *job, host_file_t fd)
     return (int)n;
 }
 
-int file_truncate(struct file_queue *q, host_file_t base, const char *path, uint64_t size)
+static int limit_growth(struct file_job *job, host_file_t fd, uint64_t size)
 {
-    if (!path)
+    if (!(job->flags & UK_FILE_LIMIT) || size <= job->limit)
+        return 0;
+    struct stat st;
+    if (fstat(fd, &st))
+        return file_error();
+    if (st.st_size >= 0 && (uint64_t)st.st_size < size) {
+        job->result.flags |= UK_FILE_LIMIT_EXCEEDED;
+        return -27;
+    }
+    return 0;
+}
+
+int file_truncate(struct file_queue *q, struct file_job *job,
+                  host_file_t base, const char *path, uint64_t size)
+{
+    if (!path) {
+        int rc = limit_growth(job, base, size);
+        if (rc)
+            return rc;
         return ftruncate(base, (off_t)size) ? file_error() : 0;
+    }
     uint64_t generation;
     int rc = host_reserve(q->ctx, 1, &generation);
     if (rc)
         return rc;
-    struct file_job job = {.op = UK_HOST_FILE_OP_OPEN, .path = path, .flags = UK_FILE_WRITE};
+    struct file_job open_job = {.op = UK_HOST_FILE_OP_OPEN, .path = path, .flags = UK_FILE_WRITE};
     struct file_object temp = {0};
-    rc = file_open(q, base, &job, &temp);
+    rc = file_open(q, base, &open_job, &temp);
     if (!rc) {
-        if (ftruncate(temp.fd, (off_t)size))
+        rc = limit_growth(job, temp.fd, size);
+        if (!rc && ftruncate(temp.fd, (off_t)size))
             rc = file_error();
         int closed = file_close(temp.fd);
         if (!rc)

@@ -483,10 +483,27 @@ int file_fsync(struct file_queue *q, struct file_object *o, bool data_only)
     return FlushFileBuffers(o->fd) ? 0 : file_error();
 }
 
-int file_truncate(struct file_queue *q, HANDLE base, const char *path, uint64_t size)
+static int limit_growth(struct file_job *job, HANDLE fd, uint64_t size)
 {
-    if (!path)
-        return set_length(base, size);
+    if (!(job->flags & UK_FILE_LIMIT) || size <= job->limit)
+        return 0;
+    LARGE_INTEGER old;
+    if (!GetFileSizeEx(fd, &old))
+        return file_error();
+    if (old.QuadPart >= 0 && (uint64_t)old.QuadPart < size) {
+        job->result.flags |= UK_FILE_LIMIT_EXCEEDED;
+        return -27;
+    }
+    return 0;
+}
+
+int file_truncate(struct file_queue *q, struct file_job *job,
+                  HANDLE base, const char *path, uint64_t size)
+{
+    if (!path) {
+        int rc = limit_growth(job, base, size);
+        return rc ? rc : set_length(base, size);
+    }
     uint64_t generation;
     int rc = host_reserve(q->ctx, 1, &generation);
     if (rc)
@@ -496,7 +513,9 @@ int file_truncate(struct file_queue *q, HANDLE base, const char *path, uint64_t 
     rc = resolve(q, base, path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                  0, OPEN_METADATA, NULL, &fd, &directory);
     if (!rc) {
-        rc = directory ? -21 : set_length(fd, size);
+        rc = limit_growth(job, fd, size);
+        if (!rc)
+            rc = directory ? -21 : set_length(fd, size);
         int error = file_close(fd);
         if (!rc)
             rc = error;
@@ -546,6 +565,33 @@ int file_read(struct file_queue *q, struct file_job *job, HANDLE fd)
 
 /* The worker holds o->io_lock across both calls. Other opens have their
  * own file pointers, so their writes cannot alter our end position. */
+static int limit_write(struct file_job *job, HANDLE fd)
+{
+    if (!(job->flags & UK_FILE_LIMIT))
+        return 0;
+    LARGE_INTEGER size;
+    uint64_t pos = job->offset;
+    if (job->flags & UK_FILE_APPEND) {
+        if (!GetFileSizeEx(fd, &size))
+            return file_error();
+        pos = size.QuadPart < 0 ? UINT64_MAX : (uint64_t)size.QuadPart;
+    }
+    if (pos >= job->limit) {
+        job->result.flags |= UK_FILE_LIMIT_EXCEEDED;
+        return -27;
+    }
+    uint64_t left = job->limit - pos;
+    if (left < job->capacity) {
+        job->capacity = (uint32_t)left;
+    } else if (left > job->capacity && job->input_len > job->capacity &&
+               (job->flags & UK_FILE_APPEND)) {
+        job->result.flags |= UK_FILE_RETRY_INPUT;
+        job->result.end_offset = pos;
+        return -11;
+    }
+    return 0;
+}
+
 static int append_and_locate(struct file_queue *q, struct file_job *job)
 {
     struct file_object *o = job->ref;
@@ -568,7 +614,7 @@ static int append_and_locate(struct file_queue *q, struct file_job *job)
         return file_error();
     if (!written)
         return 0;
-    file_append_gate(q);
+    file_append_gate(q, job);
     LARGE_INTEGER zero = {0}, end;
     if (!SetFilePointerEx(o->append_fd, zero, &end, FILE_CURRENT) || end.QuadPart < written)
         job->result.flags = UK_FILE_END_UNKNOWN;
@@ -579,6 +625,9 @@ static int append_and_locate(struct file_queue *q, struct file_job *job)
 
 int file_write(struct file_queue *q, struct file_job *job, HANDLE fd)
 {
+    int limited = limit_write(job, fd);
+    if (limited)
+        return limited;
     if ((job->flags & (UK_FILE_SYNC | UK_FILE_DSYNC)) &&
         !(job->ref->flags & (UK_FILE_SYNC | UK_FILE_DSYNC)))
         return -95; /* Cannot enable write-through on an existing open. */

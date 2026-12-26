@@ -100,15 +100,32 @@ int main(int argc, char **argv)
     ex.pull_addr = 0; ex.pull_cap = UKN_DATA_SIZE;
     FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* NULL pull_addr */
     ex.pull_addr = (__u64)(uintptr_t)pull_buf;
-    ex.pull_cap = UKN_DATA_SIZE + 1;
-    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* pull_cap > UKN_DATA_SIZE */
+    ex.pull_cap = UKN_SLOT_SIZE + 1;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* pull_cap > UKN_SLOT_SIZE */
     memset(&ex, 0, sizeof(ex));
     ex.flags = UKN_EX_REPLY | UKN_EX_PUSH_DATA;
     ex.resp.id = 1; ex.resp.action = UKN_RETURN;
     ex.push_addr = (__u64)(uintptr_t)push_buf;
     ex.push_offset = UKN_PAGE_SIZE;
     ex.push_len = UKN_DATA_SIZE + 1;
-    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* push_len > UKN_DATA_SIZE */
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* offset + push_len > UKN_SLOT_SIZE */
+    ex.push_offset = 0;
+    ex.push_len = UKN_SLOT_SIZE + 1;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* push_len > UKN_SLOT_SIZE */
+    memset(&ex, 0, sizeof(ex));
+    ex.flags = UKN_EX_REPLY;
+    ex.resp.id = 1; ex.resp.action = UKN_COPY_IN;
+    ex.resp.self_signal = SIGXFSZ;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* signal on non-RETURN */
+    ex.resp.action = UKN_RETURN;
+    ex.resp.self_signal = 65;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* invalid signal */
+    ex.resp.self_signal = 0;
+    ex.resp.reserved[1] = 1;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), EINVAL); /* reserved response byte */
+    ex.resp.reserved[1] = 0;
+    ex.resp.self_signal = SIGXFSZ;
+    FAILS(ioctl(session, UKN_EXCHANGE, &ex), ENOENT); /* valid format, no such request */
 
     /* 2. Pure NONBLOCK RECV on empty queue -> EAGAIN. */
     memset(&ex, 0, sizeof(ex));

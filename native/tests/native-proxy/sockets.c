@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -143,12 +144,14 @@ static void local_tcp(void)
     CHECK(status >= 0 && (status & O_NONBLOCK));
     char byte;
     FAILS(read(fd, &byte, 1), EAGAIN);
+    FAILS(syscall(SYS_recvfrom, fd, (void *)1, 1, MSG_DONTWAIT, NULL, NULL), EAGAIN);
     CHECK(!fcntl(fd, F_SETFL, 0) && !close(fd) && !close(listener));
     CHECK(write(client, "ping", 4) == 4 && !shutdown(client, SHUT_WR));
     FAILS(sendto(client, "x", 1, MSG_NOSIGNAL, NULL, 0), EPIPE);
     CHECK(recvfrom(server, &byte, 1, MSG_PEEK, NULL, NULL) == 1 && byte == 'p');
     CHECK(!ioctl(server, FIONREAD, &value) && value == 4);
     read_stream(server, "ping");
+    CHECK(syscall(SYS_recvfrom, server, (void *)1, 1, 0, NULL, NULL) == 0);
     CHECK(write(server, "pong", 4) == 4 && !shutdown(server, SHUT_WR));
     read_stream(client, "pong");
     CHECK(!close(server) && !close(client));
@@ -168,10 +171,14 @@ static void local_udp(void)
     CHECK(recvfrom(b, buf, 3, MSG_TRUNC, &from.sa, &len) == 8);
     CHECK(!memcmp(buf, "dat.....", 8) && port(from, len) == port(src, addrlen));
     CHECK(!connect(b, &src.sa, addrlen) && endpoint(b, 1) == port(src, addrlen));
+    CHECK(!write(b, "", 0) && !read(a, buf, sizeof(buf)));
     CHECK(write(b, "reply", 5) == 5 && read(a, buf, sizeof(buf)) == 5);
     CHECK(!memcmp(buf, "reply", 5));
     CHECK(!sendto(a, "", 0, 0, &dst.sa, addrlen));
     CHECK(!recvfrom(b, buf, sizeof(buf), 0, NULL, NULL));
+    CHECK(!sendto(a, "", 0, 0, &dst.sa, addrlen));
+    CHECK(!syscall(SYS_recvfrom, b, (void *)1, 1, 0, NULL, NULL));
+    FAILS(syscall(SYS_sendto, a, (void *)1, 1, 0, &dst.sa, addrlen), EFAULT);
     FAILS(recvfrom(b, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL), EAGAIN);
     CHECK(!close(a) && !close(b));
 }

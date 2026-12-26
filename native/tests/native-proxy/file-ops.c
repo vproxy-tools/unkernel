@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -195,6 +198,156 @@ static void ranges(int local, int rw)
     CHECK(!close(low));
 }
 
+static void special_io(int local)
+{
+    char buf[512];
+    int fd = openat(local, "data", O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(pread(fd, buf, 1, 10) == 0);
+    CHECK(syscall(SYS_pread64, fd, (void *)1, 1, 10L) == 0);
+    CHECK(!close(fd));
+
+    int p[2];
+    CHECK(!pipe(p) && write(p[1], "x", 1) == 1);
+    FAILS(pread(p[0], buf, 1, 0), ESPIPE);
+    FAILS(pwrite(p[1], "y", 1, 0), ESPIPE);
+    FAILS(syscall(SYS_pwrite64, p[1], (void *)1, 1, 0L), ESPIPE);
+    CHECK(read(p[0], buf, 1) == 1 && buf[0] == 'x');
+    CHECK(!close(p[0]) && !close(p[1]));
+
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    CHECK(write(pair[0], "s", 1) == 1);
+    FAILS(pread(pair[1], buf, 1, 0), ESPIPE);
+    FAILS(pwrite(pair[1], "t", 1, 0), ESPIPE);
+    CHECK(read(pair[1], buf, 1) == 1 && buf[0] == 's');
+    CHECK(!close(pair[0]) && !close(pair[1]));
+
+    fd = open("/dev/null", O_RDWR);
+    CHECK(fd >= 0);
+    CHECK(syscall(SYS_write, fd, (void *)1, 1) == 1);
+    CHECK(syscall(SYS_read, fd, (void *)1, 1) == 0);
+    struct stat st;
+    CHECK(!fstat(fd, &st) && major(st.st_rdev) == 1 && minor(st.st_rdev) == 3);
+    CHECK(!close(fd));
+
+    fd = open("/dev/zero", O_RDWR);
+    CHECK(fd >= 0 && syscall(SYS_write, fd, (void *)1, 1) == 1);
+    CHECK(!close(fd));
+    fd = open("/dev/full", O_RDWR);
+    CHECK(fd >= 0);
+    FAILS(write(fd, "x", 1), ENOSPC);
+    FAILS(syscall(SYS_write, fd, (void *)1, 1), ENOSPC);
+    CHECK(!close(fd));
+
+    fd = openat(local, ".", O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0);
+    FAILS(read(fd, buf, 1), EISDIR);
+    FAILS(syscall(SYS_getdents64, fd, (void *)1, 128), EFAULT);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+    CHECK(syscall(SYS_getdents64, fd, buf, sizeof(buf)) > 0);
+    while (syscall(SYS_getdents64, fd, buf, sizeof(buf)) > 0)
+        ;
+    CHECK(syscall(SYS_getdents64, fd, (void *)1, 128) == 0);
+    CHECK(!close(fd));
+
+#ifdef O_DIRECT
+    void *direct_buf;
+    CHECK(!posix_memalign(&direct_buf, 512, 512));
+    fd = openat(local, "data", O_RDONLY | O_DIRECT);
+    CHECK(fd >= 0);
+    CHECK(pread(fd, direct_buf, 512, 0) > 0);
+    CHECK(!lseek(fd, 0, SEEK_SET));
+    FAILS(read(fd, (void *)4096, 512), EFAULT);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+    CHECK(!close(fd));
+    free(direct_buf);
+
+    fd = openat(local, "data", O_WRONLY | O_DIRECT);
+    CHECK(fd >= 0);
+    FAILS(write(fd, (void *)4096, 512), EFAULT);
+    CHECK(!fstat(fd, &st) && st.st_size == 10);
+    CHECK(!close(fd));
+    fd = openat(local, "data", O_RDONLY);
+    CHECK(fd >= 0);
+    expect(fd, data);
+    CHECK(!close(fd));
+#endif
+}
+
+static void legacy_proc(void)
+{
+    const char *paths[] = {
+        "/proc/thread-self/cmdline", "/proc/thread-self/environ",
+        "/proc/thread-self/auxv", "/proc/thread-self/oom_adj",
+    };
+    char buf[256];
+    for (unsigned int i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+        CHECK(fd >= 0);
+        CHECK(read(fd, buf, sizeof(buf)) > 0);
+        CHECK(!close(fd));
+    }
+}
+
+struct io_stats {
+    unsigned long long rchar, wchar, syscr, syscw;
+};
+
+static int read_io_stats(struct io_stats *stats, char *buf, size_t size)
+{
+    int fd = open("/proc/thread-self/io", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    int n = read(fd, buf, size - 1);
+    CHECK(n > 0 && !close(fd));
+    buf[n] = 0;
+    CHECK(sscanf(buf, "rchar: %llu\nwchar: %llu\nsyscr: %llu\nsyscw: %llu\n",
+                 &stats->rchar, &stats->wchar, &stats->syscr, &stats->syscw) == 4);
+    return n;
+}
+
+static void proc_edges(void)
+{
+    struct io_stats before, after;
+    char buf[512], text[32];
+    int n0, n;
+
+    int fd = open("/proc/thread-self/oom_score_adj", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    FAILS(syscall(SYS_read, fd, (void *)1, 1), EFAULT);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+    n = read(fd, text, sizeof(text) - 1);
+    CHECK(n > 0);
+    text[n] = 0;
+    CHECK(syscall(SYS_read, fd, (void *)1, 1) == 0);
+    CHECK(!lseek(fd, 0, SEEK_SET) && write(fd, text, n) == n);
+    CHECK(!lseek(fd, 0, SEEK_SET));
+    CHECK(read(fd, buf, n) == n && !memcmp(buf, text, n));
+    CHECK(!close(fd));
+
+    n0 = read_io_stats(&before, buf, sizeof(buf));
+    fd = open("/proc/thread-self/stat", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    n = read(fd, buf, 64);
+    CHECK(n == 64 && !close(fd));
+    read_io_stats(&after, buf, sizeof(buf));
+    CHECK(after.syscr - before.syscr == 2);
+    CHECK(after.rchar - before.rchar == (unsigned long long)n0 + n);
+
+    n0 = read_io_stats(&before, buf, sizeof(buf));
+    fd = open("/proc/thread-self/oom_score_adj", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    n = read(fd, text, sizeof(text) - 1);
+    CHECK(n > 0);
+    text[n] = 0;
+    CHECK(!lseek(fd, 0, SEEK_SET) && write(fd, text, n) == n);
+    CHECK(!close(fd));
+    read_io_stats(&after, buf, sizeof(buf));
+    CHECK(after.syscr - before.syscr == 2 && after.syscw - before.syscw == 1);
+    CHECK(after.rchar - before.rchar == (unsigned long long)n0 + n);
+    CHECK(after.wchar - before.wchar == (unsigned long long)n);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 && (!strcmp(argv[1], "direct") || !strcmp(argv[1], "guest")));
@@ -212,7 +365,10 @@ int main(int argc, char **argv)
     copy_pair(r, rw, "from-rw", EOPNOTSUPP);
     CHECK(!close(l) && !close(r));
     ranges(local, rw);
+    special_io(local);
     CHECK(!close(local) && !close(rw));
+    legacy_proc();
+    proc_edges();
     CHECK(puts("PASS-FILE-OPS") >= 0);
     return 0;
 }

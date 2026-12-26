@@ -31,6 +31,13 @@ static int equal(const char *a, const char *b)
 static int run(long argc, char **argv, char **envp)
 {
 #ifdef GUEST_HELPER
+    if (argc == 2 && equal(argv[1], "proc-fault")) {
+        long fd = call(56, -100, (long)"/proc/self/oom_score_adj", 0, 0, 0, 0);
+        check(fd >= 0);
+        check(call(63, fd, 1, 1, 0, 0, 0) == -14);
+        check(call(57, fd, 0, 0, 0, 0, 0) == 0);
+        return 0;
+    }
     if (argc >= 3 && equal(argv[1], "unpriv")) {
         /* Drop all guest credentials before crossing into native mode.
          * Check the two 32-bit effective capability words with capget. */

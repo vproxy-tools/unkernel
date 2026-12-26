@@ -100,7 +100,18 @@ static void append_ready(struct file_queue *q)
  * reference jobs, so cancellation can immediately recycle a slot. */
 static void schedule(struct file_queue *q)
 {
-    unsigned wanted = q->queued.count + q->service;
+    unsigned wanted = q->service;
+    bool size_active = q->size_active;
+    for (struct file_job *job = q->queued.head; job; job = job->next) {
+        if (file_changes_size(job)) {
+            if (!size_active) {
+                ++wanted;
+                size_active = true;
+            }
+        } else {
+            ++wanted;
+        }
+    }
     if (!q->joined || q->assigned >= wanted ||
         (q->pressure && q->assigned + q->workers >= FILE_TEST_THREADS))
         return;
@@ -335,6 +346,28 @@ static struct file_job *take(struct file_list *list, struct file_job *job)
     return job;
 }
 
+static struct file_job *take_ready(struct file_queue *q)
+{
+    struct file_job *job = q->queued.head;
+
+    while (job && q->size_active && file_changes_size(job))
+        job = job->next;
+    if (job && file_changes_size(job)) {
+        q->size_active = true;
+        job->size_active = true;
+    }
+    return job ? take(&q->queued, job) : NULL;
+}
+
+static void release_size(struct file_queue *q, struct file_job *job)
+{
+    if (job->size_active) {
+        job->size_active = false;
+        q->size_active = false;
+        schedule(q);
+    }
+}
+
 static void push(struct file_list *list, struct file_job *job)
 {
     job->prev = list->tail;
@@ -384,9 +417,10 @@ static void barrier(struct file_queue *q, uint32_t stage)
 
 /* Delay only one writer between append and position query. Another
  * independent open can still advance EOF while this writer waits. */
-void file_append_gate(struct file_queue *q)
+void file_append_gate(struct file_queue *q, struct file_job *job)
 {
     host_lock(&q->lock);
+    release_size(q, job);
     if (!q->gated)
         barrier(q, UK_FILE_AFTER_APPEND);
     host_unlock(&q->lock);
@@ -486,6 +520,7 @@ static void finish_io(struct file_queue *q, struct file_job *job, bool batch)
     }
     job->outstanding = false;
     --q->inflight;
+    release_size(q, job);
     publish(q, job, job->io_result, batch);
     if (q->stopping && !q->inflight && !q->workers) {
         q->service = true;
@@ -600,13 +635,14 @@ static void *worker(void *opaque)
                 ;
 #endif
         }
-        if (!q->queued.count)
+        struct file_job *job = take_ready(q);
+        if (!job)
             goto finished;
-        struct file_job *job = take(&q->queued, q->queued.head);
         ++q->running;
         barrier(q, UK_FILE_BEFORE_IO);
         if (q->stopping) {
             release_io(job);
+            release_size(q, job);
             --q->running;
             goto finished;
         }
@@ -624,6 +660,10 @@ static void *worker(void *opaque)
         host_unlock(&q->lock);
         int rc = file_execute(q, job);
         host_lock(&q->lock);
+#ifdef _WIN32
+        if (!job->outstanding || rc != FILE_DEFERRED)
+#endif
+            release_size(q, job);
 #ifdef _WIN32
         if (job->outstanding) {
             job->submitting = false;
@@ -866,8 +906,10 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         .op = req->op, .result.request_id = id, .ref = o, .ref2 = other,
         .flags = req->args.file.flags, .mode = req->args.file.mode,
         .uid = req->args.file.uid, .gid = req->args.file.gid,
-        .capacity = (uint32_t)req->len, .offset = req->args.file.offset, .data = data,
-        .buffer = req->file_buffer,
+        .capacity = (uint32_t)req->len, .offset = req->args.file.offset,
+        .limit = req->args.file.limit,
+        .input_len = req->args.file.input_len ? req->args.file.input_len : req->len,
+        .data = data, .buffer = req->file_buffer,
         .root = root
     };
     /* Take both references only after both lookups and the allocation.

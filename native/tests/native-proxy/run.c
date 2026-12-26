@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -167,16 +168,28 @@ static int kill_launcher(void)
     if (glob(path, 0, NULL, &paths))
         return -1;
     int clean = paths.gl_pathc == 3;
+    unsigned int seen = 0;
     for (size_t i = 0; i < paths.gl_pathc && clean; i++) {
-        snprintf(path, sizeof(path), "/proc/%d/fd/%zu", pid, i);
-        ssize_t len = readlink(path, dest, sizeof(dest) - 1);
-        if (len < 0)
+        const char *name = strrchr(paths.gl_pathv[i], '/');
+        char *end;
+        unsigned long fd = strtoul(name ? name + 1 : paths.gl_pathv[i], &end, 10);
+        if (*end || fd > 2 || (seen & (1U << fd)))
             clean = 0;
-        else {
+        if (fd <= 2)
+            seen |= 1U << fd;
+        ssize_t len = readlink(paths.gl_pathv[i], dest, sizeof(dest) - 1);
+        if (len < 0) {
+            /* A privilege-dropped child can hide its links from a
+             * container's root user without CAP_SYS_PTRACE. */
+            if (errno != EACCES)
+                clean = 0;
+        } else {
             dest[len] = 0;
             clean = !strcmp(dest, "anon_inode:[unkernel-stdio]");
         }
     }
+    if (seen != 7)
+        clean = 0;
     globfree(&paths);
     if (!clean)
         return -1;
@@ -263,6 +276,13 @@ static int run_guest(char **argv, int supervisor)
     table.file = &file_ops;
     table.socket = NULL;
     char error[512];
+    uk_config_t old_cfg = cfg;
+    old_cfg.abi_version = UK_PUBLIC_ABI_VERSION - 1;
+    if (uk_create_with_syscalls(&old_cfg, &table, error, sizeof(error)) ||
+        !strstr(error, "abi_version mismatch")) {
+        fprintf(stderr, "old public ABI was not rejected: %s\n", error);
+        return 1;
+    }
     uk_vm_t *vm = uk_create_with_syscalls(&cfg, &table, error, sizeof(error));
     if (!vm) {
         fprintf(stderr, "uk_create_with_syscalls failed %s\n", error);

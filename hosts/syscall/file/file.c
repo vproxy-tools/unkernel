@@ -147,7 +147,12 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
             if ((flags & UK_FILE_UPDATE_POS) && !(flags & UK_FILE_APPEND))
                 return -22;
             allowed.args.file.flags = flags & (UK_FILE_APPEND | UK_FILE_UPDATE_POS |
-                                               UK_FILE_SYNC | UK_FILE_DSYNC);
+                                               UK_FILE_SYNC | UK_FILE_DSYNC | UK_FILE_LIMIT);
+            allowed.args.file.limit = req->args.file.limit;
+            allowed.args.file.input_len = req->args.file.input_len;
+        } else if (op == UK_HOST_FILE_OP_TRUNCATE) {
+            allowed.args.file.flags = flags & UK_FILE_LIMIT;
+            allowed.args.file.limit = req->args.file.limit;
         }
     }
     if (memcmp(&allowed.args, &req->args, sizeof(req->args)))
@@ -159,7 +164,8 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
     switch (op) {
     case UK_HOST_FILE_OP_READ:
     case UK_HOST_FILE_OP_WRITE:
-        return req->len && req->len <= UK_FILE_MAX_IO ? 0 : -22;
+        return req->len && req->len <= UK_FILE_MAX_IO &&
+               (!req->args.file.input_len || req->args.file.input_len >= req->len) ? 0 : -22;
     case UK_HOST_FILE_OP_READDIR:
         return req->len >= UK_FILE_DIR_MIN && req->len <= UK_FILE_MAX_IO ? 0 : -22;
     case UK_HOST_FILE_OP_READLINK:
@@ -441,7 +447,7 @@ static int execute_at(struct file_queue *q, struct file_job *job, host_file_t ba
         return rc;
     }
     case UK_HOST_FILE_OP_TRUNCATE:
-        return file_truncate(q, base, job->path, job->offset);
+        return file_truncate(q, job, base, job->path, job->offset);
     case UK_HOST_FILE_OP_FSYNC:
         return file_fsync(q, job->ref, (job->flags & UK_FILE_DSYNC) != 0);
     case UK_HOST_FILE_OP_READDIR: {

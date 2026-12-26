@@ -523,6 +523,9 @@ static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_s
     const struct uk_file_target *t = &call->args.file.target[0];
     uint32_t flags = call->args.file.flags;
     int path = t->target_kind == UK_HOST_FILE_TARGET_PATH;
+    if ((flags & UK_FILE_LIMIT) && call->op != UK_HOST_FILE_OP_WRITE &&
+        call->op != UK_HOST_FILE_OP_TRUNCATE)
+        return -22;
     if (t->target_kind == UK_HOST_FILE_TARGET_EXPORT) {
         if (call->op != UK_HOST_FILE_OP_OPEN || flags != UK_FILE_DIRECTORY || call->len)
             return -22;
@@ -613,14 +616,15 @@ static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_s
         *fn = ops->read;
         break;
     case UK_HOST_FILE_OP_WRITE:
-        if (path || !call->len || (flags & ~(UK_FILE_APPEND | UK_FILE_UPDATE_POS |
-                                             UK_FILE_SYNC | UK_FILE_DSYNC)) ||
+        if (path || !call->len || (call->args.file.input_len && call->args.file.input_len < call->len) ||
+            (flags & ~(UK_FILE_APPEND | UK_FILE_UPDATE_POS |
+                       UK_FILE_SYNC | UK_FILE_DSYNC | UK_FILE_LIMIT)) ||
             ((flags & UK_FILE_UPDATE_POS) && !(flags & UK_FILE_APPEND)))
             return -22;
         *fn = ops->write;
         break;
     case UK_HOST_FILE_OP_TRUNCATE:
-        if (call->len || flags || (path && !t->path_len))
+        if (call->len || (flags & ~UK_FILE_LIMIT) || (path && !t->path_len))
             return -22;
         *fn = ops->truncate;
         break;
@@ -702,6 +706,8 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
         call.args.file.mode = wire.mode;
         call.args.file.uid = wire.uid;
         call.args.file.gid = wire.gid;
+        call.args.file.limit = wire.limit;
+        call.args.file.input_len = wire.input_len;
         unsigned count = pair ? 2 : 1;
         for (unsigned i = 0; i < count; ++i) {
             int rc = file_target(vm, p, outer, &wire.target[i], &call.args.file.target[i], path[i],

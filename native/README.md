@@ -28,8 +28,9 @@ defaults to the task limit. It accepts values from 1 to that limit.
 Running or blocked calls consume no queue space. The hot path exchanges
 requests, replies, and inline data slices via `UKN_EXCHANGE` (no shared window
 pool and no hot-path `poll()`), falling back to `UKN_TRANSFER` only for
-60–64 KiB overflow slices. Private buffers and guest user mappings still
-require memory. The host caches up to eight idle 68 KiB buffers per session and
+60–64 KiB overflow slices. Active calls hold one 68 KiB transport frame directly
+for pure kernel-mode syscalls (temporary guest user mappings remain only for
+legacy file ops and partial-fault paths). The host caches up to eight idle 68 KiB buffers per session and
 the guest caches one per vCPU. A cache miss allocates a new buffer without
 waiting for another call to return its buffer.
 The guest kernel also provides a built-in `/proc/unkernel` endpoint using

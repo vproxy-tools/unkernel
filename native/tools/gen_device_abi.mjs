@@ -8,11 +8,19 @@
 //   - js/core/native-devices.ts
 //   - hosts/go/internal/abi/device_abi_gen.go
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const publicHeader = readFileSync(path.join(rootDir, "include", "unkernel.h"), "utf8");
+const publicABIVersion = publicHeader.match(/^#define UK_PUBLIC_ABI_VERSION\s+(\d+)U$/m)?.[1];
+if (!publicABIVersion)
+	throw new Error("UK_PUBLIC_ABI_VERSION not found");
+const runtimeHeader = readFileSync(path.join(rootDir, "include", "uk_runtime_abi.h"), "utf8");
+const runtimeABIVersion = runtimeHeader.match(/^#define UK_RUNTIME_ABI_VERSION\s+(\d+)U$/m)?.[1];
+if (!runtimeABIVersion)
+	throw new Error("UK_RUNTIME_ABI_VERSION not found");
 
 // Arg / return type tags:
 //   u32, i32, u64, i64, ptr (const void* -> gpa), mut_ptr (void* -> gpa), ret_ptr (gpa -> void*), void
@@ -294,6 +302,8 @@ function genTsDispatcher() {
 		"",
 		'import type { Kernel } from "./kernel.ts";',
 		"",
+		`export const UK_RUNTIME_ABI_VERSION = ${runtimeABIVersion};`,
+		"",
 		"type ImportFn = (...args: never[]) => unknown;",
 		"",
 		"export function createNativeDeviceDispatcher(",
@@ -360,7 +370,7 @@ function genGoDeviceABI() {
 		'import "unsafe"',
 		"",
 		"const (",
-		"\tPublicABIVersion uint32 = 1",
+		`\tPublicABIVersion uint32 = ${publicABIVersion}`,
 		"\tDeviceABIVersion uint32 = 1",
 		"\tDeviceMaxArgs    uint32 = 8",
 		"\tDeviceOpCount    int    = 63",

@@ -10,11 +10,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 #ifdef __x86_64__
@@ -89,7 +92,10 @@ static void pairs(int type)
     }
     char c;
     FAILS(read(s[1], &c, 1), EAGAIN);
-    CHECK(write(s[1], "X", 1) == 1 && read(s[0], &c, 1) == 1 && c == 'X');
+    int pending = 0;
+    CHECK(write(s[1], "X", 1) == 1);
+    CHECK(!ioctl(s[0], FIONREAD, &pending) && pending == 1);
+    CHECK(read(s[0], &c, 1) == 1 && c == 'X');
     if (guest)
         FAILS(give(s[0], &file, 1), EOPNOTSUPP);
     CHECK(!close(s[0]) && !close(s[1]));
@@ -134,6 +140,38 @@ static void named(int abstract)
     CHECK(!close(rx));
 }
 
+static void tty_input(void)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    CHECK(master >= 0);
+    CHECK(!grantpt(master));
+    CHECK(!unlockpt(master));
+    int slave = open(ptsname(master), O_RDWR | O_NOCTTY | O_CLOEXEC);
+    CHECK(slave >= 0);
+    struct termios mode;
+    CHECK(!tcgetattr(slave, &mode));
+    cfmakeraw(&mode);
+    CHECK(!tcsetattr(slave, TCSANOW, &mode));
+    char buf[4];
+    int pending = -1;
+    CHECK(write(master, "abc", 3) == 3);
+    struct pollfd ready = {.fd = slave, .events = POLLIN};
+    CHECK(poll(&ready, 1, 1000) == 1);
+    CHECK(!ioctl(slave, FIONREAD, &pending) && pending == 3);
+    CHECK(read(slave, buf, 3) == 3 && !memcmp(buf, "abc", 3));
+
+    CHECK(!tcgetattr(slave, &mode));
+    mode.c_lflag |= ICANON;
+    CHECK(!tcsetattr(slave, TCSANOW, &mode));
+    CHECK(write(master, "a", 1) == 1);
+    CHECK(!ioctl(slave, FIONREAD, &pending) && pending == 0);
+    CHECK(write(master, "\n", 1) == 1);
+    CHECK(poll(&ready, 1, 1000) == 1);
+    CHECK(!ioctl(slave, FIONREAD, &pending) && pending == 2);
+    CHECK(read(slave, buf, 2) == 2 && !memcmp(buf, "a\n", 2));
+    CHECK(!close(slave) && !close(master));
+}
+
 static void pipes(void)
 {
     int fds[2];
@@ -145,6 +183,8 @@ static void pipes(void)
     CHECK(!fcntl(fds[0], F_GETFD) && !fcntl(fds[1], F_GETFD));
     char byte;
     CHECK(write(fds[1], "A", 1) == 1 && !close(fds[1]));
+    int pending = 0;
+    CHECK(!ioctl(fds[0], FIONREAD, &pending) && pending == 1);
     CHECK(read(fds[0], &byte, 1) == 1 && byte == 'A');
     CHECK(!read(fds[0], &byte, 1) && !close(fds[0]));
     CHECK(!pipe2(fds, O_NONBLOCK | O_CLOEXEC));
@@ -221,6 +261,7 @@ int main(int argc, char **argv)
     file = open("data", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     CHECK(library == 3 && file == 4 && dir == 5 && write(file, "abcdef", 6) == 6);
+    tty_input();
     pairs(SOCK_STREAM);
     pairs(SOCK_DGRAM);
     pairs(SOCK_SEQPACKET);

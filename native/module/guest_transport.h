@@ -40,7 +40,7 @@ static struct ukn_slot *alloc_private(struct session *s)
 	if (!frame)
 		frame = kvmalloc(sizeof(*frame), GFP_KERNEL);
 	if (frame)
-		memset(frame, 0, UKN_PAGE_SIZE);
+		memset(frame, 0, offsetof(struct ukn_slot, reserved));
 	return frame ? &frame->slot : NULL;
 }
 
@@ -363,6 +363,9 @@ static void stop_session(struct session *s)
 			spin_lock(&s->lock);
 		}
 	} while (more);
+	if (smp_load_acquire(&s->ring_enabled))
+		WRITE_ONCE(s->ring_ctrl->flags, UKN_RING_F_STOPPED);
+	wake_up_all(&s->vcpu_wq);
 	wake_up_all(&s->readable);
 	wake_up_all(&s->space);
 }

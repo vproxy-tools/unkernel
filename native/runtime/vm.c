@@ -8,6 +8,7 @@
 #include <os/os_sync_wait_on_address.h>
 #else
 #include <linux/futex.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
 #endif
@@ -16,6 +17,9 @@
 #endif
 
 #include "internal.h"
+#ifdef __linux__
+#include "uk_native.h"
+#endif
 
 #ifdef _WIN32
 #include <bcrypt.h>
@@ -435,7 +439,10 @@ static int64_t vm_handle_futex_wait(uk_vm_t *vm, uk_vcpu_t *vc, const struct uk_
         return 0;
 
     void *addr = a->base + word_gpa;
+    int is_irq_word = (word_gpa == uk_irq_word_offset(vm));
     uk_a_xchg_ptr(&vc->wait_addr, addr);
+    if (is_irq_word)
+        uk_a_inc_i32(&vm->irq_waiters);
 
     const uint64_t max_slice_ns = 50000000ULL; /* 50 ms */
     if (timeout_ns < 0) {
@@ -461,6 +468,8 @@ static int64_t vm_handle_futex_wait(uk_vm_t *vm, uk_vcpu_t *vc, const struct uk_
         }
     }
 
+    if (is_irq_word)
+        uk_a_dec_i32(&vm->irq_waiters);
     uk_a_xchg_ptr(&vc->wait_addr, NULL);
     return 0;
 }
@@ -474,8 +483,16 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
         return -14; /* -EFAULT */
 
     uk_futex_wake_all(a->base + word_gpa);
-    if (word_gpa == uk_irq_word_offset(vm) && !(vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT))
-        vm_notify(vm);
+    if (word_gpa == uk_irq_word_offset(vm)) {
+#ifdef __linux__
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
+        if (rc && uk_a_load_acq_u32(&rc->vcpu_sleeping) != 0)
+            ioctl(vm->native_ring_fd, UKN_WAKE_VCPU);
+#endif
+        if (!(vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT))
+            vm_notify(vm);
+    }
     return 0;
 }
 
@@ -488,6 +505,11 @@ static void sec_signal_halt(uk_vm_t *vm, int32_t code)
     if (irq) {
         void *w0 = vm->arena->base + irq;
         uk_a_or_u32(w0, UK_KW_IPI_STOP_BIT);
+#ifdef __linux__
+        struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
+        if (rc)
+            ioctl(vm->native_ring_fd, UKN_WAKE_VCPU);
+#endif
         uk_futex_wake_all(w0);
     }
     vm_kick_secondaries(vm);
@@ -524,6 +546,9 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
         case UK_YIELD_NATIVE_TRANSFER:
         case UK_YIELD_NATIVE_REPLY:
         case UK_YIELD_NATIVE_TAKE_FRAME:
+        case UK_YIELD_NATIVE_REG_POOL:
+        case UK_YIELD_NATIVE_REG_RING:
+        case UK_YIELD_NATIVE_RING_WAKE:
             req->basic.ret = vc->ctx.yield_ret = vm_native_call(vm, vc->cpu_id, req);
             continue;
 #endif
@@ -946,6 +971,46 @@ UK_API const char *uk_linux_banner(uk_vm_t *vm)
     return (const char *)(vm->arena->base + vm->linux_banner_gpa);
 }
 
+#ifdef __linux__
+static inline void uk_cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static uint32_t uk_vm_poll_max_ns(uk_vm_t *vm)
+{
+    if (!vm->vcpu_poll_init) {
+        uint32_t val = 50000U;
+        const char *env = getenv("UK_NATIVE_POLL_NS");
+        if (env && env[0]) {
+            char *end = NULL;
+            unsigned long v = strtoul(env, &end, 10);
+            if (end && *end == '\0')
+                val = (v > 500000UL) ? 500000U : (uint32_t)v;
+        }
+        vm->vcpu_poll_max_ns = val;
+        vm->vcpu_poll_ns = 0;
+        vm->vcpu_poll_init = 1;
+    }
+    return vm->vcpu_poll_max_ns;
+}
+
+static inline int uk_ring_vcpu_has_work(uk_vm_t *vm, void *word, struct ukn_ring_ctrl *rc)
+{
+    return uk_a_load_i32(&vm->stop_requested) != 0 ||
+           uk_a_load_i64(&vm->sec_halt_state) != 0 ||
+           uk_a_load_acq_u32(word) != 0 ||
+           uk_a_load_acq_u32(&rc->sq_head) != uk_a_load_acq_u32(&rc->sq_tail) ||
+           uk_a_load_i32(&vm->sec_io_pending) != 0;
+}
+#endif
+
 UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask)
 {
     if (!vm || !vm->arena || irq_mask == 0)
@@ -954,7 +1019,14 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask)
     if (irq) {
         void *word = vm->arena->base + irq;
         uk_a_or_u32(word, irq_mask);
-        uk_futex_wake_all(word);
+#ifdef __linux__
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
+        if (rc && uk_a_load_acq_u32(&rc->vcpu_sleeping) != 0)
+            ioctl(vm->native_ring_fd, UKN_WAKE_VCPU);
+#endif
+        if (uk_a_load_i32(&vm->irq_waiters) > 0)
+            uk_futex_wake_all(word);
         if (vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT)
             return;
     }
@@ -1077,6 +1149,9 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
         case UK_YIELD_NATIVE_TRANSFER:
         case UK_YIELD_NATIVE_REPLY:
         case UK_YIELD_NATIVE_TAKE_FRAME:
+        case UK_YIELD_NATIVE_REG_POOL:
+        case UK_YIELD_NATIVE_REG_RING:
+        case UK_YIELD_NATIVE_RING_WAKE:
             req->basic.ret = cpu0->ctx.yield_ret = vm_native_call(vm, 0, req);
             continue;
 #endif
@@ -1260,6 +1335,97 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
                     continue;
                 }
                 void *word = a->base + irq;
+#ifdef __linux__
+                struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
+                if (rc) {
+                    if (uk_a_load_acq_u32(&rc->sq_head) != uk_a_load_acq_u32(&rc->sq_tail)) {
+                        uk_a_or_u32(word, 1U << UKN_IRQ);
+                        req->basic.ret = 0;
+                        cpu0->ctx.yield_ret = 0;
+                        continue;
+                    }
+                    uint32_t max_poll = uk_vm_poll_max_ns(vm);
+                    uint32_t cur_poll = vm->vcpu_poll_ns;
+                    int poll_hit = 0;
+                    if (max_poll && cur_poll) {
+                        uint64_t limit = cur_poll;
+                        if (timeout > 0 && (uint64_t)timeout < limit)
+                            limit = (uint64_t)timeout;
+                        uint64_t deadline = native_clock_monotonic_ns() + limit;
+                        unsigned int iter = 0;
+                        for (;;) {
+                            if (uk_ring_vcpu_has_work(vm, word, rc)) {
+                                poll_hit = 1;
+                                break;
+                            }
+                            if ((++iter & 31U) == 0 && native_clock_monotonic_ns() >= deadline)
+                                break;
+                            uk_cpu_relax();
+                        }
+                    }
+                    if (poll_hit) {
+                        if (cur_poll < max_poll) {
+                            uint32_t next = cur_poll * 2U;
+                            vm->vcpu_poll_ns = (next > max_poll) ? max_poll : next;
+                        }
+                        if (uk_a_load_acq_u32(&rc->sq_head) != uk_a_load_acq_u32(&rc->sq_tail))
+                            uk_a_or_u32(word, 1U << UKN_IRQ);
+                        vm_flush_sec_io(vm);
+                        req->basic.ret = 0;
+                        cpu0->ctx.yield_ret = 0;
+                        continue;
+                    }
+                    uint64_t block_start = max_poll ? native_clock_monotonic_ns() : 0;
+                    __atomic_store_n(&rc->vcpu_sleeping, 1U, __ATOMIC_SEQ_CST);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (timeout < 0) {
+                        while (uk_a_load_i32(&vm->stop_requested) == 0 &&
+                               uk_a_load_i64(&vm->sec_halt_state) == 0 &&
+                               uk_a_load_acq_u32(word) == 0 &&
+                               uk_a_load_acq_u32(&rc->sq_head) == uk_a_load_acq_u32(&rc->sq_tail)) {
+                            if (uk_a_load_i32(&vm->sec_io_pending) != 0) {
+                                vm_flush_sec_io(vm);
+                                continue;
+                            }
+                            struct ukn_ring_wait rw = {
+                                .timeout_ns = (vm->nr_cpus > 1) ? 50000000LL : -1LL,
+                            };
+                            ioctl(vm->native_ring_fd, UKN_RING_WAIT, &rw);
+                            if (rw.out_flags & UKN_RWAIT_STOPPED)
+                                break;
+                        }
+                    } else {
+                        int64_t wait_ns = timeout;
+                        if (vm->nr_cpus > 1 && wait_ns > 50000000LL)
+                            wait_ns = 50000000LL;
+                        if (uk_a_load_i32(&vm->stop_requested) == 0 &&
+                            uk_a_load_i64(&vm->sec_halt_state) == 0 &&
+                            uk_a_load_acq_u32(word) == 0 &&
+                            uk_a_load_acq_u32(&rc->sq_head) == uk_a_load_acq_u32(&rc->sq_tail) &&
+                            uk_a_load_i32(&vm->sec_io_pending) == 0) {
+                            struct ukn_ring_wait rw = { .timeout_ns = wait_ns };
+                            ioctl(vm->native_ring_fd, UKN_RING_WAIT, &rw);
+                        }
+                    }
+                    __atomic_store_n(&rc->vcpu_sleeping, 0U, __ATOMIC_RELEASE);
+                    if (max_poll) {
+                        uint64_t block_ns = native_clock_monotonic_ns() - block_start;
+                        if (block_ns < max_poll) {
+                            uint32_t next = cur_poll ? (cur_poll * 2U) : 10000U;
+                            vm->vcpu_poll_ns = (next > max_poll) ? max_poll : next;
+                        } else {
+                            vm->vcpu_poll_ns = 0;
+                        }
+                    }
+                    if (uk_a_load_acq_u32(&rc->sq_head) != uk_a_load_acq_u32(&rc->sq_tail))
+                        uk_a_or_u32(word, 1U << UKN_IRQ);
+                    vm_flush_sec_io(vm);
+                    req->basic.ret = 0;
+                    cpu0->ctx.yield_ret = 0;
+                    continue;
+                }
+#endif
+                uk_a_inc_i32(&vm->irq_waiters);
                 if (timeout < 0) {
                     while (uk_a_load_i32(&vm->stop_requested) == 0 &&
                            uk_a_load_i64(&vm->sec_halt_state) == 0 &&
@@ -1284,6 +1450,7 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
                         uk_futex_wait_ns(word, 0, wait_ns);
                     }
                 }
+                uk_a_dec_i32(&vm->irq_waiters);
                 vm_flush_sec_io(vm);
                 req->basic.ret = 0;
                 cpu0->ctx.yield_ret = 0;

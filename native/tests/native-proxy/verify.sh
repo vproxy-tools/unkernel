@@ -13,7 +13,7 @@ cd "$root"
 case ${1:-} in
     --build)
         bash "$here/build.sh"
-        for suite in libc dynamic files paths file-ops maps sockets socket-options socket-signals \
+        for suite in libc dynamic files paths file-ops compat maps sockets socket-options socket-signals \
                      waits messages interfaces rights rights-exec runtime-dup process unshare \
                      splice file-hold reexec exec-emu child-emu exec-shared emu-signals emu-groups; do
             bash "$here/build-$suite.sh"
@@ -52,7 +52,7 @@ timeout 20 "$out/queue-session" "$out/queue-reader"
 timeout 20 "$out/exchange-session"
 timeout 20 "$out/ukn-relay-r2"
 python3 -B "$here/threads.py" --direct
-for suite in files paths file-ops maps map-lifetime sockets socket-options socket-signals \
+for suite in files paths file-ops compat maps map-lifetime sockets socket-options socket-signals \
              waits wait-lifetime messages rights rights-exec runtime-dup process process-races \
              unshare splice reexec exec-lifetime exec-emu child-emu exec-shared waiter-lifetime \
              exec-threads emu-signals emu-groups emu-pidfd signal-exec parallel \

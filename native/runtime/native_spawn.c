@@ -56,11 +56,28 @@ UK_STATIC_ASSERT(sizeof(struct ukn_signal) == 16, "native signal ABI");
 
 #define UKN_PREFETCH_SLOTS 4U
 
+enum {
+    PF_FREE = 0,
+    PF_FILLING = 1,
+    PF_READY = 2,
+    PF_BORROWED = 3,
+};
+
 struct prefetch_buf {
+    uk_atomic_i32_t state;
+    int arena_backed;
     uint64_t req_id;
     uint32_t offset, len;
-    uint8_t data[UKN_SLOT_SIZE];
+    uint8_t *buf;
+    void * volatile arena_buf;
+    uint8_t heap_data[UKN_SLOT_SIZE];
 };
+
+static inline void prefetch_release_atomic(struct prefetch_buf *pb)
+{
+    pb->req_id = 0;
+    __atomic_store_n(&pb->state, PF_FREE, __ATOMIC_RELEASE);
+}
 
 struct launch_job {
     struct launch_job *next;
@@ -95,6 +112,7 @@ struct uk_native {
     unsigned reader_limit, capacity, max_capacity;
     unsigned head, count;
     struct prefetch_buf *prefetch;
+    struct ukn_ring_ctrl *ring_ctrl;
     int error;
     uk_atomic_i32_t stopping;
 };
@@ -182,6 +200,8 @@ static void enqueue_locked(struct uk_native *n, const struct ukn_request *event)
         n->capacity = new_cap;
     }
     n->queue[(n->head + n->count++) % n->capacity] = *event;
+    if (n->ring_ctrl)
+        uk_a_store_rel_u32(&n->ring_ctrl->legacy_pending, 1);
 }
 
 /* Shared enqueue + empty-to-nonempty IRQ transition for launcher notifications. */
@@ -213,65 +233,62 @@ static void *receive_events(void *arg)
         pthread_mutex_lock(&n->lock);
         while (n->count >= n->reader_limit && !uk_a_load_i32(&n->stopping))
             pthread_cond_wait(&n->work, &n->lock);
-        if (uk_a_load_i32(&n->stopping)) {
-            pthread_mutex_unlock(&n->lock);
+        int stopping = uk_a_load_i32(&n->stopping);
+        pthread_mutex_unlock(&n->lock);
+        if (stopping)
             break;
-        }
+
         ex.flags = UKN_EX_RECV;
         for (unsigned i = 0; i < UKN_PREFETCH_SLOTS; i++) {
-            if (n->prefetch[i].req_id == 0) {
+            if (uk_a_cas_i32(&n->prefetch[i].state, PF_FREE, PF_FILLING) == PF_FREE) {
                 pb = &n->prefetch[i];
-                pb->req_id = UINT64_MAX;
+                void *ab = uk_a_load_ptr(&pb->arena_buf);
+                if (ab) {
+                    pb->buf = ab;
+                    pb->arena_backed = 1;
+                }
                 break;
             }
         }
         if (pb) {
             ex.flags |= UKN_EX_PULL_INLINE;
-            ex.pull_addr = (uintptr_t)pb->data;
-            ex.pull_cap = UKN_DATA_SIZE;
+            ex.pull_addr = (uintptr_t)pb->buf;
+            ex.pull_cap = UKN_SLOT_SIZE;
         }
-        pthread_mutex_unlock(&n->lock);
 
         int rc = ioctl(n->fd, UKN_EXCHANGE, &ex);
         if (rc < 0) {
             int err = errno;
-            if (pb) {
-                pthread_mutex_lock(&n->lock);
-                pb->req_id = 0;
-                pthread_mutex_unlock(&n->lock);
-            }
+            if (pb)
+                prefetch_release_atomic(pb);
             if (err == EINTR)
                 continue;
             break;
         }
         if (ex.out_flags & UKN_EX_STOPPED) {
-            if (pb) {
-                pthread_mutex_lock(&n->lock);
-                pb->req_id = 0;
-                pthread_mutex_unlock(&n->lock);
-            }
+            if (pb)
+                prefetch_release_atomic(pb);
             break;
         }
         if (!(ex.out_flags & UKN_EX_GOT_REQ)) {
-            if (pb) {
-                pthread_mutex_lock(&n->lock);
-                pb->req_id = 0;
-                pthread_mutex_unlock(&n->lock);
-            }
+            if (pb)
+                prefetch_release_atomic(pb);
             continue;
         }
 
-        struct child *reap_now = NULL;
-        pthread_mutex_lock(&n->lock);
         if (pb) {
             if (ex.out_flags & UKN_EX_PULLED) {
                 pb->req_id = ex.req.id;
                 pb->offset = ex.pull_offset;
                 pb->len = ex.pull_len;
+                __atomic_store_n(&pb->state, PF_READY, __ATOMIC_RELEASE);
             } else {
-                pb->req_id = 0;
+                prefetch_release_atomic(pb);
             }
         }
+
+        struct child *reap_now = NULL;
+        pthread_mutex_lock(&n->lock);
         if (ex.req.slot >= n->config.task_limit ||
             (ex.req.type != UKN_DROP_MAP && !ex.req.generation)) {
             n->error = -EPROTO;
@@ -307,6 +324,8 @@ static void *receive_events(void *arg)
     pthread_mutex_lock(&n->lock);
     if (!n->error)
         n->error = -EPIPE;
+    if (n->ring_ctrl)
+        uk_a_store_rel_u32(&n->ring_ctrl->legacy_pending, 1);
     pthread_mutex_unlock(&n->lock);
     if (!uk_a_load_i32(&n->stopping)) {
         vm_native_stop(vm);
@@ -761,52 +780,130 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
             memcpy(arena->base + gpa, &n->queue[n->head], sizeof(struct ukn_request));
             n->head = (n->head + 1) % n->capacity;
             n->count--;
+            if (!n->count && n->ring_ctrl)
+                uk_a_store_rel_u32(&n->ring_ctrl->legacy_pending, 0);
             if (n->count == n->reader_limit - 1)
                 pthread_cond_broadcast(&n->work);
             rc = 0;
         } else if (!rc) {
+            if (n->ring_ctrl)
+                uk_a_store_rel_u32(&n->ring_ctrl->legacy_pending, 0);
             rc = -EAGAIN;
         }
         pthread_mutex_unlock(&n->lock);
         return rc;
     }
+    if (req->kind == UK_YIELD_NATIVE_REG_RING) {
+        uint64_t bytes = req->basic.a1;
+        uint64_t irq_gpa = uk_irq_word_offset(vm);
+        if (req->basic.a2 || bytes != UKN_RING_TOTAL_SIZE || !irq_gpa ||
+            !(vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT) ||
+            (gpa & (UKN_PAGE_SIZE - 1)) ||
+            !validate_rw_range(arena, gpa, bytes))
+            return -EINVAL;
+        struct ukn_ring_config cfg = {
+            .ring_addr = (uintptr_t)(arena->base + gpa),
+            .ring_bytes = bytes,
+            .irq_word_addr = (uintptr_t)(arena->base + irq_gpa),
+            .irq_mask = 1U << UKN_IRQ,
+            .flags = 0,
+        };
+        if (ioctl(n->fd, UKN_REGISTER_RING, &cfg) < 0)
+            return -errno;
+        struct ukn_ring_ctrl *rc = (struct ukn_ring_ctrl *)(arena->base + gpa);
+        pthread_mutex_lock(&n->lock);
+        n->ring_ctrl = rc;
+        if (n->count)
+            uk_a_store_rel_u32(&rc->legacy_pending, 1);
+        pthread_mutex_unlock(&n->lock);
+        vm->native_ring_fd = n->fd;
+        uk_a_xchg_ptr((void * volatile *)&vm->native_ring_ctrl, rc);
+        return 0;
+    }
+    if (req->kind == UK_YIELD_NATIVE_RING_WAKE) {
+        if (gpa >= UKN_RING_SLOTS || req->basic.a1 || req->basic.a2)
+            return -EINVAL;
+        uint32_t slot = (uint32_t)gpa;
+        int rc;
+        do {
+            rc = ioctl(n->fd, UKN_RING_COMMIT, &slot);
+        } while (rc < 0 && errno == EINTR);
+        return rc < 0 ? -errno : 0;
+    }
+    if (req->kind == UK_YIELD_NATIVE_REG_POOL) {
+        uint64_t count = req->basic.a1;
+        if (!count || count > UKN_PREFETCH_SLOTS || req->basic.a2 ||
+            !validate_rw_range(arena, gpa, count * sizeof(uint64_t)))
+            return -EINVAL;
+        uint64_t gpas[UKN_PREFETCH_SLOTS];
+        memcpy(gpas, arena->base + gpa, (size_t)(count * sizeof(uint64_t)));
+        for (unsigned i = 0; i < count; i++) {
+            if (!validate_rw_range(arena, gpas[i], UKN_SLOT_SIZE))
+                return -EFAULT;
+        }
+        for (unsigned i = 0; i < count; i++)
+            uk_a_xchg_ptr(&n->prefetch[i].arena_buf, arena->base + gpas[i]);
+        return (int64_t)count;
+    }
     if (req->kind == UK_YIELD_NATIVE_TAKE_FRAME) {
         uint64_t req_id = req->basic.a0;
         uint64_t frame_gpa = req->basic.a1;
         uint64_t meta_len = req->basic.a2;
+        if (meta_len == UKN_TAKE_RELEASE) {
+            if (req_id || frame_gpa >= UKN_PREFETCH_SLOTS)
+                return -EINVAL;
+            struct prefetch_buf *pb = &n->prefetch[frame_gpa];
+            if (uk_a_load_acq_i32(&pb->state) == PF_BORROWED)
+                prefetch_release_atomic(pb);
+            return 0;
+        }
         if (!req_id)
             return -EINVAL;
+        if (meta_len == UKN_TAKE_ZERO_COPY) {
+            if (frame_gpa)
+                return -EINVAL;
+            for (unsigned i = 0; i < UKN_PREFETCH_SLOTS; i++) {
+                struct prefetch_buf *pb = &n->prefetch[i];
+                if (uk_a_load_acq_i32(&pb->state) == PF_READY && pb->req_id == req_id) {
+                    if (!pb->arena_backed)
+                        return -ENOENT;
+                    uint32_t off = pb->offset, len = pb->len;
+                    pb->req_id = 0;
+                    __atomic_store_n(&pb->state, PF_BORROWED, __ATOMIC_RELEASE);
+                    return (int64_t)(UINT64_C(1) << 48) |
+                           ((int64_t)i << 52) |
+                           ((int64_t)off << 32) | (int64_t)len;
+                }
+            }
+            return -ENOENT;
+        }
         if (frame_gpa && (!validate_rw_range(arena, frame_gpa, UKN_SLOT_SIZE) ||
                           meta_len > UKN_PAGE_SIZE))
             return -EFAULT;
-        int64_t ret = -ENOENT;
-        pthread_mutex_lock(&n->lock);
         for (unsigned i = 0; i < UKN_PREFETCH_SLOTS; i++) {
             struct prefetch_buf *pb = &n->prefetch[i];
-            if (pb->req_id == req_id) {
+            if (uk_a_load_acq_i32(&pb->state) == PF_READY && pb->req_id == req_id) {
+                int64_t ret = 0;
                 if (frame_gpa) {
                     uint8_t *dst = arena->base + frame_gpa;
                     if (pb->offset == UKN_PAGE_SIZE) {
-                        memcpy(dst + UKN_PAGE_SIZE, pb->data + UKN_PAGE_SIZE, pb->len);
+                        memcpy(dst + UKN_PAGE_SIZE, pb->buf + UKN_PAGE_SIZE, pb->len);
                     } else if (pb->len <= UKN_PAGE_SIZE) {
-                        memcpy(dst, pb->data, pb->len);
+                        memcpy(dst, pb->buf, pb->len);
                     } else {
                         size_t m = meta_len ? (size_t)meta_len : UKN_PAGE_SIZE;
-                        memcpy(dst, pb->data, m);
-                        memcpy(dst + UKN_PAGE_SIZE, pb->data + UKN_PAGE_SIZE,
+                        memcpy(dst, pb->buf, m);
+                        memcpy(dst + UKN_PAGE_SIZE, pb->buf + UKN_PAGE_SIZE,
                                pb->len - UKN_PAGE_SIZE);
                     }
                     ret = (int64_t)(UINT64_C(1) << 48) |
                           ((int64_t)pb->offset << 32) | (int64_t)pb->len;
-                } else {
-                    ret = 0;
                 }
-                pb->req_id = 0;
-                break;
+                prefetch_release_atomic(pb);
+                return ret;
             }
         }
-        pthread_mutex_unlock(&n->lock);
-        return ret;
+        return -ENOENT;
     }
     if (req->kind == UK_YIELD_NATIVE_REPLY) {
         struct ukn_reply_arg rarg;
@@ -816,7 +913,7 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
         memcpy(&rarg, arena->base + gpa, sizeof(rarg));
         int has_push = rarg.push_gpa != 0;
         if (has_push) {
-            if (rarg.push_len > UKN_DATA_SIZE || rarg.push_offset > UKN_SLOT_SIZE ||
+            if (rarg.push_len > UKN_SLOT_SIZE || rarg.push_offset > UKN_SLOT_SIZE ||
                 rarg.push_len > UKN_SLOT_SIZE - rarg.push_offset ||
                 (rarg.push_len && !validate_rw_range(arena, rarg.push_gpa, rarg.push_len)))
                 return -EFAULT;
@@ -836,6 +933,12 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
         do {
             rc = ioctl(n->fd, UKN_EXCHANGE, &ex);
         } while (rc < 0 && errno == EINTR);
+        if (rarg.flags & UKN_REPLY_POOL_VALID) {
+            unsigned idx = (rarg.flags >> UKN_REPLY_POOL_SHIFT) & UKN_REPLY_POOL_MASK;
+            if (idx < UKN_PREFETCH_SLOTS &&
+                uk_a_load_acq_i32(&n->prefetch[idx].state) == PF_BORROWED)
+                prefetch_release_atomic(&n->prefetch[idx]);
+        }
         return rc < 0 ? -errno : 0;
     }
     struct ukn_response response;
@@ -979,6 +1082,8 @@ static int open_session(uk_vm_t *vm)
         vm->native = NULL;
         return -ENOMEM;
     }
+    for (unsigned i = 0; i < UKN_PREFETCH_SLOTS; i++)
+        n->prefetch[i].buf = n->prefetch[i].heap_data;
     uk_a_inc_i32(&vm->refs);
     error = pthread_create(&n->reader, NULL, receive_events, vm);
     if (error) {

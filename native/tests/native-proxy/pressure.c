@@ -65,7 +65,8 @@ static void transport(int tasks, int sleeping)
         CHECK(field(stats, "task_limit") == limit && field(stats, "windows") == windows);
         if (field(stats, "tasks") == tasks && field(stats, "sleeping") == sleeping &&
             field(stats, "in_call") == sleeping + 1 && !field(stats, "queued") &&
-            !field(stats, "active_windows") && field(stats, "buffer_bytes") == tasks * 68 * 1024)
+            !field(stats, "active_windows") && !field(stats, "buffer_bytes") &&
+            field(stats, "private_bytes") == (sleeping + 1) * 68 * 1024)
             return;
         if (millis() - start > 10000) {
             fprintf(stderr, "wanted %d tasks, %d sleeping\n%s", tasks, sleeping, stats);

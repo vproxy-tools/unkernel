@@ -58,6 +58,7 @@ typedef struct uk_syscall_req {
             struct uk_file_target target[2];
             uint64_t offset;
             uint32_t flags, mode, uid, gid;
+            uint64_t limit, input_len;
         } file;
     } args;
     union {
@@ -102,8 +103,8 @@ typedef struct uk_syscall_table {
 
 UK_STATIC_ASSERT(sizeof(uk_file_export_t) == 24, "file export ABI");
 UK_STATIC_ASSERT(sizeof(uk_syscall_env_t) == 48, "environment ABI");
-UK_STATIC_ASSERT(sizeof(uk_syscall_req_t) == 224, "callback request ABI");
-UK_STATIC_ASSERT(offsetof(uk_syscall_req_t, result) == 160, "callback result offset");
+UK_STATIC_ASSERT(sizeof(uk_syscall_req_t) == 240, "callback request ABI");
+UK_STATIC_ASSERT(offsetof(uk_syscall_req_t, result) == 176, "callback result offset");
 UK_STATIC_ASSERT(sizeof(uk_syscall_table_t) == 48, "system call table ABI");
 UK_STATIC_ASSERT(sizeof(uk_socket_syscalls_t) == 128, "socket table ABI");
 UK_STATIC_ASSERT(sizeof(uk_file_syscalls_t) == 184, "file table ABI");

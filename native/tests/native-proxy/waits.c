@@ -339,6 +339,19 @@ static void wakeups(int ep, struct endpoint *a)
     CHECK(!pthread_sigmask(SIG_SETMASK, &saved, NULL));
 }
 
+static void wide_select(void)
+{
+    int p[2];
+    CHECK(!pipe(p));
+    fd_set writefds;
+    FD_ZERO(&writefds);
+    FD_SET(p[1], &writefds);
+    struct timespec zero = {};
+    CHECK(syscall(SYS_pselect6, 1024, NULL, &writefds, NULL, &zero, NULL) == 1);
+    CHECK(FD_ISSET(p[1], &writefds));
+    CHECK(!close(p[0]) && !close(p[1]));
+}
+
 static void exercise(void)
 {
     struct endpoint a = bound(), b = bound();
@@ -352,6 +365,7 @@ static void exercise(void)
     int ep = epoll_create1(EPOLL_CLOEXEC);
     CHECK(ep >= 0 && fcntl(ep, F_GETFD) == FD_CLOEXEC);
     modes(ep, &a, &b);
+    wide_select();
     timeouts(ep);
     wakeups(ep, &a);
     CHECK(!close(ep) && !close(a.fd) && !close(b.fd));

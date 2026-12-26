@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { createKernel, loadNativeAddon, nodeNativeRuntime, UK_EXIT_BUSY } from "../js/node.ts";
+import { UK_RUNTIME_ABI_VERSION } from "../js/core/native-devices.ts";
 
 setFlagsFromString("--expose_gc");
 const forceGc = runInNewContext("gc") as () => void;
@@ -199,11 +200,11 @@ test("M2: an unregistered Node VM uses the guest network", () => {
 	});
 	try {
 		memory = Buffer.from(vm.memory);
-		// uk_boot_layout places the v2 boot block just after the page-aligned initrd.
+		// uk_boot_layout places the boot block just after the page-aligned initrd.
 		const args = memory.indexOf(cmdline + "\0", vm.rwStart);
 		assert.ok(args >= vm.rwStart);
 		const boot = args + 4096 + Math.ceil(statSync(initrdPath).size / 4096) * 4096;
-		assert.equal(memory.readUInt32LE(boot), 2);
+		assert.equal(memory.readUInt32LE(boot), UK_RUNTIME_ABI_VERSION);
 		assert.equal(memory.readUInt32LE(boot + 4), 80);
 		assert.equal(memory.readBigUInt64LE(boot + 48), BigInt(args));
 		assert.equal(memory.readUInt32LE(boot + 12) & 6, 0);

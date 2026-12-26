@@ -19,7 +19,7 @@ handle COW and execution.
  fs/fcntl.c                     |   15 +
  fs/fs_struct.c                 |   29 +
  fs/kwfile.c                    | 1749 ++++++++++++++++++++++++++++++++
- fs/kwfile.h                    |   72 ++
+ fs/kwfile.h                    |   58 ++
  fs/locks.c                     |    3 +
  fs/namei.c                     |  304 +++++-
  fs/open.c                      |   96 ++
@@ -28,10 +28,10 @@ handle COW and execution.
  fs/stat.c                      |   40 +
  fs/statfs.c                    |    7 +
  fs/utimes.c                    |    7 +
- fs/xattr.c                     |   31 +-
+ fs/xattr.c                     |   30 +-
  include/linux/fs.h             |    7 +
  include/linux/fs_struct.h      |    3 +
- 20 files changed, 2448 insertions(+), 46 deletions(-)
+ 20 files changed, 2430 insertions(+), 49 deletions(-)
  create mode 100644 fs/kwfile.c
  create mode 100644 fs/kwfile.h
 
@@ -2058,7 +2058,7 @@ diff --git a/fs/kwfile.h b/fs/kwfile.h
 new file mode 100644
 --- /dev/null
 +++ b/fs/kwfile.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,58 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Copyright (C) 2026 unkernel contributors */
 +#ifndef _FS_KWFILE_H
@@ -2115,20 +2115,6 @@ new file mode 100644
 +	return false;
 +}
 +#endif
-+
-+static inline int kwfile_reject(int dfd, struct filename *name)
-+{
-+	int rc = kwfile_route(dfd, name, false);
-+
-+#ifdef CONFIG_KW_NATIVE
-+	if (rc >= 0 && name) {
-+		name->kw_active = false;
-+		if (name->kw_dir && kwfile_is_host(name->kw_dir))
-+			return -EOPNOTSUPP;
-+	}
-+#endif
-+	return rc > 0 ? -EOPNOTSUPP : rc;
-+}
 +
 +#endif
 diff --git a/fs/locks.c b/fs/locks.c
@@ -3188,7 +3174,36 @@ diff --git a/fs/xattr.c b/fs/xattr.c
  
  struct sx_key {
  	const struct list_head *parent;
-@@ -728,10 +729,14 @@ static int path_setxattrat(int dfd, const char __user *pathname,
+@@ -675,6 +676,19 @@ int file_setxattr(struct file *f, struct kernel_xattr_ctx *ctx)
+ 	return error;
+ }
+ 
++/* An absolute path or AT_FDCWD can enter an export during the walk.
++ * Leave routing enabled until namei identifies the final filesystem.
++ */
++static int xattr_lookup(int dfd, struct filename *name, unsigned int flags,
++			struct path *path)
++{
++	int error = kwfile_route(dfd, name, false);
++
++	if (!error)
++		error = filename_lookup(dfd, name, flags, path, NULL);
++	return IS_ENABLED(CONFIG_KW_NATIVE) && error == 1 ? -EOPNOTSUPP : error;
++}
++
+ int filename_setxattr(int dfd, struct filename *filename,
+ 		      unsigned int lookup_flags, struct kernel_xattr_ctx *ctx)
+ {
+@@ -682,7 +696,7 @@ int filename_setxattr(int dfd, struct filename *filename,
+ 	int error;
+ 
+ retry:
+-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
++	error = xattr_lookup(dfd, filename, lookup_flags, &path);
+ 	if (error)
+ 		return error;
+ 	error = mnt_want_write(path.mnt);
+@@ -728,6 +742,8 @@ static int path_setxattrat(int dfd, const char __user *pathname,
  		CLASS(fd, f)(dfd);
  		if (fd_empty(f))
  			error = -EBADF;
@@ -3197,24 +3212,16 @@ diff --git a/fs/xattr.c b/fs/xattr.c
  		else
  			error = file_setxattr(fd_file(f), &ctx);
  	} else {
--		error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
-+		error = kwfile_reject(dfd, filename);
-+		if (!error)
-+			error = filename_setxattr(dfd, filename, lookup_flags, &ctx);
- 	}
- 	kvfree(ctx.kvalue);
- 	return error;
-@@ -864,10 +869,18 @@ static ssize_t path_getxattrat(int dfd, const char __user *pathname,
+@@ -831,7 +847,7 @@ ssize_t filename_getxattr(int dfd, struct filename *filename,
+ 	struct path path;
+ 	ssize_t error;
+ retry:
+-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
++	error = xattr_lookup(dfd, filename, lookup_flags, &path);
+ 	if (error)
  		return error;
- 
- 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-+	if (filename || dfd == AT_FDCWD) {
-+		int rc = kwfile_reject(dfd, filename);
-+
-+		if (rc)
-+			return rc;
-+	}
- 	if (!filename && dfd >= 0) {
+ 	error = do_getxattr(mnt_idmap(path.mnt), path.dentry, ctx);
+@@ -868,6 +884,8 @@ static ssize_t path_getxattrat(int dfd, const char __user *pathname,
  		CLASS(fd, f)(dfd);
  		if (fd_empty(f))
  			return -EBADF;
@@ -3223,17 +3230,16 @@ diff --git a/fs/xattr.c b/fs/xattr.c
  		return file_getxattr(fd_file(f), &ctx);
  	} else {
  		int lookup_flags = 0;
-@@ -990,10 +1003,18 @@ static ssize_t path_listxattrat(int dfd, const char __user *pathname,
- 		return -EINVAL;
- 
- 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-+	if (filename || dfd == AT_FDCWD) {
-+		int rc = kwfile_reject(dfd, filename);
-+
-+		if (rc)
-+			return rc;
-+	}
- 	if (!filename) {
+@@ -968,7 +986,7 @@ ssize_t filename_listxattr(int dfd, struct filename *filename,
+ 	struct path path;
+ 	ssize_t error;
+ retry:
+-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
++	error = xattr_lookup(dfd, filename, lookup_flags, &path);
+ 	if (error)
+ 		return error;
+ 	error = listxattr(path.dentry, list, size);
+@@ -994,6 +1012,8 @@ static ssize_t path_listxattrat(int dfd, const char __user *pathname,
  		CLASS(fd, f)(dfd);
  		if (fd_empty(f))
  			return -EBADF;
@@ -3242,17 +3248,16 @@ diff --git a/fs/xattr.c b/fs/xattr.c
  		return file_listxattr(fd_file(f), list, size);
  	}
  
-@@ -1087,10 +1108,18 @@ static int path_removexattrat(int dfd, const char __user *pathname,
- 		return error;
+@@ -1056,7 +1076,7 @@ static int filename_removexattr(int dfd, struct filename *filename,
+ 	int error;
  
- 	CLASS(filename_maybe_null, filename)(pathname, at_flags);
-+	if (filename || dfd == AT_FDCWD) {
-+		int rc = kwfile_reject(dfd, filename);
-+
-+		if (rc)
-+			return rc;
-+	}
- 	if (!filename) {
+ retry:
+-	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
++	error = xattr_lookup(dfd, filename, lookup_flags, &path);
+ 	if (error)
+ 		return error;
+ 	error = mnt_want_write(path.mnt);
+@@ -1091,6 +1111,8 @@ static int path_removexattrat(int dfd, const char __user *pathname,
  		CLASS(fd, f)(dfd);
  		if (fd_empty(f))
  			return -EBADF;

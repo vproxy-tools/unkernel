@@ -79,8 +79,6 @@ static long message_input(struct binding *b, struct message_entry *entry, struct
 		entry->accessible = copy_from_iter(slot->data, len, &io->iter);
 	else
 		entry->accessible = len - fault_in_iov_iter_writeable(&io->iter, len);
-	if (len && !entry->accessible)
-		return -EFAULT;
 	return entry->accessible;
 }
 

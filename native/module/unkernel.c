@@ -39,6 +39,7 @@
 #include <linux/utsname.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <uapi/linux/close_range.h>
 #include <uapi/linux/eventpoll.h>
@@ -135,7 +136,9 @@ struct binding {
 	u32 handoff_streams;
 	struct file *resolved_exec;
 	u32 exec_total, exec_sent;
-	bool image_matched, emu_waiter, retiring, stopping;
+	bool image_matched, emu_waiter, retiring, stopping, activated;
+	s8 ring_slot;
+	u32 poll_ns;
 	/* Private to the parent and its synchronous fork tracepoint. */
 	struct binding *child;
 	unsigned int inherited_fds;
@@ -212,13 +215,28 @@ struct session {
 	struct list_head members;
 	u32 member_count;
 	bool stopped, paused;
-	wait_queue_head_t readable, space;
+	wait_queue_head_t readable, space, vcpu_wq;
 	struct mutex reader;
 	struct mutex signal_lock;
 	struct list_head ordinary, control;
 	u32 queued, controls;
 	bool last_ordinary;
 	struct ukn_request peek;
+	/* Stage 2: Arena shared lock-free ring */
+	spinlock_t ring_sq_lock;
+	atomic_t ring_inflight;
+	bool ring_enabled;
+	struct page **ring_pages;
+	unsigned long ring_nr_pages;
+	void *ring_kaddr;
+	struct ukn_ring_ctrl *ring_ctrl;
+	struct ukn_slot *ring_slots;
+	struct binding *ring_slot_owner[UKN_RING_SLOTS];
+	struct page *irq_page;
+	void *irq_kaddr;
+	u32 *irq_word;
+	u32 irq_mask;
+	struct work_struct ring_free_work;
 };
 
 static DEFINE_HASHTABLE(bindings, 10);
@@ -236,6 +254,10 @@ MODULE_PARM_DESC(gid, "Owner GID of /proc/unkernel (default 0)");
 static unsigned int ukn_mode = 0600;
 module_param_named(mode, ukn_mode, uint, 0444);
 MODULE_PARM_DESC(mode, "Permissions of /proc/unkernel (default 0600, rw bits only)");
+
+static unsigned int ukn_poll_ns = 50000;
+module_param_named(poll_ns, ukn_poll_ns, uint, 0644);
+MODULE_PARM_DESC(poll_ns, "Max adaptive halt_poll spin in ns for ring wait (default 50000, 0 disables)");
 static atomic64_t next_id = ATOMIC64_INIT(0);
 
 static int get_count(char *buf, const struct kernel_param *param)
@@ -389,6 +411,9 @@ static void finish_fd_copy(struct runtime_files *rt)
 	wake_up_all(&rt->published);
 }
 
+static struct workqueue_struct *ring_wq;
+static void ring_free_work_fn(struct work_struct *work);
+
 static void free_session(struct kref *refs)
 {
 	struct session *s = container_of(refs, struct session, refs);
@@ -401,6 +426,10 @@ static void free_session(struct kref *refs)
 		kref_put(&s->quota->refs, free_quota);
 	xa_destroy(&s->bound);
 	put_pid(s->owner);
+	if (s->ring_kaddr || s->irq_kaddr) {
+		queue_work(ring_wq, &s->ring_free_work);
+		return;
+	}
 	atomic_dec(&nr_sessions);
 	/* The last reference can be dropped by sched_process_exit. */
 	kvfree_rcu(s, rcu);
@@ -1256,7 +1285,9 @@ static int answer_locked(struct session *s, const struct ukn_response *resp)
 
 static bool valid_response_format(const struct session *s, const struct ukn_response *resp)
 {
-	return resp->id && !resp->pad && resp->len <= UKN_DATA_SIZE &&
+	return resp->id && !resp->reserved[0] && !resp->reserved[1] && !resp->reserved[2] &&
+	       resp->self_signal <= 64 && (!resp->self_signal || resp->action == UKN_RETURN) &&
+	       resp->len <= UKN_DATA_SIZE &&
 	       (message_action(resp->action) ||
 		resp->arg < (resp->action == UKN_CONTINUE_REPORT ? s->task_limit : 6)) &&
 	       (resp->action == UKN_RETURN || resp->action == UKN_COPY_IN ||
@@ -1309,7 +1340,7 @@ static int exchange_session(struct session *s, struct ukn_exchange __user *uarg)
 	    !(ex.flags & (UKN_EX_REPLY | UKN_EX_RECV)))
 		return -EINVAL;
 	if (ex.flags & UKN_EX_PUSH_DATA) {
-		if (!(ex.flags & UKN_EX_REPLY) || ex.push_len > UKN_DATA_SIZE ||
+		if (!(ex.flags & UKN_EX_REPLY) || ex.push_len > UKN_SLOT_SIZE ||
 		    ex.push_offset > UKN_SLOT_SIZE ||
 		    ex.push_len > UKN_SLOT_SIZE - ex.push_offset ||
 		    (ex.push_len && !ex.push_addr))
@@ -1320,7 +1351,7 @@ static int exchange_session(struct session *s, struct ukn_exchange __user *uarg)
 			return -EINVAL;
 	}
 	if (ex.flags & UKN_EX_PULL_INLINE) {
-		if (!(ex.flags & UKN_EX_RECV) || !ex.pull_addr || ex.pull_cap > UKN_DATA_SIZE)
+		if (!(ex.flags & UKN_EX_RECV) || !ex.pull_addr || ex.pull_cap > UKN_SLOT_SIZE)
 			return -EINVAL;
 	}
 
@@ -1594,6 +1625,9 @@ static __poll_t poll_session(struct file *file, poll_table *wait)
 
 static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg);
 static int provide_exec(struct session *s, const struct ukn_provide_exec __user *arg);
+static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
+static int ring_wait_vcpu(struct session *s, struct ukn_ring_wait __user *uarg);
+static int ring_commit_slot(struct session *s, u32 slot_idx);
 
 static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -1647,6 +1681,20 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return transfer_user(s, (const struct ukn_transfer __user *)arg);
 	case UKN_EXCHANGE:
 		return exchange_session(s, (struct ukn_exchange __user *)arg);
+	case UKN_REGISTER_RING:
+		return register_ring(s, (const struct ukn_ring_config __user *)arg);
+	case UKN_RING_WAIT:
+		return ring_wait_vcpu(s, (struct ukn_ring_wait __user *)arg);
+	case UKN_WAKE_VCPU:
+		wake_up(&s->vcpu_wq);
+		return 0;
+	case UKN_RING_COMMIT: {
+		u32 rslot;
+
+		if (get_user(rslot, (u32 __user *)arg))
+			return -EFAULT;
+		return ring_commit_slot(s, rslot);
+	}
 	case UKN_SIGNAL:
 		if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
 			return -EFAULT;
@@ -1722,12 +1770,15 @@ static struct file *alloc_session_file(const struct ukn_config *cfg,
 	mutex_init(&s->reader);
 	mutex_init(&s->signal_lock);
 	spin_lock_init(&s->lock);
+	spin_lock_init(&s->ring_sq_lock);
+	INIT_WORK(&s->ring_free_work, ring_free_work_fn);
 	xa_init(&s->bound);
 	INIT_LIST_HEAD(&s->members);
 	INIT_LIST_HEAD(&s->control);
 	INIT_LIST_HEAD(&s->ordinary);
 	init_waitqueue_head(&s->readable);
 	init_waitqueue_head(&s->space);
+	init_waitqueue_head(&s->vcpu_wq);
 	spin_lock(&bind_lock);
 	hash_add(owners, &s->owner_node, (unsigned long)s->owner);
 	spin_unlock(&bind_lock);
@@ -2050,6 +2101,13 @@ static bool write_call(unsigned int nr)
 	       nr == __NR_pwritev || nr == __NR_pwritev2;
 }
 
+static bool vector_call(unsigned int nr)
+{
+	return nr == __NR_readv || nr == __NR_writev ||
+	       nr == __NR_preadv || nr == __NR_pwritev ||
+	       nr == __NR_preadv2 || nr == __NR_pwritev2;
+}
+
 static int copy_bounded_path(char *dst, size_t limit, unsigned long address)
 {
 	long len = strncpy_from_user(dst, (const char __user *)address, limit);
@@ -2131,6 +2189,8 @@ static unsigned int stream_output_size(unsigned int nr, const unsigned long *arg
 			return sizeof(struct termios);
 		case TIOCGWINSZ:
 			return sizeof(struct winsize);
+		case TIOCGPTN:
+			return sizeof(int);
 		case FIONREAD:
 			return sizeof(int);
 		}
@@ -2241,6 +2301,7 @@ again:
 	}
 	*resp = b->answer;
 	WRITE_ONCE(b->req_state, UKN_REQ_IDLE);
+	WRITE_ONCE(b->activated, true);
 	spin_unlock(&s->lock);
 	/* Readiness waits always report EINTR, including with SA_RESTART. */
 	if (cancelled && !wait_family(nr) &&
@@ -2249,12 +2310,19 @@ again:
 	return 0;
 }
 
+#include "guest_ring.h"
+
 static int exchange_req(struct binding *b, u32 type, u32 nr, s64 result,
 			u8 req_flags, u32 prepared, u32 input_len, u64 map_id,
 			struct ukn_response *resp)
 {
 	struct session *s = b->session;
 	u64 id;
+	int ring_err = 0;
+
+	if (ring_exchange_req(b, type, nr, result, req_flags, prepared,
+			      input_len, resp, &ring_err))
+		return ring_err;
 
 	spin_lock(&s->lock);
 	/* Only the first request needs an ordinary queue credit. No private
@@ -2282,7 +2350,14 @@ static int exchange_req(struct binding *b, u32 type, u32 nr, s64 result,
 	id = publish_locked(b, type, nr, result, req_flags, prepared, input_len, map_id);
 	spin_unlock(&s->lock);
 	wake_up_all(&s->readable);
-	return wait_reply(b, type, nr, id, prepared, resp);
+	{
+		int err = wait_reply(b, type, nr, id, prepared, resp);
+
+		if (err || !resp->self_signal)
+			return err;
+		send_sig(resp->self_signal, current, 0);
+		return 0;
+	}
 }
 
 static inline int exchange_pull(struct binding *b, u32 type, u32 nr, s64 result,
@@ -2376,13 +2451,71 @@ static long guest_termios_set(struct binding *b, struct ukn_slot *slot,
 	return resp.result;
 }
 
+static long guest_pty_lock(struct binding *b, struct ukn_slot *slot,
+			   const unsigned long *args)
+{
+	struct ukn_response resp;
+	int err;
+
+	if (copy_from_user(slot->data, (void __user *)args[2], sizeof(int)))
+		return -EFAULT;
+	err = exchange_pull(b, UKN_SYSCALL, __NR_ioctl, 0, sizeof(int), &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.len || resp.result > 0)
+		return -EPROTO;
+	return resp.result;
+}
+
+static long guest_rlimit(struct binding *b, struct ukn_slot *slot,
+			 unsigned int nr, const unsigned long *args)
+{
+	unsigned long resource, new_rlim = 0, old_rlim;
+	struct ukn_response resp;
+	int err;
+
+	if (nr == __NR_getrlimit) {
+		resource = args[0];
+		old_rlim = args[1];
+	} else if (nr == __NR_setrlimit) {
+		resource = args[0];
+		new_rlim = args[1];
+		old_rlim = 0;
+	} else {
+		if (args[0] && (pid_t)args[0] != task_tgid_vnr(current))
+			return -EOPNOTSUPP;
+		slot->args[0] = 0;
+		resource = args[1];
+		new_rlim = args[2];
+		old_rlim = args[3];
+	}
+	if (resource >= RLIM_NLIMITS)
+		return -EINVAL;
+	if ((nr == __NR_getrlimit && !old_rlim) ||
+	    (nr == __NR_setrlimit && !new_rlim))
+		return -EFAULT;
+	if (new_rlim && copy_from_user(slot->data, (void __user *)new_rlim,
+				       sizeof(struct rlimit)))
+		return -EFAULT;
+	err = exchange_pull(b, UKN_SYSCALL, nr, 0,
+			    new_rlim ? sizeof(struct rlimit) : 0, &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.result > 0 ||
+	    resp.len != (old_rlim && !resp.result ? sizeof(struct rlimit) : 0))
+		return -EPROTO;
+	if (resp.len && copy_to_user((void __user *)old_rlim, slot->data, resp.len))
+		return -EFAULT;
+	return resp.result;
+}
+
 static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *args,
 		       struct stream_io *io, struct runtime_fd *library, bool *handed_off)
 {
 	struct pt_regs frame;
 	struct ukn_slot *slot = b->data;
 	struct ukn_response resp;
-	size_t copied;
+	size_t copied, request_len;
 	long result;
 	u32 type = UKN_SYSCALL, prepared = 0, in_len = 0;
 	u8 req_flags = UKN_REQ_PULL;
@@ -2416,6 +2549,8 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		return runtime_open(b, slot, nr, args);
 	if (guest_path_call(b, slot, nr, args, &result))
 		return result;
+	if (nr == __NR_ioctl && (u32)args[1] == TIOCSPTLCK)
+		return guest_pty_lock(b, slot, args);
 	if (nr == __NR_ioctl && ifreq_command(args[1]))
 		return guest_ifreq(b, slot, args);
 	if (nr == __NR_ioctl && termios_set_size((u32)args[1]))
@@ -2424,10 +2559,26 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		return guest_ukn_ioctl(b, slot, args, io->placeholder);
 	if (nr == __NR_mmap && !(args[3] & MAP_ANONYMOUS))
 		return guest_mmap(b, args);
+	if (nr == __NR_getrlimit || nr == __NR_setrlimit || nr == __NR_prlimit64)
+		return guest_rlimit(b, slot, nr, args);
 	if (is_clone_call(nr)) {
 		result = prepare_clone(&frame, nr, args);
 	} else {
 		result = prepare_stream(io, nr, args);
+		if (result >= 0 && vector_call(nr)) {
+			const struct iovec *iov = io->allocated ? io->allocated : io->fast;
+			size_t remaining = min_t(size_t, result, UKN_DATA_SIZE);
+			u32 *lengths = (u32 *)slot->data;
+			unsigned int i;
+
+			for (i = 0; i < args[2]; i++) {
+				size_t piece = min_t(size_t, iov[i].iov_len, remaining);
+
+				lengths[i] = piece;
+				remaining -= piece;
+			}
+			in_len = args[2] * sizeof(*lengths);
+		}
 		if (!result && (nr == __NR_read || nr == __NR_write ||
 				nr == __NR_pread64 || nr == __NR_pwrite64)) {
 			prepared = prepare_resident_io(slot, args, write_call(nr));
@@ -2435,6 +2586,10 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 				in_len = prepared;
 		}
 	}
+	request_len = result < 0 ? 0 : min_t(size_t, result, UKN_DATA_SIZE);
+	if (!vector_call(nr))
+		request_len = min_t(u64, nr == __NR_getdents64 ? (u32)args[2] : args[2],
+				    UKN_DATA_SIZE);
 	for (;;) {
 		int err = exchange_req(b, type, nr, result, req_flags,
 				       type == UKN_SYSCALL ? prepared : 0, in_len, 0, &resp);
@@ -2483,12 +2638,17 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		if (read_call(nr)) {
 			if (resp.result <= 0)
 				return resp.len ? -EPROTO : resp.result;
-			if (resp.arg != 1 || resp.len != resp.result ||
+			if (resp.arg != 1 || resp.result > request_len || resp.len > resp.result ||
+			    (nr != __NR_getdents64 && resp.len != resp.result) ||
 			    (prepared ? resp.len > prepared :
 			     type != UKN_COPIED || result < resp.len))
 				return -EPROTO;
 			copied = copy_to_iter(slot->data, resp.len, &io->iter);
-			return copied ? (long)copied : -EFAULT;
+			if (!vector_call(nr) && copied != resp.len)
+				return -EFAULT;
+			if (!copied)
+				return -EFAULT;
+			return nr == __NR_getdents64 ? resp.result : (long)copied;
 		}
 		if (resp.result >= 0) {
 			unsigned int out_arg = 0;
@@ -2499,8 +2659,8 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		if (resp.len)
 			return -EPROTO;
 		if (write_call(nr)) {
-			if (resp.result > 0 && (prepared ? resp.result > prepared :
-						type != UKN_COPIED || resp.result > result))
+			if (resp.result > 0 && (prepared ? resp.result > request_len :
+						type != UKN_COPIED || resp.result > request_len))
 				return -EPROTO;
 			/* Guest Linux supports RWF_NOSIGNAL (bit 8), including
 			 * on hosts whose UAPI predates that flag.
@@ -2811,8 +2971,6 @@ static bool notrace libc_call(unsigned int nr, struct pt_regs *regs)
 	case __NR_sched_getaffinity:
 		return !(pid_t)args[0] || (pid_t)args[0] == task_pid_vnr(current) ||
 		       (pid_t)args[0] == task_tgid_vnr(current);
-	case __NR_prlimit64:
-		return !(pid_t)args[0] && !args[2];
 	case __NR_tgkill:
 		return (pid_t)args[0] == task_tgid_vnr(current);
 	case __NR_prctl:
@@ -3018,6 +3176,12 @@ static int __init ukn_init(void)
 	err = init_guest_map_fs();
 	if (err)
 		return err;
+	ring_wq = alloc_workqueue("unkernel-ring", WQ_UNBOUND, 1);
+	if (!ring_wq) {
+		exit_guest_map_fs();
+		exit_builtin_waiter();
+		return -ENOMEM;
+	}
 	err = filter_wrappers();
 	if (err)
 		goto free_filter;
@@ -3046,6 +3210,7 @@ unhook:
 	unregister_ftrace_function(&hooks);
 free_filter:
 	ftrace_free_filter(&hooks);
+	destroy_workqueue(ring_wq);
 	exit_guest_map_fs();
 	exit_builtin_waiter();
 	return err;
@@ -3060,6 +3225,7 @@ static void __exit ukn_exit(void)
 	tracepoint_synchronize_unregister();
 	unregister_ftrace_function(&hooks);
 	ftrace_free_filter(&hooks);
+	destroy_workqueue(ring_wq);
 	exit_guest_map_fs();
 	exit_builtin_waiter();
 }

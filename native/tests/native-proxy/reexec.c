@@ -86,6 +86,10 @@ __attribute__((constructor)) static void forbidden(void)
 int main(int argc, char **argv)
 {
     char cwd[PATH_MAX], name[PATH_MAX];
+    if (argc <= 1) {
+        CHECK(!argc || (argv[0] && !argv[0][0]));
+        return 73;
+    }
     if (argc == 10) {
         path(name, argv[6], "start");
         CHECK(!strcmp(argv[0], name) && !strcmp(argv[1], "script option"));
@@ -251,14 +255,34 @@ static void spawn_child(const char *target, char **args, char **env, int spawn)
         CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
 }
 
+static void empty_exec(const char *target)
+{
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char *args[] = {NULL};
+        char *env[] = {"EMPTY_EXEC=1", NULL};
+        execve(target, args, env);
+        _exit(94);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 73);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc <= 1) {
+        CHECK(!argc || (argv[0] && !argv[0][0]));
+        return 73;
+    }
     CHECK(argc == 4 && (!strcmp(argv[1], "guest") || !strcmp(argv[1], "direct")));
     char *root = argv[2], *mode = argv[3];
     char pid[32], cwd[PATH_MAX], target[PATH_MAX];
     CHECK(getcwd(cwd, sizeof(cwd)) && !setenv("OLD", "original", 1));
     snprintf(pid, sizeof(pid), "%d", getpid());
     path(target, root, "start");
+    empty_exec(target);
     strings();
     char *args[] = {"synthetic zero", mode, pid, cwd, root, "two words", "", large, NULL};
     char limit[32];

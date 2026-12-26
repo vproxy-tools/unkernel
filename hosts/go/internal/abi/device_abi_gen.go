@@ -7,7 +7,7 @@ package abi
 import "unsafe"
 
 const (
-	PublicABIVersion uint32 = 1
+	PublicABIVersion uint32 = 3
 	DeviceABIVersion uint32 = 1
 	DeviceMaxArgs    uint32 = 8
 	DeviceOpCount    int    = 63

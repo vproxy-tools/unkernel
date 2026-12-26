@@ -211,13 +211,19 @@ int main(int argc, char **argv)
     struct ukn_request req = next_event(session);
     CHECK(req.type == UKN_EXEC && req.slot == 0);
 
-    int seen_delegate = 0, seen_resolve = 0, seen_fd_swap_eacces = 0;
+    int seen_delegate = 0, seen_resolve = 0, seen_fd_swap_eacces = 0, seen_clone_result = 0;
     int delegated_fd = -1;
     int child_exited = 0, parent_exited = 0;
     static struct ukn_slot slot;
 
     while (!parent_exited) {
         req = next_event(session);
+        if (req.type == UKN_HOST_RESULT) {
+            CHECK(req.slot == 0 && req.result > 0);
+            seen_clone_result++;
+            reply(session, &req, UKN_RETURN, req.result, 0, 0);
+            continue;
+        }
         if (req.type == UKN_EXIT) {
             if (req.slot == 0) {
                 if (req.result != 0) fprintf(stderr, "child exit=0x%llx\n", (unsigned long long)req.result);
@@ -278,13 +284,6 @@ int main(int argc, char **argv)
 #endif
                        ) {
                 reply(session, &req, UKN_CONTINUE_REPORT, 0, 1, 1);
-                struct ukn_request hr = next_event(session);
-                if (hr.type == UKN_CREATE_TASK) {
-                    CHECK(hr.slot == 1);
-                    hr = next_event(session);
-                }
-                CHECK(hr.type == UKN_HOST_RESULT && hr.result > 0);
-                reply(session, &hr, UKN_RETURN, hr.result, 0, 0);
             } else if (req.nr == SYS_execveat) {
                 /* snapshot_exec already rejected the FD-swap attack with -EACCES! */
                 CHECK(req.result == -EACCES);
@@ -304,7 +303,8 @@ int main(int argc, char **argv)
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(close(session) == 0);
-    CHECK(seen_delegate == 1 && seen_resolve == 1 && seen_fd_swap_eacces == 1 && child_exited == 1);
+    CHECK(seen_delegate == 1 && seen_resolve == 1 && seen_fd_swap_eacces == 1 &&
+          seen_clone_result == 1 && child_exited == 1);
     puts("PASS direct session delegation, zero-hop local fops, pending_handoff FD-swap & UKN_RESOLVE_EXEC");
     return 0;
 }

@@ -4,6 +4,8 @@
 
 import type { Kernel } from "./kernel.ts";
 
+export const UK_RUNTIME_ABI_VERSION = 5;
+
 type ImportFn = (...args: never[]) => unknown;
 
 export function createNativeDeviceDispatcher(

@@ -232,6 +232,11 @@ struct uk_vm {
     uk_arena_t      *arena;
 #ifdef __linux__
     struct uk_native *native;
+    void            *native_ring_ctrl;
+    int              native_ring_fd;
+    uint32_t         vcpu_poll_ns;
+    uint32_t         vcpu_poll_max_ns;
+    int              vcpu_poll_init;
 #endif
     struct uk_syscalls *syscalls;
     uk_atomic_i32_t  refs; /* destroy/resume owner plus active external callbacks */
@@ -242,6 +247,7 @@ struct uk_vm {
     uk_host_ops_t    ops;
     uk_atomic_i32_t  state;
     uk_atomic_i32_t  stop_requested;
+    uk_atomic_i32_t  irq_waiters;
     uk_atomic_i32_t  sec_io_pending;
     uk_atomic_i64_t  sec_halt_state; /* 0 = none; (1LL<<32) | (uint32_t)code */
     uk_atomic_i64_t  host_irqs_gpa;

@@ -25,6 +25,7 @@ fails() {
     test "$status" = "$errno"
 }
 for d in /plain /rw /ro /r; do mode emu "$d/helper"; done
+/plain/helper proc-fault
 if test -f /plain/same-arch; then
     mode emu /plain/hard
     mode native /rx/helper
