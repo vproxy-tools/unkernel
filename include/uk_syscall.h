@@ -11,7 +11,7 @@ extern "C" {
  * additional execution bit, so they cannot silently fall back to emulation. */
 #define UK_FILE_EXPORT_READ_ONLY    1U
 #define UK_FILE_EXPORT_NATIVE_EXEC  2U
-#define UK_FILE_EXPORT_ROOTFS       4U
+#define UK_FILE_EXPORT_ROOTFS       4U /* embedded kwbox, Native-Only with NATIVE_EXEC */
 #define UK_FILE_EXPORT_ROOTLESS_MAP 8U
 #define UK_FILE_EXPORT_MASK (UK_FILE_EXPORT_READ_ONLY | UK_FILE_EXPORT_NATIVE_EXEC | \
                              UK_FILE_EXPORT_ROOTFS | UK_FILE_EXPORT_ROOTLESS_MAP)

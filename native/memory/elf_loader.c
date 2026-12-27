@@ -640,20 +640,23 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     uint64_t boot_spec_gpa = 0;
     uint64_t boot_spec_size = 0;
     const uint8_t *initrd_src = NULL;
-    if (native_only) {
-        if (cfg->initrd_bytes && cfg->initrd_len > 0) {
-            cursor = align_up(cursor, 64ULL);
-            if (cursor > arena->size || cfg->initrd_len > arena->size - cursor) {
-                uk_set_err(err, err_cap, "arena too small for boot_spec (%llu bytes)",
-                           (unsigned long long)cfg->initrd_len);
-                goto cleanup;
-            }
-            boot_spec_gpa = cursor;
-            boot_spec_size = cfg->initrd_len;
-            memcpy(arena->base + boot_spec_gpa, cfg->initrd_bytes, (size_t)boot_spec_size);
-            cursor = align_up(cursor + boot_spec_size, 4096ULL);
+    if (cfg->boot_spec_len) {
+        if (!cfg->boot_spec || cfg->boot_spec_len > 65536 ||
+            cfg->boot_spec[cfg->boot_spec_len - 1] != 0) {
+            uk_set_err(err, err_cap, "invalid boot specification");
+            goto cleanup;
         }
-    } else {
+        cursor = align_up(cursor, 4096ULL);
+        if (cursor > arena->size || cfg->boot_spec_len > arena->size - cursor) {
+            uk_set_err(err, err_cap, "arena too small for boot specification");
+            goto cleanup;
+        }
+        boot_spec_gpa = cursor;
+        boot_spec_size = cfg->boot_spec_len;
+        memcpy(arena->base + cursor, cfg->boot_spec, (size_t)boot_spec_size);
+        cursor = align_up(cursor + boot_spec_size, 4096ULL);
+    }
+    if (!native_only) {
         if (cfg->initrd_bytes && cfg->initrd_len > 0) {
             initrd_src = cfg->initrd_bytes;
             initrd_size = cfg->initrd_len;

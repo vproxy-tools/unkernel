@@ -150,6 +150,8 @@
 #include <unistd.h>
 #include <linux/vm_sockets.h>
 
+#include "kwboot.h"
+
 /* The default port; js/core/tty.ts has it as TTY_PORT. */
 #define KWTTY_PORT	1022
 #define KWTTY_VERSION	1
@@ -307,6 +309,8 @@ refuse(int s, const char *fmt, ...)
 	put16(f + 2, n);
 	send_all(s, f, HDR + n, now_ms() + 2000);
 	close(s);
+	if (getpid() == 1)
+		_exit(kw_boot_error(125, EPROTO, "stdio", "OPEN"));
 	_exit(0);
 }
 
@@ -453,49 +457,16 @@ static const char *parse_open(const unsigned char *p, size_t len, struct open_re
 }
 
 /* The account a session or the console runs as (its passwd entry, copied). */
-struct account {
-	char *name, *home, *shell;
-	uid_t uid;
-	gid_t gid;
-};
+#include "kwuser.h"
 
-static int copy_account(const struct passwd *pw, struct account *a)
-{
-	a->name = strdup(pw->pw_name && *pw->pw_name ? pw->pw_name : "root");
-	a->home = strdup(pw->pw_dir && *pw->pw_dir ? pw->pw_dir : "/");
-	a->shell = strdup(pw->pw_shell && *pw->pw_shell ? pw->pw_shell : "/bin/sh");
-	a->uid = pw->pw_uid;
-	a->gid = pw->pw_gid;
-	return a->name && a->home && a->shell ? 0 : -1;
-}
-
-/*
- * spec: NULL root, "" the default user (DEFAULT_USER if it exists, else
- * root), a name, or a uid in decimal. -1 when there is no such account
- * (root without a passwd entry is still root, as before).
+/* The empty login account prefers the distro user. A missing selection
+ * requests root, including in an image without /etc/passwd.
  */
-static int find_account(const char *spec, struct account *a)
+static int find_account(const char *spec, struct kw_user *a)
 {
-	struct passwd *pw = NULL, root = {
-		.pw_name = "root", .pw_dir = "/", .pw_shell = "/bin/sh",
-	};
-	const char *s;
-
-	if (spec && !*spec)
-		pw = getpwnam(DEFAULT_USER);
-	else if (spec) {
-		for (s = spec; *s >= '0' && *s <= '9'; s++)
-			;
-		if (*s || s - spec > 9)
-			pw = getpwnam(spec);
-		else
-			pw = getpwuid(atoi(spec));
-		if (!pw && strcmp(spec, "root") && strcmp(spec, "0"))
-			return -1;
-	}
-	if (!pw)
-		pw = getpwuid(0);
-	return copy_account(pw ? pw : &root, a);
+	if (spec && !*spec && getpwnam(DEFAULT_USER))
+		spec = DEFAULT_USER;
+	return kw_resolve_user(spec, a);
 }
 
 /*
@@ -510,7 +481,7 @@ static int find_account(const char *spec, struct account *a)
  * program's other busy threads and misses its periods (ALSA underruns,
  * gaps in the sound). Best effort: a failure leaves the inherited limit.
  */
-static int become(const struct account *a)
+static int become(const struct kw_user *a)
 {
 	static const struct rlimit renice = { 40, 40 };
 	struct group *tty;
@@ -521,13 +492,11 @@ static int become(const struct account *a)
 			return -errno;
 	}
 	setrlimit(RLIMIT_NICE, &renice);
-	if (initgroups(a->name, a->gid) || setgid(a->gid) || setuid(a->uid))
-		return -errno;
-	return 0;
+	return kw_set_user(a);
 }
 
 /* The environment for the account: HOME, USER, LOGNAME, SHELL, PATH. */
-static int account_env(const struct account *a, char *d[5])
+static int account_env(const struct kw_user *a, char *d[5])
 {
 	if (asprintf(&d[0], "HOME=%s", a->home) < 0 ||
 	    asprintf(&d[1], "USER=%s", a->name) < 0 ||
@@ -566,7 +535,7 @@ static void default_signals(void)
 
 /* The program, in the child: the pty or the pipes are its stdio already. */
 static void __attribute__((noreturn))
-shell_child(int ep, const struct account *a, const char *file, char **argv, char **env)
+shell_child(int ep, const struct kw_user *a, const char *file, char **argv, char **env)
 {
 	struct termios t;
 	int e;
@@ -590,8 +559,9 @@ shell_child(int ep, const struct account *a, const char *file, char **argv, char
 		syscall(SYS_close_range, 4, ~0U, 0);
 	/* execvp looks file up in the PATH of the environment it gets. */
 	environ = env;
-#ifdef KWBOX_NATIVE_ONLY
-	if (!strcmp(file, "/usr/bin/kwbox") || !strcmp(file, "@kwbox")) {
+	/* The SDK reserves this name for control operations. A program at
+	 * /usr/bin/kwbox belongs to the root filesystem like any other. */
+	if (!strcmp(file, "@kwbox")) {
 		extern int kwbox_inproc_main(int argc, char **argv);
 		int ac = 0;
 
@@ -600,7 +570,6 @@ shell_child(int ep, const struct account *a, const char *file, char **argv, char
 		close(ep);
 		_exit(kwbox_inproc_main(ac, argv));
 	}
-#endif
 	execvp(file, argv);
 	e = errno;
 	write(ep, &e, sizeof(e));
@@ -825,7 +794,7 @@ static void hangup(void)
 		for (int i = 0; i < 2; i++)
 			if (x.ofd[i] >= 0)
 				close(x.ofd[i]);
-		if (!x.reaped)
+		if (!x.reaped && x.pid != 1)
 			kill(-x.pid, SIGHUP);
 	}
 	x.m = x.ifd = x.ofd[0] = x.ofd[1] = -1;
@@ -842,6 +811,10 @@ static void __attribute__((noreturn)) end_session(void)
 		close(x.s);
 	if (x.lfd >= 0)
 		close(x.lfd);
+	if (x.pid == 1) {
+		kw_boot_report("drained");
+		_exit(0);
+	}
 	if (!x.reaped) {
 		struct pollfd pf = { .fd = x.pfd, .events = POLLIN };
 
@@ -1408,12 +1381,13 @@ static void __attribute__((noreturn)) session_loop(void)
 				end_session();
 		}
 		if (p[4].revents) {
-			pid_t r = waitpid(x.pid, &x.status, WNOHANG);
+			pid_t r = x.pid == 1 ? 1 : waitpid(x.pid, &x.status, WNOHANG);
 
 			if (r == x.pid || (r < 0 && errno == ECHILD)) {
 				x.reaped = 1;
 				x.quiet_at = now_ms();
-				close(x.pfd);
+				if (x.pid != 1)
+					close(x.pfd);
 			}
 		}
 		/* One output per frame; take turns, so neither starves the other. */
@@ -1716,25 +1690,18 @@ static void __attribute__((noreturn)) attach_client(int s, const struct open_req
 	refuse(s, "ENOENT: session %s has ended", o->id);
 }
 
-static void __attribute__((noreturn)) session(int s)
+static void receive_open(int s, struct open_req *o)
 {
-	const char *base, *file;
-	unsigned char h[HDR], *p, opened[14];
-	struct open_req o = { 0 };
-	struct account a;
-	char **env, *argv[2], **args = argv;
-	const char *bad;
-	int ep[2], e, n, nenv = 0;
+	unsigned char h[HDR], *p;
 	int64_t end = now_ms() + OPEN_MS;
-	unsigned int pts = 0;
-	ssize_t r;
+	const char *bad;
+	int n;
 
-	signal(SIGCHLD, SIG_DFL);	/* the server's SA_NOCLDWAIT */
 	fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
 	if (recv_all(s, h, HDR, end)) {
 		if (errno == ETIMEDOUT)
 			refuse(s, "no OPEN within %d s", OPEN_MS / 1000);
-		_exit(0);
+		refuse(s, "read OPEN: %s", strerror(errno));
 	}
 	if (h[0] != T_OPEN)
 		refuse(s, "expected OPEN, got frame type %u", h[0]);
@@ -1745,11 +1712,154 @@ static void __attribute__((noreturn)) session(int s)
 	if (recv_all(s, p, n, end)) {
 		if (errno == ETIMEDOUT)
 			refuse(s, "no OPEN within %d s", OPEN_MS / 1000);
-		_exit(0);
+		refuse(s, "read OPEN: %s", strerror(errno));
 	}
-	bad = parse_open(p, n, &o);
+	bad = parse_open(p, n, o);
 	if (bad)
 		refuse(s, "%s", bad);
+}
+
+struct stdio_fds {
+	int fd[3];
+};
+
+/* Allocate the program's end and the relay's end before fork. Whichever
+ * side keeps the application can then install exactly the same stdio.
+ */
+static int prepare_stdio(const struct open_req *o, struct stdio_fds *app)
+{
+	int pin[2], pout[2], perr[2], slave;
+
+	x.s = x.lfd = x.m = -1;
+	x.pipes = o->pipes;
+	if (o->pipes) {
+		if (pipe2(pin, O_CLOEXEC) || pipe2(pout, O_CLOEXEC) || pipe2(perr, O_CLOEXEC))
+			return -1;
+		app->fd[0] = pin[0];
+		app->fd[1] = pout[1];
+		app->fd[2] = perr[1];
+		x.ifd = pin[1];
+		x.ofd[0] = pout[0];
+		x.ofd[1] = perr[0];
+	} else {
+		if (openpty(&x.m, &slave, NULL, NULL, &o->ws))
+			return -1;
+		app->fd[0] = app->fd[1] = app->fd[2] = slave;
+		x.ifd = x.ofd[0] = x.m;
+		x.ofd[1] = -1;
+	}
+	return 0;
+}
+
+static void close_app(const struct stdio_fds *app)
+{
+	close(app->fd[0]);
+	if (x.pipes) {
+		close(app->fd[1]);
+		close(app->fd[2]);
+	}
+}
+
+static int install_stdio(const struct stdio_fds *app)
+{
+	if (setsid() < 0 && errno != EPERM)
+		return -1;
+	if (x.m >= 0) {
+		close(x.m);
+		if (ioctl(app->fd[0], TIOCSCTTY, 1) < 0)
+			return -1;
+	} else {
+		close(x.ifd);
+		close(x.ofd[0]);
+		close(x.ofd[1]);
+	}
+	for (int i = 0; i < 3; i++)
+		if (dup2(app->fd[i], i) < 0)
+			return -1;
+	close_app(app);
+	return 0;
+}
+
+static void __attribute__((noreturn)) serve_stdio(void)
+{
+	unsigned char opened[14];
+	unsigned int pts = NO_PTS;
+
+	if (x.m >= 0)
+		ioctl(x.m, TIOCGPTN, &pts);
+	x.pts = pts;
+	/* On a pty these are all the master. */
+	fcntl(x.ifd, F_SETFL, fcntl(x.ifd, F_GETFL) | O_NONBLOCK);
+	for (int i = 0; i < 2; i++)
+		if (x.ofd[i] >= 0)
+			fcntl(x.ofd[i], F_SETFL, fcntl(x.ofd[i], F_GETFL) | O_NONBLOCK);
+	put16(opened, KWTTY_VERSION);
+	put32(opened + 2, FEATURES);
+	put32(opened + 6, x.pid);
+	put32(opened + 10, pts);
+	queue(T_OPENED, opened, sizeof(opened));
+	session_loop();
+}
+
+/* PID 1 must stay in the parent. Only the relay forks off. The boot fd
+ * becomes readable on init exit, in place of a regular child's pidfd.
+ */
+int kw_initial_stdio(const char *mode)
+{
+	struct sockaddr_vm addr = {
+		.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = 1023,
+	};
+	struct open_req o = { 0 };
+	struct stdio_fds app;
+	pid_t pid;
+	int s;
+
+	if (!mode || !strcmp(mode, "console")) {
+		setsid();
+		(void)ioctl(0, TIOCSCTTY, 1);
+		return 0;
+	}
+	s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (s < 0 || connect(s, (struct sockaddr *)&addr, sizeof(addr)))
+		return -1;
+	receive_open(s, &o);
+	if (o.attach || o.connect || o.detach || o.pipes != !strcmp(mode, "pipes")) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (prepare_stdio(&o, &app))
+		return -1;
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid) {
+		close(s);
+		if (kw_boot_report("relay"))
+			return -1;
+		return install_stdio(&app);
+	}
+	setsid();
+	signal(SIGPIPE, SIG_IGN);
+	close_app(&app);
+	x.s = s;
+	x.pid = 1;
+	x.pfd = kw_boot_fd();
+	serve_stdio();
+}
+
+static void __attribute__((noreturn)) session(int s)
+{
+	const char *base, *file;
+	unsigned char h[HDR], opened[14];
+	struct open_req o = { 0 };
+	struct kw_user a;
+	struct stdio_fds app;
+	char **env, *argv[2], **args = argv;
+	int ep[2], e, nenv = 0;
+	ssize_t r;
+
+	signal(SIGCHLD, SIG_DFL);	/* the server's SA_NOCLDWAIT */
+	receive_open(s, &o);
 	if (o.attach)
 		attach_client(s, &o);
 	if (o.connect) {
@@ -1803,7 +1913,8 @@ static void __attribute__((noreturn)) session(int s)
 	if (o.cwd ? chdir(o.cwd) : chdir(a.home) && chdir("/"))
 		refuse(s, "chdir %s: %s", o.cwd ? o.cwd : a.home, strerror(errno));
 
-	x.s = x.lfd = -1;
+	if (prepare_stdio(&o, &app))
+		refuse(s, "stdio: %s", strerror(errno));
 	term_init(&x.gone);
 	term_init(&x.now);
 	if (o.detach) {
@@ -1819,40 +1930,15 @@ static void __attribute__((noreturn)) session(int s)
 	}
 	if (pipe2(ep, O_CLOEXEC))
 		refuse(s, "pipe: %s", strerror(errno));
-	if (o.pipes) {
-		/* fds 0-2 are taken (main), so none of these lands there. */
-		int pin[2], pout[2], perr[2];
-
-		if (pipe2(pin, O_CLOEXEC) || pipe2(pout, O_CLOEXEC) || pipe2(perr, O_CLOEXEC))
-			refuse(s, "pipe: %s", strerror(errno));
-		x.pid = fork();
-		if (x.pid < 0)
-			refuse(s, "fork: %s", strerror(errno));
-		if (!x.pid) {
-			/* Its own session, so that a hangup reaches its children. */
-			setsid();
-			if (dup2(pin[0], 0) < 0 || dup2(pout[1], 1) < 0 || dup2(perr[1], 2) < 0)
-				_exit(127);
-			shell_child(ep[1], &a, file, args, env);
-		}
-		close(pin[0]);
-		close(pout[1]);
-		close(perr[1]);
-		x.m = -1;
-		x.ifd = pin[1];
-		x.ofd[0] = pout[0];
-		x.ofd[1] = perr[0];
-		x.pipes = 1;
-		pts = NO_PTS;
-	} else {
-		x.pid = forkpty(&x.m, NULL, NULL, &o.ws);
-		if (x.pid < 0)
-			refuse(s, "forkpty: %s", strerror(errno));
-		if (!x.pid)
-			shell_child(ep[1], &a, file, args, env);
-		x.ifd = x.ofd[0] = x.m;
-		x.ofd[1] = -1;
+	x.pid = fork();
+	if (x.pid < 0)
+		refuse(s, "fork: %s", strerror(errno));
+	if (!x.pid) {
+		if (install_stdio(&app))
+			_exit(127);
+		shell_child(ep[1], &a, file, args, env);
 	}
+	close_app(&app);
 	close(ep[1]);
 	do
 		r = read(ep[0], &e, sizeof(e));
@@ -1866,7 +1952,6 @@ static void __attribute__((noreturn)) session(int s)
 	}
 	x.s = s;
 	x.pfd = syscall(SYS_pidfd_open, x.pid, 0);
-#ifdef KWBOX_NATIVE_ONLY
 	/* Native children are autoreaped in the guest. A fast command may
 	 * already have lost its guest PID, but its host exit status is ours
 	 * until waitpid. UKN_EXIT can precede the host wakeup of waiters.
@@ -1880,27 +1965,13 @@ static void __attribute__((noreturn)) session(int s)
 		x.reaped = 1;
 		x.quiet_at = now_ms();
 	}
-#endif
 	if (x.pfd < 0 && !x.reaped) {
 		e = errno;
 		kill(x.pid, SIGKILL);
 		waitpid(x.pid, NULL, 0);
 		refuse(s, "pidfd_open: %s", strerror(e));
 	}
-	if (x.m >= 0)
-		ioctl(x.m, TIOCGPTN, &pts);
-	x.pts = pts;
-	/* On a pty these are all the master. */
-	fcntl(x.ifd, F_SETFL, fcntl(x.ifd, F_GETFL) | O_NONBLOCK);
-	for (int i = 0; i < 2; i++)
-		if (x.ofd[i] >= 0)
-			fcntl(x.ofd[i], F_SETFL, fcntl(x.ofd[i], F_GETFL) | O_NONBLOCK);
-	put16(opened, KWTTY_VERSION);
-	put32(opened + 2, FEATURES);
-	put32(opened + 6, x.pid);
-	put32(opened + 10, pts);
-	queue(T_OPENED, opened, sizeof(opened));
-	session_loop();
+	serve_stdio();
 }
 
 static int usage(void)
@@ -1921,7 +1992,7 @@ static int login(void)
 {
 	char cmdline[4096], *spec = "", *t, *d[5], *env[7], *argv[2];
 	const char *base, *term = getenv("TERM");
-	struct account a;
+	struct kw_user a;
 	ssize_t n = -1;
 	int fd, e, ne = 0;
 

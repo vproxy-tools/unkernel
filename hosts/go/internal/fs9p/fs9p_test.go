@@ -112,6 +112,23 @@ func TestRootFSSecurityAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestExportRouterSkipsReservedNames(t *testing.T) {
+	r := &ExportRouter{exps: make(map[string]*exportEntry)}
+	for _, name := range []string{"m1", "m3"} {
+		if _, err := r.AddExport(name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"m2", "m4"} {
+		if got, err := r.AddExport("", nil); got != want || err != nil {
+			t.Fatalf("AddExport got %q, %v, want %q", got, err, want)
+		}
+	}
+	if _, err := r.AddExport("m1", nil); err == nil {
+		t.Fatal("accepted duplicate explicit name")
+	}
+}
+
 func TestExportRouterExclusiveEBUSY(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

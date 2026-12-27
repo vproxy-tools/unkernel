@@ -92,3 +92,6 @@ kwfilefs-enforce-guest-ownership-and-share-inode-ide.patch
 wasm-honor-guest-credentials-and-native-file-semanti.patch
 wasm-coordinate-native-thread-groups-across-exec.patch
 kwfilefs-route-UNIX-sockets-and-FIFOs-through-export.patch
+kwfilefs-apply-mount-and-ownership-rules-to-nested-e.patch
+wasm-share-boot-options-init-status-and-stream-handl.patch
+wasm-select-the-ELF-loader-by-mount-policy.patch

@@ -193,7 +193,7 @@
 #  define UK_API __attribute__((visibility("default")))
 #endif
 
-#define UK_PUBLIC_ABI_VERSION 1
+#define UK_PUBLIC_ABI_VERSION 4
 
 typedef struct uk_vm uk_vm_t;
 
@@ -255,7 +255,9 @@ typedef struct {
     const uk_host_ops_t *ops;
     uint32_t       flags;            /* UK_CFG_FLAG_* (如 FORCE_HIGH_ARENA) */
     uint32_t       _reserved;
-} uk_config_t;                       /* Windows x64 实测: sizeof == 72 */
+    const uint8_t *boot_spec;
+    uint64_t       boot_spec_len;
+} uk_config_t;                       /* sizeof == 88 */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API void     uk_request_stop(uk_vm_t *vm); /* 线程安全：请求尽快退出，可从回调内调用 */
@@ -287,7 +289,7 @@ UK_API void uk_raise_irq_mask(uk_vm_t *vm, uint32_t irq_mask);
 #pragma once
 #include <stdint.h>
 
-#define UK_RUNTIME_ABI_VERSION 2
+#define UK_RUNTIME_ABI_VERSION 6
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -536,7 +538,7 @@ unkernel/
      - **Network TX (`kwnet`) / Vsock TX (`kwvsock`) / Console Write**：回调返回后内核立即释放或复用 skb/缓冲区，**必须在回调内同步拷贝帧/包数据后再入有界队列**；
      - **Network RX / Vsock RX / Console Read**：非阻塞，回调内直接写入 guest 提供的接收缓冲区，数据就绪后经 `uk_raise_irq_mask()` 唤醒内核。
 2. **ABI 精确对齐、`uk_resume_out()` 与 SMP 退出码竞态修复**：
-   - Go 侧结构体字段严格对齐实际 [include/unkernel.h](include/unkernel.h)（含 `uk_config_t` 末尾 `flags`/`_reserved` 共 72 B），内建编译期 `unsafe.Sizeof`/`unsafe.Offsetof` 断言测试（`uk_config_t=72`, `uk_host_ops_t=80`, `uk_device_req_t=88`, `uk_exit_t=16`）。
+   - Go 侧结构体字段严格对齐实际 [include/unkernel.h](include/unkernel.h)（含 `uk_config_t` 末尾 `boot_spec`/`boot_spec_len` 共 88 B），内建编译期 `unsafe.Sizeof`/`unsafe.Offsetof` 断言测试（`uk_config_t=72`, `uk_host_ops_t=80`, `uk_device_req_t=88`, `uk_exit_t=16`）。
    - 在 `include/unkernel.h` 末尾向后兼容追加 `UK_API void uk_resume_out(uk_vm_t *vm, uk_exit_t *out);`，消除零 `cgo` FFI 的 16B sret 隐式约定差异。
    - **G0 顺带修复 M5 SMP 退出码竞态**：将 [native/runtime/vm.c:298-302](native/runtime/vm.c#L298-L302) 与 [vm.c:712-725](native/runtime/vm.c#L712-L725) 中分离的 `sec_halted` / `sec_halt_code` 合并为单个 64 位原子状态 `sec_halt_state`（`0` = 未退出，`(1LL << 32) | (uint32_t)code` 一次 CAS 原子发布，支持任意 `int32_t` 退出码且零 C ABI 变更）；**且 CPU 0 在观察到 `stop_requested != 0` 后必须再次重读 `sec_halt_state`**（或统一在从核退出并 flush 日志后判定），确立“guest 真实 `halt`/`reboot`/`panic` 优先级高于 `Close()`/`stop_requested`”，彻底消除从核 panic 被误报为 `exit_code=0` 的双重竞态窗口。
 3. **三段式 SDK 生命周期与严格幂等 `Close()`**：

@@ -185,16 +185,21 @@ func (h *Host) Close() {
 	h.txMu.Unlock()
 }
 
-func (h *Host) deliver(pkt []byte) {
-	h.mu.Lock()
-	closed := h.closed
-	h.mu.Unlock()
-	if closed {
-		return
-	}
+// queueLocked appends a packet while h.mu protects the connection state.
+func (h *Host) queueLocked(pkt []byte) {
 	h.txMu.Lock()
 	h.toGuest = append(h.toGuest, pkt)
 	h.txMu.Unlock()
+}
+
+func (h *Host) deliver(pkt []byte) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.queueLocked(pkt)
+	h.mu.Unlock()
 	h.vm.RaiseIRQ(abi.IRQVsock)
 }
 
@@ -321,7 +326,9 @@ func (h *Host) onGuestPacket(hdr header, payload []byte) {
 			return
 		}
 		l := h.listeners[hdr.dstPort]
-		if l == nil {
+		// Only this path publishes connections, under h.mu. Accept can
+		// free a slot but cannot fill it, so the send below cannot block.
+		if l == nil || len(l.accept) == cap(l.accept) {
 			h.mu.Unlock()
 			h.sendRST(hdr.dstPort, hdr.srcPort)
 			return
@@ -334,15 +341,13 @@ func (h *Host) onGuestPacket(hdr header, payload []byte) {
 		c := newConn(h, hdr.dstPort, hdr.srcPort, true)
 		c.peerBufAlloc = hdr.bufAlloc
 		c.peerFwdCnt = hdr.fwdCnt
-		if !l.enqueue(c) {
-			h.mu.Unlock()
-			h.sendRST(hdr.dstPort, hdr.srcPort)
-			return
-		}
 		h.conns[key] = c
+		// A pipe relay may send OPEN as soon as Accept returns. Linux
+		// rejects data received before the connection response (EPROTO).
+		h.queueLocked(c.sendPacketLocked(OpResponse, 0, nil))
+		l.accept <- c
 		h.mu.Unlock()
-
-		c.sendControl(OpResponse, 0)
+		h.vm.RaiseIRQ(abi.IRQVsock)
 		return
 	}
 
@@ -443,20 +448,6 @@ type Listener struct {
 	done   chan struct{}
 	mu     sync.Mutex
 	closed bool
-}
-
-func (l *Listener) enqueue(c *Conn) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return false
-	}
-	select {
-	case l.accept <- c:
-		return true
-	default:
-		return false
-	}
 }
 
 func (l *Listener) Accept() (net.Conn, error) {

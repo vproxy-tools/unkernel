@@ -202,7 +202,19 @@ func TestG2b_NATExternalInternetAccess(t *testing.T) {
 	t.Run("DNS", func(t *testing.T) {
 		const domain = "www.bing.com"
 		const resolver = "10.0.2.3"
-		res, err := vm.Exec(ctx, "timeout", []string{"15", "nslookup", "-type=A", domain, resolver})
+		// NAT makes one upstream attempt per packet. Retry only a transient
+		// SERVFAIL in the guest, and still require a real IPv4 answer.
+		query, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var res ExecResult
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			res, err = vm.Exec(query, "timeout", []string{"15", "nslookup", "-type=A", domain, resolver})
+			if err != nil || res.ExitCode == 0 || !strings.Contains(string(res.Stdout), "SERVFAIL") {
+				break
+			}
+			t.Logf("DNS attempt %d returned SERVFAIL", attempt)
+		}
 		if err != nil || res.ExitCode != 0 {
 			t.Fatalf("nslookup %s failed: err=%v exit=%d\nstdout:\n%s\nstderr:\n%s",
 				domain, err, res.ExitCode, res.Stdout, res.Stderr)

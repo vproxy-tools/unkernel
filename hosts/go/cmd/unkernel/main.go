@@ -20,6 +20,7 @@ import (
 
 	unkernel "unkernel-host"
 	"unkernel-host/internal/kwtty"
+	"unkernel-host/internal/mountspec"
 )
 
 // lineBufferedLogWriter forwards only complete newline-terminated lines from hvc0
@@ -149,16 +150,18 @@ func run(args []string) int {
 		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
 		nativeOnly            = fs.Bool("native-only", false, "run all userspace natively without kwemu or base.cpio")
-		initProg              = fs.String("init", "", "PID 1 init executable path for Native-Only mode")
-		pid1Mode              = fs.String("pid1-mode", "", "Native-Only PID 1 mode: direct or idle")
-		workdir               = fs.String("workdir", "", "Native-Only PID 1 working directory")
-		hostname              = fs.String("hostname", "", "Native-Only guest hostname")
-		stdioMode             = fs.String("stdio", "", "Native-Only PID 1 stdio: console (default) or pipes")
-		hostNet               = fs.String("host-net", "", "Native-Only host networking: init or netns:NAME")
-		noTTYDaemon           = fs.Bool("no-tty-daemon", false, "disable background kwbox tty serve in Native-Only mode")
-		rootfsIDMap           = fs.String("rootfs-idmap", "auto", "Native-Only rootless cred virtualization on '/': auto, on, or off")
-		tmpfsExec             = fs.String("tmpfs-exec", "shmem", "Native-Only /tmp executable mode: shmem or scratch")
-		user                  = fs.String("user", "", "guest user for PTY / exec / Native-Only PID 1")
+		initProg              = fs.String("init", "", "direct PID 1 executable path")
+		pid1Mode              = fs.String("pid1-mode", "", "PID 1 mode: direct, idle or system")
+		workdir               = fs.String("workdir", "", "direct PID 1 working directory")
+		hostname              = fs.String("hostname", "", "guest hostname")
+		stdioMode             = fs.String("stdio", "", "PID 1 stdio: console (default), pipes or pty")
+		hostNet               = fs.String("host-net", "", "host networking: init or netns:NAME")
+		initExit              = fs.String("init-exit", "", "on PID 1 exit: panic (initramfs system default) or poweroff")
+		noTTYDaemon           = fs.Bool("no-tty-daemon", false, "disable background kwbox tty serve in direct or idle mode")
+		rootfsIDMap           = fs.String("rootfs-idmap", "auto", "map credentials on the exported root (auto, on or off)")
+		tmpfsBackend          = fs.String("tmpfs-backend", "", "temporary filesystem backing: auto, host or guest")
+		tmpfsExec             = fs.String("tmpfs-exec", "", "tmpfs execution policy (auto, native, emu or noexec)")
+		user                  = fs.String("user", "", "guest user for PTY / exec / direct PID 1")
 		execCmd               = fs.String("exec", "", "run a command via kwtty sh -c and exit")
 		consoleMode           = fs.Bool("console", false, "attach directly to hvc0 console instead of kwtty PTY")
 		showBootLog           = fs.Bool("boot-log", false, "print kernel hvc0 console output to stderr")
@@ -177,7 +180,7 @@ func run(args []string) int {
 	)
 	fs.StringVar(workdir, "w", "", "shorthand for --workdir")
 	fs.StringVar(user, "u", "", "shorthand for --user")
-	fs.Var(&envs, "env", "Native-Only PID 1 environment variable KEY=VALUE (repeatable)")
+	fs.Var(&envs, "env", "program environment variable KEY=VALUE (repeatable)")
 	fs.Var(&envs, "e", "shorthand for --env")
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
 	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
@@ -188,8 +191,8 @@ func run(args []string) int {
 		syscallNetNS = name
 		return nil
 	})
-	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: "+syscallMountSpec+" (x enables native execution, repeatable)")
-	fs.Var(&mounts, "mount", "mount host directory into guest via 9P: HOST_DIR:/guest/path[:ro] (repeatable)")
+	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: "+syscallMountSpec+" (x enables native execution, / selects an exported root, repeatable)")
+	fs.Var(&mounts, "mount", "9P HOST_DIR:/guest/path[:ro] or type=tmpfs,target=/path[,backend=host|guest|auto][,exec=auto|native|emu|noexec][,ro] (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -228,7 +231,7 @@ func run(args []string) int {
 			CertHash: *wtHash,
 			Insecure: *wtInsecure,
 		}
-	} else if !*noNet {
+	} else if !*noNet && *hostNet != "init" {
 		var pfs []unkernel.PortForward
 		for _, spec := range ports {
 			pf, err := parsePortForwardSpec(spec)
@@ -245,8 +248,20 @@ func run(args []string) int {
 		}
 	}
 
-	var mountCfgs []unkernel.MountConfig
+	var mountCfgs, direct []unkernel.MountConfig
 	for _, spec := range mounts {
+		if strings.HasPrefix(spec, "type=") || strings.Contains(spec, ",type=") {
+			m, err := mountspec.Parse(spec)
+			if err == nil && m.Kind != "tmpfs" {
+				err = errors.New("expected type=tmpfs or HOST_DIR:/guest/path[:ro]")
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
+				return 2
+			}
+			direct = append(direct, unkernel.MountConfig{Tmpfs: true, GuestPath: m.Target, ReadOnly: m.ReadOnly, TmpfsBackend: m.Backend, TmpfsExec: m.Exec})
+			continue
+		}
 		mc, err := parseMountSpec("mount", spec)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
@@ -255,71 +270,45 @@ func run(args []string) int {
 		mountCfgs = append(mountCfgs, mc)
 	}
 
-	var direct []unkernel.MountConfig
 	hasRootFS := false
-	rootRO := false
 	for _, spec := range syscallMounts {
 		mc, err := parseMountSpec("syscall-mount", spec)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "unkernel: %v\n", err)
 			return 2
 		}
-		if mc.GuestPath == "/" {
+		if mc.IsRoot() {
 			hasRootFS = true
-			rootRO = mc.ReadOnly
 		}
 		direct = append(direct, mc)
 	}
-	isNativeOnly := *nativeOnly || hasRootFS
-	effectiveCmdline := *cmdline
-	effectivePID1Mode := *pid1Mode
-	effectiveInit := *initProg
-	var effectiveInitArgs []string
-	if isNativeOnly {
-		if effectiveCmdline == "" {
-			mode := "rw"
-			if rootRO {
-				mode = "ro"
-			}
-			effectiveCmdline = "console=hvc0 root=kwfile:1 rootfstype=kwfilefs " + mode + " bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
-		}
-		if effectiveInit != "" {
-			effectiveInitArgs = fs.Args()
-		} else if rem := fs.Args(); len(rem) > 0 {
-			effectiveInit = rem[0]
-			effectiveInitArgs = rem[1:]
-		}
-		if effectivePID1Mode == "" {
-			if effectiveInit != "" {
-				effectivePID1Mode = "direct"
-			} else if *execCmd != "" {
-				effectivePID1Mode = "idle"
-			} else {
-				effectivePID1Mode = "direct"
-				effectiveInit = "/bin/sh"
-			}
-		}
+	// Interactive invocations request a shell. An --exec client leaves
+	// PID 1 idle by default, just like a headless SDK caller.
+	// Preserve a bare initramfs program as a one-shot PTY session. The
+	// explicit "-- program" form selects direct launch on either root.
+	program := fs.Args()
+	split := len(args) - len(program)
+	initial := *initProg != "" || *pid1Mode == "direct" || (*pid1Mode == "" &&
+		(hasRootFS || *stdioMode != "" || (split > 0 && args[split-1] == "--")))
+	init := *initProg
+	var initArgs []string
+	if initial {
+		initArgs, program = program, nil
 	}
-	effectiveStdio := *stdioMode
-	pipesMode := isNativeOnly && effectiveStdio == "pipes" && *execCmd == ""
-	if isNativeOnly && *execCmd == "" && !pipesMode && !*consoleMode {
+	if hasRootFS && init == "" && len(initArgs) == 0 && *pid1Mode == "" && *execCmd == "" {
+		init = "/bin/sh"
+	}
+	streamMode := (*stdioMode == "pipes" || *stdioMode == "pty") && *execCmd == ""
+	if (init != "" || len(initArgs) != 0 || (hasRootFS && *pid1Mode == "system" && len(program) == 0)) && *execCmd == "" && !streamMode && !*consoleMode {
 		*consoleMode = true
 		conOut = os.Stdout
 	}
-	if pipesMode && *showBootLog && conOut == nil {
+	if streamMode && *showBootLog && conOut == nil {
 		conOut = os.Stderr
-	}
-	effectiveDistro := *distro
-	if isNativeOnly {
-		effectiveDistro = "none"
-	}
-	effectiveHostNet := *hostNet
-	if effectiveHostNet == "" && syscallNetNS != "" {
-		effectiveHostNet = "netns:" + syscallNetNS
 	}
 	var pipeIn io.Reader
 	var pipeOut, pipeErr io.Writer
-	if pipesMode {
+	if streamMode {
 		pipeIn = os.Stdin
 		pipeOut = os.Stdout
 		pipeErr = os.Stderr
@@ -328,18 +317,20 @@ func run(args []string) int {
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		SyscallMounts: direct,
 		SyscallNetNS:  syscallNetNS,
-		NativeOnly:    isNativeOnly,
-		Init:          effectiveInit,
-		InitArgs:      effectiveInitArgs,
-		PID1Mode:      effectivePID1Mode,
+		NativeOnly:    *nativeOnly,
+		Init:          init,
+		InitArgs:      initArgs,
+		PID1Mode:      *pid1Mode,
 		Workdir:       *workdir,
 		Env:           envs,
 		User:          *user,
 		Hostname:      *hostname,
-		Stdio:         effectiveStdio,
-		HostNet:       effectiveHostNet,
+		Stdio:         *stdioMode,
+		HostNet:       *hostNet,
+		InitExit:      *initExit,
 		NoTTYDaemon:   *noTTYDaemon,
 		RootfsIDMap:   *rootfsIDMap,
+		TmpfsBackend:  *tmpfsBackend,
 		TmpfsExec:     *tmpfsExec,
 		Stdin:         pipeIn,
 		Stdout:        pipeOut,
@@ -347,14 +338,14 @@ func run(args []string) int {
 		DLLPath:       *dllPath,
 		KernelPath:    *kernelPath,
 		InitrdPath:    *initrdPath,
-		Distro:        effectiveDistro,
+		Distro:        *distro,
 		DataDisk:      *dataDisk,
 		DataTemplate:  *dataTemplate,
 		Disks:         diskCfgs,
 		Mounts:        mountCfgs,
 		WebTransport:  wtCfg,
 		NAT:           natCfg,
-		Cmdline:       effectiveCmdline,
+		Cmdline:       *cmdline,
 		MemoryMiB:     *memoryMiB,
 		CPUs:          uint32(*cpus),
 		ConsoleOut:    conOut,
@@ -363,11 +354,15 @@ func run(args []string) int {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "unkernel: start failed: %v\n", err)
+		var failure *unkernel.BootError
+		if errors.As(err, &failure) {
+			return failure.Code
+		}
 		return 1
 	}
 	defer vm.Close()
 
-	if pipesMode {
+	if streamMode {
 		res, err := vm.Wait(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -440,8 +435,8 @@ func run(args []string) int {
 		}
 	}()
 	opts := unkernel.PTYOptions{User: *user}
-	if rem := fs.Args(); len(rem) > 0 {
-		opts.File, opts.Args = rem[0], rem[1:]
+	if len(program) > 0 {
+		opts.File, opts.Args = program[0], program[1:]
 	}
 
 	open := func(ctx context.Context) (*unkernel.PTYSession, error) {

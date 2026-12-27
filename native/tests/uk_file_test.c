@@ -746,8 +746,60 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
 }
 
 #ifndef UK_IOS
+#ifdef __linux__
+/* An executable root export must select Native-Only before checking the image or
+ * trying to read the Hybrid initrd. Exercise both UP and SMP entry points. */
+static void native_root(const char *image, unsigned cpus, const char *dir)
+{
+    uk_file_export_t roots[] = {
+        {1, dir, UK_FILE_EXPORT_NATIVE_EXEC | UK_FILE_EXPORT_ROOTFS},
+        {2, dir, UK_FILE_EXPORT_NATIVE_EXEC | UK_FILE_EXPORT_ROOTFS},
+    };
+    uk_syscall_table_t table = test.host;
+    uk_file_syscalls_t file = *table.file;
+    file.exports = roots;
+    file.export_count = 2;
+    table.file = &file;
+    table.socket = NULL;
+    uk_config_t cfg = {
+        .abi_version = UK_PUBLIC_ABI_VERSION, .nr_cpus = cpus, .memory_bytes = 512ULL << 20,
+        .kernel_path = image, .initrd_path = "/missing-hybrid-initrd"
+    };
+    char error[512];
+    CHECK(!uk_create_with_syscalls(&cfg, &table, error, sizeof(error)));
+    CHECK(strstr(error, "invalid or duplicate file export"));
+    file.export_count = 1;
+    uk_destroy(create(&cfg, &table));
+    CHECK(!cfg.flags);
+    cfg.flags = UK_CFG_FLAG_NATIVE_ONLY;
+    roots[0].read_only = UK_FILE_EXPORT_ROOTFS;
+    CHECK(!uk_create_with_syscalls(&cfg, &table, error, sizeof(error)));
+    CHECK(strstr(error, "invalid or duplicate file export"));
+    roots[0].read_only |= UK_FILE_EXPORT_NATIVE_EXEC;
+    const uint8_t spec[] = "mode=idle";
+    cfg.boot_spec = spec;
+    cfg.boot_spec_len = sizeof(spec) - 1;
+    CHECK(!uk_create_with_syscalls(&cfg, &table, error, sizeof(error)));
+    CHECK(strstr(error, "invalid boot specification"));
+    cfg.boot_spec_len = 65537;
+    CHECK(!uk_create_with_syscalls(&cfg, &table, error, sizeof(error)));
+    CHECK(strstr(error, "invalid boot specification"));
+    cfg.boot_spec_len = sizeof(spec);
+    uk_destroy(create(&cfg, &table));
+    printf("PASS native root cpus=%u\n", cpus);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef __linux__
+    if (argc == 5 && !strcmp(argv[4], "native-root")) {
+        init_host();
+        native_root(argv[1], 1, argv[3]);
+        native_root(argv[2], 2, argv[3]);
+        return 0;
+    }
+#endif
     if (argc < 5 || argc > 7 || (argc == 7 && strcmp(argv[6], "1") && strcmp(argv[6], "2"))) {
         fprintf(stderr, "usage: uk_file_test UP SMP INITRD IRQFAIL [mode [cpus]]\n");
         return 2;

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"unkernel-host/internal/abi"
 	"unkernel-host/internal/disk"
 	"unkernel-host/internal/fs9p"
 	"unkernel-host/internal/kwtty"
@@ -26,13 +28,14 @@ import (
 
 // VM represents a running native unkernel virtual machine.
 type VM struct {
-	rt         *runtime.VM
-	blk        *disk.Host
-	vsock      *vsock.Host
-	net        *netdev.Host
-	natDev     *nat.Device
-	nativeOnly bool
-	stdioSrv   *nativeStdioServer
+	rt          *runtime.VM
+	blk         *disk.Host
+	vsock       *vsock.Host
+	net         *netdev.Host
+	natDev      *nat.Device
+	env         map[string]string
+	stdioSrv    *stdioServer
+	managedInit bool
 
 	mountMu  sync.Mutex
 	p9Router *fs9p.ExportRouter
@@ -75,13 +78,7 @@ func (m *Mount) Unmount(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if !m.vm.rt.IsClosing() {
-		cmd := "umount"
-		args := []string{m.guestPath}
-		if m.vm.nativeOnly {
-			cmd = "/usr/bin/kwbox"
-			args = []string{"umount", m.guestPath}
-		}
-		res, err := m.vm.Exec(ctx, cmd, args, ExecOptions{User: "root"})
+		res, err := m.vm.control(ctx, "umount", m.guestPath)
 		if err != nil {
 			return fmt.Errorf("unkernel: umount %s: %w", m.guestPath, err)
 		}
@@ -116,105 +113,80 @@ func (m *Mount) Unmount(ctx context.Context) error {
 	return nil
 }
 
+// bootMount owns the open root until the vsock router accepts it.
+type bootMount struct {
+	*Mount
+	root *fs9p.RootFS
+}
+
+func prepareMounts(cfg Config) ([]bootMount, error) {
+	if cfg.DisableVsock && len(cfg.Mounts) > 0 {
+		return nil, errors.New("unkernel: 9P mounts require vsock (DisableVsock must be false)")
+	}
+	mounts := make([]bootMount, 0, len(cfg.Mounts))
+	seen := make(map[string]bool)
+	for i, mc := range cfg.Mounts {
+		if mc.NativeExec {
+			return nil, errors.New("unkernel: NativeExec requires SyscallMounts")
+		}
+		path, err := normalizeGuestMountPath(mc.GuestPath)
+		if err != nil {
+			return nil, err
+		}
+		if seen[path] {
+			return nil, fmt.Errorf("unkernel: %s is already mounted", path)
+		}
+		seen[path] = true
+		mounts = append(mounts, bootMount{Mount: &Mount{
+			exportName: fmt.Sprintf("m%d", i+1), guestPath: path, hostPath: mc.HostPath, readOnly: mc.ReadOnly,
+		}})
+	}
+	for i, m := range mounts {
+		rfs, err := fs9p.NewRootFS(m.hostPath, m.readOnly)
+		if err != nil {
+			closeBootMounts(mounts[:i])
+			return nil, err
+		}
+		mounts[i].root = rfs
+	}
+	return mounts, nil
+}
+
+func closeBootMounts(mounts []bootMount) {
+	for _, m := range mounts {
+		if m.root != nil {
+			_ = m.root.Close()
+		}
+	}
+}
+
 // Start boots a new native unkernel VM with configured disks and vsock transport.
 func Start(ctx context.Context, cfg Config) (*VM, error) {
-	var scratchTmpDir string
-	cleanScratch := func() {
-		if scratchTmpDir != "" {
-			_ = os.RemoveAll(scratchTmpDir)
-			scratchTmpDir = ""
-		}
+	if cfg.MemoryMiB == 0 {
+		cfg.MemoryMiB = 256
 	}
-	switch cfg.TmpfsExec {
-	case "", "shmem":
-	case "scratch":
-		hasRoot := cfg.NativeOnly
-		hasTmp := false
-		for _, m := range cfg.SyscallMounts {
-			if p, err := normalizeSyscallMountPath(m.GuestPath); err == nil {
-				if p == "/" {
-					hasRoot = true
-				} else if p == "/tmp" {
-					hasTmp = true
-				}
-			}
-		}
-		if hasRoot && !hasTmp {
-			dir, err := os.MkdirTemp("", "unkernel-tmp-*")
-			if err != nil {
-				return nil, fmt.Errorf("unkernel: create scratch /tmp dir: %w", err)
-			}
-			// Keep the world-writable guest tmp below a private host directory.
-			scratchTmpDir = dir
-			dir = filepath.Join(dir, "tmp")
-			if err = os.Mkdir(dir, 0700); err == nil {
-				err = os.Chmod(dir, os.ModeSticky|0777)
-			}
-			if err != nil {
-				cleanScratch()
-				return nil, fmt.Errorf("unkernel: prepare scratch /tmp: %w", err)
-			}
-			mountsCopy := make([]MountConfig, len(cfg.SyscallMounts), len(cfg.SyscallMounts)+1)
-			copy(mountsCopy, cfg.SyscallMounts)
-			mountsCopy = append(mountsCopy, MountConfig{
-				HostPath:   dir,
-				GuestPath:  "/tmp",
-				ReadOnly:   false,
-				NativeExec: true,
-			})
-			cfg.SyscallMounts = mountsCopy
-		}
-	default:
-		return nil, fmt.Errorf("unkernel: invalid TmpfsExec %q (expected shmem or scratch)", cfg.TmpfsExec)
-	}
-
-	calls, direct, hasRootFS, rootRO, err := prepareSyscalls(cfg)
+	var temp temporaryRoot
+	defer temp.close()
+	calls, direct, err := prepareSyscalls(&cfg, &temp)
 	if err != nil {
-		cleanScratch()
 		return nil, err
 	}
-	nativeOnly := cfg.NativeOnly || hasRootFS
-	if nativeOnly && !hasRootFS {
-		cleanScratch()
-		return nil, errors.New("unkernel: NativeOnly mode requires a rootfs --syscall-mount HOST_DIR:/[:rx|x]")
-	}
+	nativeOnly := cfg.NativeOnly
 	cpus := cfg.CPUs
 	if cpus == 0 {
 		cpus = 1
-	}
-	memMiB := cfg.MemoryMiB
-	if memMiB == 0 {
-		memMiB = 256
 	}
 	kernelPath := cfg.KernelPath
 	if kernelPath == "" {
 		name := runtime.KernelName(int(cpus), nativeOnly)
 		kernelPath, err = findArtifact(filepath.Join("native", "build", name))
 		if err != nil {
-			cleanScratch()
 			return nil, fmt.Errorf("unkernel: locate %s: %w", name, err)
 		}
 	}
-	initrdPath := cfg.InitrdPath
-	initrdBytes := cfg.InitrdBytes
-	if nativeOnly {
-		initrdPath = ""
-		initrdBytes = nil
-	} else if initrdPath == "" && len(initrdBytes) == 0 {
+	if !exportedRoot(direct) && cfg.InitrdPath == "" && len(cfg.InitrdBytes) == 0 {
 		if found, err := findArtifact(filepath.Join("native", "build", "base.cpio")); err == nil {
-			initrdPath = found
-		}
-	}
-	cmdline := cfg.Cmdline
-	if cmdline == "" {
-		if nativeOnly {
-			mode := "rw"
-			if rootRO {
-				mode = "ro"
-			}
-			cmdline = "console=hvc0 root=kwfile:1 rootfstype=kwfilefs " + mode + " bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
-		} else {
-			cmdline = DefaultCmdline
+			cfg.InitrdPath = found
 		}
 	}
 
@@ -224,10 +196,9 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		for _, d := range openedDisks {
 			_ = d.Close()
 		}
-		cleanScratch()
 	}
 
-	if !nativeOnly && cfg.Distro != "" && cfg.Distro != "none" {
+	if cfg.Distro != "" && cfg.Distro != "none" {
 		distroPath, err := resolveDistroPath(cfg.Distro)
 		if err != nil {
 			return nil, err
@@ -290,82 +261,49 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		netDevice = nd
 	}
 
-	// Pre-open 9P RootFS handles for NativeOnly boot_spec so kwinit mounts them directly.
-	type preP9 struct {
-		rfs       *fs9p.RootFS
-		guestPath string
-		hostPath  string
-		readOnly  bool
-		name      string
+	bootP9, err := prepareMounts(cfg)
+	if err != nil {
+		closeOpened()
+		if netDevice != nil {
+			_ = netDevice.Close()
+		}
+		return nil, err
 	}
-	var preP9s []preP9
-	closePreP9 := func() {
-		for _, p := range preP9s {
-			_ = p.rfs.Close()
+	defer closeBootMounts(bootP9)
+	bootSpec, status := buildBootSpec(cfg, direct, bootP9, dataDev)
+
+	// kwinit reads at most MAX_BOOT_SPEC bytes. Truncation could drop a
+	// user, mount or host network option and silently change the launch.
+	if len(bootSpec) > 65536 {
+		closeOpened()
+		if netDevice != nil {
+			_ = netDevice.Close()
 		}
-	}
-	if nativeOnly && len(cfg.Mounts) > 0 {
-		if cfg.DisableVsock {
-			closeOpened()
-			if netDevice != nil {
-				_ = netDevice.Close()
-			}
-			return nil, errors.New("unkernel: 9P mounts require vsock (DisableVsock must be false)")
-		}
-		var bootP9 []nativeP9BootMount
-		for i, mc := range cfg.Mounts {
-			gp, err := normalizeGuestMountPath(mc.GuestPath)
-			if err != nil {
-				closePreP9()
-				closeOpened()
-				if netDevice != nil {
-					_ = netDevice.Close()
-				}
-				return nil, err
-			}
-			rfs, err := fs9p.NewRootFS(mc.HostPath, mc.ReadOnly)
-			if err != nil {
-				closePreP9()
-				closeOpened()
-				if netDevice != nil {
-					_ = netDevice.Close()
-				}
-				return nil, err
-			}
-			ename := fmt.Sprintf("m%d", i+1)
-			preP9s = append(preP9s, preP9{
-				rfs:       rfs,
-				guestPath: gp,
-				hostPath:  mc.HostPath,
-				readOnly:  mc.ReadOnly,
-				name:      ename,
-			})
-			bootP9 = append(bootP9, nativeP9BootMount{
-				exportName: ename,
-				guestPath:  gp,
-				readOnly:   mc.ReadOnly,
-			})
-		}
-		initrdBytes = buildNativeBootSpec(cfg, direct, bootP9, dataDev)
-	} else if nativeOnly {
-		initrdBytes = buildNativeBootSpec(cfg, direct, nil, dataDev)
+		return nil, errors.New("unkernel: boot specification exceeds 64 KiB")
 	}
 
 	v := &VM{
-		direct:     direct,
-		natDev:     natDev,
-		nativeOnly: nativeOnly,
-		mounts:     make(map[string]*Mount),
+		direct:      direct,
+		managedInit: cfg.PID1Mode != "system",
+		natDev:      natDev,
+		env:         make(map[string]string),
+		mounts:      make(map[string]*Mount),
+	}
+	for _, entry := range cfg.Env {
+		if k, value, ok := strings.Cut(entry, "="); ok && k != "" {
+			v.env[k] = value
+		}
 	}
 	var bootErr error
 	rt, err := runtime.Start(ctx, runtime.Options{
 		Syscalls:             calls,
 		DLLPath:              cfg.DLLPath,
 		KernelPath:           kernelPath,
-		InitrdPath:           initrdPath,
-		InitrdBytes:          initrdBytes,
-		Cmdline:              cmdline,
-		MemoryBytes:          memMiB * 1024 * 1024,
+		InitrdPath:           cfg.InitrdPath,
+		InitrdBytes:          cfg.InitrdBytes,
+		BootSpec:             bootSpec,
+		Cmdline:              cfg.Cmdline,
+		MemoryBytes:          cfg.MemoryMiB * 1024 * 1024,
 		CPUs:                 cpus,
 		ForceHighArena:       cfg.ForceHighArena,
 		DisablePageReporting: cfg.DisablePageReporting,
@@ -376,10 +314,13 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		ConsoleRows:          cfg.ConsoleRows,
 		ConsoleCols:          cfg.ConsoleCols,
 		BeforeBoot: func(r *runtime.VM) {
-			if scratchTmpDir != "" {
-				dir := scratchTmpDir
-				scratchTmpDir = ""
-				r.RegisterStopHook(func() { _ = os.RemoveAll(dir) })
+			if status != nil {
+				r.SetDeviceHandler(abi.DevBoot, status.report)
+			}
+			if temp.path != "" {
+				owner := temp
+				temp = temporaryRoot{}
+				r.RegisterStopHook(owner.close)
 			}
 			if len(openedDisks) > 0 {
 				v.blk = disk.NewHost(r, openedDisks)
@@ -389,7 +330,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 			}
 			if !cfg.DisableVsock {
 				v.vsock = vsock.NewHost(r)
-				if nativeOnly && len(preP9s) > 0 {
+				if len(bootP9) > 0 {
 					router, rerr := fs9p.NewExportRouter(v.vsock, fs9p.DefaultPort)
 					if rerr != nil {
 						bootErr = rerr
@@ -397,23 +338,18 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 					}
 					v.p9Router = router
 					r.RegisterStopHook(router.Close)
-					for _, p := range preP9s {
-						if _, rerr := router.AddExport(p.name, p.rfs); rerr != nil {
+					for i, p := range bootP9 {
+						if _, rerr := router.AddExport(p.exportName, p.root); rerr != nil {
 							bootErr = rerr
 							return
 						}
-						v.mounts[p.guestPath] = &Mount{
-							vm:         v,
-							exportName: p.name,
-							guestPath:  p.guestPath,
-							hostPath:   p.hostPath,
-							readOnly:   p.readOnly,
-						}
+						bootP9[i].root = nil
+						p.vm = v
+						v.mounts[p.guestPath] = p.Mount
 					}
-					preP9s = nil
 				}
-				if nativeOnly && cfg.Stdio == "pipes" {
-					srv, serr := startNativeStdioServer(v.vsock, cfg.Stdin, cfg.Stdout, cfg.Stderr)
+				if cfg.Stdio == "pipes" || cfg.Stdio == "pty" {
+					srv, serr := startStdioServer(v.vsock, cfg)
 					if serr != nil {
 						bootErr = serr
 						return
@@ -425,7 +361,6 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		},
 	})
 	if err != nil {
-		closePreP9()
 		closeOpened()
 		if netDevice != nil {
 			_ = netDevice.Close()
@@ -434,31 +369,14 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	}
 	v.rt = rt
 	if bootErr != nil {
-		closePreP9()
 		_ = v.Close()
 		return nil, bootErr
 	}
 
-	// Mount any initial 9P host directories configured in Config.Mounts.
-	if !nativeOnly && (len(cfg.Mounts) > 0 || calls.Enabled()) {
-		mountCtx := ctx
-		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			mountCtx, cancel = context.WithTimeout(ctx, 45*time.Second)
-		}
-		for _, mc := range cfg.Mounts {
-			if _, err := v.Mount(mountCtx, mc); err != nil {
-				if cancel != nil {
-					cancel()
-				}
-				_ = v.Close()
-				return nil, err
-			}
-		}
-		err = v.setupSyscalls(mountCtx, cfg.SyscallNetNS)
-		if cancel != nil {
-			cancel()
-		}
+	if status != nil {
+		setup, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		err = status.wait(setup, rt)
 		if err != nil {
 			_ = v.Close()
 			return nil, err
@@ -507,23 +425,11 @@ func (v *VM) ForwardedAddrs() []string {
 }
 
 func normalizeGuestMountPath(p string) (string, error) {
-	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\x00,") {
-		return "", fmt.Errorf("unkernel: invalid guest mount path %q", p)
-	}
-	var parts []string
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			return "", fmt.Errorf("unkernel: guest mount path %q cannot contain '..'", p)
-		}
-		parts = append(parts, seg)
-	}
-	if len(parts) == 0 {
+	path, err := normalizeSyscallMountPath(p)
+	if path == "/" {
 		return "", errors.New("unkernel: guest mount path cannot be '/'")
 	}
-	return "/" + strings.Join(parts, "/"), nil
+	return path, err
 }
 
 // Mount exposes a host directory inside the guest at cfg.GuestPath via 9P2000.L
@@ -544,7 +450,7 @@ func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
 	}
 
 	for _, m := range v.direct {
-		if guestPath == m.GuestPath || strings.HasPrefix(guestPath, m.GuestPath+"/") {
+		if guestPath == m.GuestPath || (!m.Tmpfs && strings.HasPrefix(guestPath, m.GuestPath+"/")) {
 			return nil, fmt.Errorf("unkernel: %s conflicts with kwfilefs mount %s", guestPath, m.GuestPath)
 		}
 	}
@@ -590,7 +496,7 @@ func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
 	if cfg.ReadOnly {
 		args = append(args, "ro")
 	}
-	res, err := v.Exec(ctx, "/usr/bin/kwbox", args, ExecOptions{User: "root"})
+	res, err := v.control(ctx, args...)
 	if err != nil || res.ExitCode != 0 {
 		v.mountMu.Lock()
 		delete(v.mounts, guestPath)
@@ -603,6 +509,32 @@ func (v *VM) Mount(ctx context.Context, cfg MountConfig) (*Mount, error) {
 		return nil, fmt.Errorf("unkernel: mount %s failed (exit=%d): %s", guestPath, res.ExitCode, msg)
 	}
 	return m, nil
+}
+
+// DialTTY opens a stream to the guest kwtty daemon for a local relay.
+// The caller must restrict access to the VM owner.
+func (v *VM) DialTTY(ctx context.Context) (net.Conn, error) {
+	if v.rt.IsClosing() {
+		return nil, ErrVMClosed
+	}
+	if v.vsock == nil {
+		return nil, errors.New("unkernel: vsock is disabled")
+	}
+	return kwtty.Dial(ctx, v.vsock, kwtty.DefaultPort)
+}
+
+// Keep the control channel independent of application environment overrides.
+func (v *VM) control(ctx context.Context, args ...string) (ExecResult, error) {
+	return kwtty.Exec(ctx, v.vsock, kwtty.ExecOptions{File: "@kwbox", Args: args, User: "root"})
+}
+
+func (v *VM) commandEnv(extra map[string]string) map[string]string {
+	if len(v.env) == 0 {
+		return extra
+	}
+	env := maps.Clone(v.env)
+	maps.Copy(env, extra)
+	return env
 }
 
 // Exec runs a program in the guest over kwtty PIPES mode and returns its output and exit code.
@@ -622,7 +554,7 @@ func (v *VM) Exec(ctx context.Context, file string, args []string, opts ...ExecO
 		Args:      args,
 		Cwd:       o.Cwd,
 		User:      o.User,
-		Env:       o.Env,
+		Env:       v.commandEnv(o.Env),
 		Stdin:     o.Stdin,
 		MaxBuffer: o.MaxBuffer,
 	})
@@ -636,6 +568,7 @@ func (v *VM) OpenPTY(ctx context.Context, opts PTYOptions) (*PTYSession, error) 
 	if v.vsock == nil {
 		return nil, errors.New("unkernel: vsock is disabled")
 	}
+	opts.Env = v.commandEnv(opts.Env)
 	return kwtty.OpenPTY(ctx, v.vsock, opts)
 }
 
@@ -684,19 +617,11 @@ func (v *VM) Shutdown(ctx context.Context) (ExitResult, error) {
 	go func() {
 		defer close(triggerDone)
 		if v.vsock != nil {
-			if v.nativeOnly {
-				_, _ = kwtty.Exec(shutCtx, v.vsock, kwtty.ExecOptions{
-					File: "/usr/bin/kwbox",
-					Args: []string{"shutdown"},
-					User: "root",
-				})
-				return
+			if v.managedInit {
+				_, _ = v.control(shutCtx, "shutdown", "managed")
+			} else {
+				_, _ = v.control(shutCtx, "shutdown")
 			}
-			_, _ = kwtty.Exec(shutCtx, v.vsock, kwtty.ExecOptions{
-				File: "sh",
-				Args: []string{"-c", "if [ -x /usr/local/sbin/poweroff ]; then exec /usr/local/sbin/poweroff; else exec poweroff; fi"},
-				User: "root",
-			})
 			return
 		}
 		_ = v.rt.WriteConsole([]byte("poweroff\n"))
@@ -712,11 +637,9 @@ func (v *VM) Shutdown(ctx context.Context) (ExitResult, error) {
 func (v *VM) Wait(ctx context.Context) (ExitResult, error) {
 	res, err := v.rt.Wait(ctx)
 	if err == nil && v.stdioSrv != nil {
-		// PID 1 halts the kernel before the normal socket close handshake.
-		// Wake readers at EOF. Conn.Read drains buffered data before reporting
-		// the closed connection, even for commands that fit in one packet.
+		// Read the final kwtty frames already buffered before the CPU halted.
 		v.vsock.Close()
-		v.stdioSrv.WaitDrain(2 * time.Second)
+		err = v.stdioSrv.drain(ctx, res.Reason)
 	}
 	return res, err
 }

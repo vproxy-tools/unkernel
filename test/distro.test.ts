@@ -403,6 +403,9 @@ for (const name of ["alpine", "debian"]) {
 			// As root (through sudo): Alpine fetches its index first, Debian runs apt-get.
 			assert.match(r.stderr, name === "alpine" ? /rg: not found, fetching the apk index/ : /rg: not found, sudo apt-get install ripgrep/);
 			if (name === "alpine") {
+				// Some Alpine packages already pull in libgcc. Exercise a missing
+				// dependency in this disposable overlay regardless of the image.
+				await asRoot(vm, "rm -f /usr/lib/libgcc_s.so.1 /lib/libgcc_s.so.1");
 				// A fixed version, so that the shim goes on to the library before any download.
 				const s = await vm.exec("node", ["--version"], { ...EXEC, env: { KW_NODE_VERSION: "24.0.0" } });
 				assert.equal(s.exitCode, 127);

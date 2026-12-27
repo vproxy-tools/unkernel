@@ -19,7 +19,7 @@ else:
     import termios
 
 
-def terminal(cmd, shutdown):
+def terminal(cmd, shutdown, direct=False):
     size = (31, 101)
     if windows:
         proc = PtyProcess.spawn(cmd, dimensions=size)
@@ -80,19 +80,23 @@ def terminal(cmd, shutdown):
         send('\x03')
         expect('# ')
         send('exit 7\r')
-        expect('# ')
-        send('stty size; echo NEW=$$-$(cat /tmp/marker)\r')
-        expect('39 113')
-        assert expect(r'NEW=(\d+)-kept')[1] != pid
-        expect('# ')
-        send(shutdown)
+        if direct:
+            assert pid == '1', output[-600:]
+        else:
+            expect('# ')
+            send('stty size; echo NEW=$$-$(cat /tmp/marker)\r')
+            expect('39 113')
+            assert expect(r'NEW=(\d+)-kept')[1] != pid
+            expect('# ')
+            send(shutdown)
+        expected = 7 if direct else 0
         if windows:
             deadline = time.monotonic() + 10
             while proc.isalive() and time.monotonic() < deadline:
                 time.sleep(.05)
-            assert not proc.isalive() and proc.exitstatus == 0, output[-600:]
+            assert not proc.isalive() and proc.exitstatus == expected, output[-600:]
         else:
-            assert proc.wait(timeout=10) == 0, output[-600:]
+            assert proc.wait(timeout=10) == expected, output[-600:]
             # macOS marks pending input for reprocessing on return to canonical mode.
             restored = termios.tcgetattr(slave)
             restored[3] &= ~getattr(termios, 'PENDIN', 0)
@@ -122,3 +126,12 @@ for cpus in (1, 2):
         result = subprocess.run(args + command, stdin=subprocess.DEVNULL, timeout=20)
         assert result.returncode == 23, (command, result.returncode)
     print(f'PASS cpus={cpus} command exit codes', flush=True)
+
+    terminal([*args, '--stdio', 'pty', '--no-tty-daemon', '--', '/bin/sh', '-i'],
+             None, direct=True)
+    print(f'PASS Hybrid cpus={cpus} PID 1 terminal, resize, Ctrl-C and exit', flush=True)
+    if os.environ.get('UK_P1_MUSL_ROOTFS'):
+        root = os.environ['UK_P1_MUSL_ROOTFS']
+        terminal([*args, '--syscall-mount', f'{root}:/:rx', '--stdio', 'pty',
+                  '--no-tty-daemon', '--', '/bin/sh', '-i'], None, direct=True)
+        print(f'PASS cpus={cpus} PID 1 terminal, resize, Ctrl-C and exit', flush=True)

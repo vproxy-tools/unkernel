@@ -9,7 +9,7 @@
 #include <linux/limits.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
-#include <uk_native.h>
+#include "uk_native.h"
 
 enum ukn_clone_kind {
 	UKN_CLONE_PROCESS = 1,
@@ -48,7 +48,7 @@ static inline int ukn_clone_classify(u64 flags)
 }
 
 /* Validate ELF64 header, program headers and optional PT_INTERP.
- * When allow_any_abs_interp is true (Native-Only with confined rootfs_path),
+ * When allow_any_abs_interp is true (session with a confined rootfs_path),
  * any well-formed absolute PT_INTERP path starting with '/' is permitted.
  */
 static inline int ukn_validate_elf_ex(struct file *file, const struct elf64_hdr *eh,

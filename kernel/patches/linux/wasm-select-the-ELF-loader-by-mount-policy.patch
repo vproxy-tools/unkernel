@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wkgcass <wkgcass@hotmail.com>
+Date: Sun, 27 Dec 2026 23:53:43 +0800
+Subject: [PATCH] wasm: select the ELF loader by mount policy
+
+Select the executable backend by architecture, mount policy and
+caller. Allow native execution on guest data filesystems and start
+the embedded arm64 kwbox on hybrid exported roots.
+---
+ arch/wasm/include/asm/native.h | 10 +++++-
+ arch/wasm/kernel/native.c      | 26 ++++++++++++--
+ arch/wasm/kernel/native_user.c | 63 +++++++++++++++++++++++++++++++---
+ fs/exec.c                      | 34 +++++++++++++-----
+ fs/fs_context.c                | 23 +++++++++++++
+ fs/mount.h                     |  3 ++
+ fs/namespace.c                 |  6 ++++
+ include/linux/fs_context.h     |  3 ++
+ init/main.c                    |  4 +--
+ 9 files changed, 154 insertions(+), 18 deletions(-)
+
+diff --git a/arch/wasm/include/asm/native.h b/arch/wasm/include/asm/native.h
+--- a/arch/wasm/include/asm/native.h
++++ b/arch/wasm/include/asm/native.h
+@@ -25,6 +25,8 @@ void uk_boot_drain_stdio(void);
+ bool uk_poweroff_on_init_exit(void);
+ void __noreturn wasm_halt_status(int code, int status);
+ void __noreturn uk_native_init_exit(int status);
++bool uk_boot_kwbox(void);
++const void *uk_boot_kwbox_image(size_t *size);
+ int uk_native_kernel_exec_kwbox(void);
+ int uk_native_mount(const char *dev_name, const char *dir_name,
+ 		    const char *type, unsigned long flags, const char *data);
+@@ -61,7 +63,13 @@ struct pollfd;
+ bool uk_native_proxy_enabled(void);
+ bool uk_native_exec_blocked(const struct linux_binprm *bprm);
+ int uk_native_exec(struct linux_binprm *bprm, u64 token);
+-int uk_native_exec_memfd(struct linux_binprm *bprm);
++enum kw_exec_policy {
++	KW_EXEC_DEFAULT,
++	KW_EXEC_AUTO,
++	KW_EXEC_NATIVE,
++	KW_EXEC_EMU,
++};
++int uk_native_handle_elf(struct linux_binprm *bprm, enum kw_exec_policy policy);
+ int uk_native_prepare_emulation(struct linux_binprm *bprm);
+ void uk_native_wait_exit(void);
+ void uk_native_exit(void);
+diff --git a/arch/wasm/kernel/native.c b/arch/wasm/kernel/native.c
+--- a/arch/wasm/kernel/native.c
++++ b/arch/wasm/kernel/native.c
+@@ -49,6 +49,8 @@ static const struct {
+ #endif
+ #ifdef KW_NO_EMU
+ 		UK_IMG_FLAG_NO_EMU |
++#else
++		UK_IMG_FLAG_KWBOX |
+ #endif
+ 		UK_IMG_FLAG_NATIVE |
+ 		UK_IMG_FLAG_HOST_FILE |
+@@ -183,7 +185,7 @@ bool uk_poweroff_on_init_exit(void)
+ {
+ 	const char *action = uk_boot_option("init_exit");
+ 
+-	return action ? !strcmp(action, "poweroff") : uk_native_only_enabled();
++	return action ? !strcmp(action, "poweroff") : uk_boot_kwbox();
+ }
+ 
+ s64 uk_host_file(struct uk_host_file_req *req)
+@@ -408,10 +410,23 @@ void __init wasm_setup_cmdline(void)
+ 	strscpy(boot_command_line, cmd, len);
+ }
+ 
++bool uk_boot_kwbox(void)
++{
++	return uk_native_only_enabled() || (boot.flags & UK_BOOT_FLAG_KWBOX);
++}
++
++const void *uk_boot_kwbox_image(size_t *size)
++{
++	if (!(boot.flags & UK_BOOT_FLAG_KWBOX))
++		return NULL;
++	*size = boot.initrd_size;
++	return uk_gpa_to_ptr(boot.initrd_gpa, *size);
++}
++
+ #ifdef CONFIG_BLK_DEV_INITRD
+ void __init wasm_load_initrd(void)
+ {
+-	if (!boot.initrd_size)
++	if (!boot.initrd_size || (boot.flags & UK_BOOT_FLAG_KWBOX))
+ 		return;
+ 	initrd_start = (unsigned long)uk_gpa_to_ptr(boot.initrd_gpa, boot.initrd_size);
+ 	initrd_end = initrd_start + boot.initrd_size;
+@@ -422,6 +437,13 @@ void __init wasm_load_initrd(void)
+ 
+ void __init uk_native_reserve(void)
+ {
++	/* An exported root can use the boot payload slot for a single ELF.
++	 * Do not hand it to the initramfs unpacker.
++	 */
++	if ((boot.flags & UK_BOOT_FLAG_KWBOX) &&
++	    (!boot.initrd_size || !boot.initrd_gpa ||
++	     memblock_reserve(boot.initrd_gpa, PAGE_ALIGN(boot.initrd_size))))
++		panic("Cannot reserve kwbox image");
+ 	if (boot.boot_spec_gpa && boot.boot_spec_size) {
+ 		if (memblock_reserve(boot.boot_spec_gpa, PAGE_ALIGN(boot.boot_spec_size)))
+ 			panic("Cannot reserve native boot_spec");
+diff --git a/arch/wasm/kernel/native_user.c b/arch/wasm/kernel/native_user.c
+--- a/arch/wasm/kernel/native_user.c
++++ b/arch/wasm/kernel/native_user.c
+@@ -26,6 +26,7 @@
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq-entry-common.h>
++#include <linux/magic.h>
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+@@ -1474,7 +1475,7 @@ static int uk_native_exec_common(struct linux_binprm *bprm, u64 token, size_t im
+ 	if (!image_len && token == UKN_TOKEN_KWBOX) {
+ 		if (!uk_native_only_enabled() || reexec)
+ 			return -EPERM;
+-	} else {
++	} else if (!image_len) {
+ 		rc = native_validate(bprm);
+ 		if (rc)
+ 			return rc;
+@@ -1687,7 +1688,7 @@ int uk_native_exec(struct linux_binprm *bprm, u64 token)
+ 	return uk_native_exec_common(bprm, token, 0);
+ }
+ 
+-int uk_native_exec_memfd(struct linux_binprm *bprm)
++static int uk_native_exec_memfd(struct linux_binprm *bprm)
+ {
+ 	void *img __free(kvfree) = NULL;
+ 	u64 *paddrs = NULL;
+@@ -1695,8 +1696,10 @@ int uk_native_exec_memfd(struct linux_binprm *bprm)
+ 	size_t n_pages, list_bytes, i;
+ 	long rc;
+ 
+-	if (!uk_native_only_enabled() || !uk_native_proxy_enabled() ||
+-	    bprm->loader || bprm->have_execfd)
++	/* Never turn a non-executable host export into a fresh executable. */
++	if (kwfile_is_host(bprm->file) || path_noexec(&bprm->file->f_path))
++		return -EACCES;
++	if (!uk_native_proxy_enabled() || bprm->loader || bprm->have_execfd)
+ 		return -ENOEXEC;
+ 	rc = native_validate(bprm);
+ 	if (rc)
+@@ -1736,6 +1739,58 @@ int uk_native_exec_memfd(struct linux_binprm *bprm)
+ 	return (int)rc;
+ }
+ 
++/* Only a positive result continues through the guest ELF loader. Once
++ * selected, the native loader owns the result, including -ENOEXEC.
++ */
++int uk_native_handle_elf(struct linux_binprm *bprm, enum kw_exec_policy policy)
++{
++	struct file *file = bprm->file;
++	const struct super_block *sb = file_inode(file)->i_sb;
++	u64 token = kwfile_native_token(file);
++	bool native = test_thread_flag(TIF_KW_NATIVE);
++	struct elfhdr eh;
++
++	if (path_noexec(&file->f_path))
++		return -EACCES;
++	memcpy(&eh, bprm->buf, sizeof(eh));
++	if (policy == KW_EXEC_DEFAULT) {
++		/* A plain host export is for emulation. An executable export
++		 * is strict even when the caller is an emulated process.
++		 */
++		if (kwfile_is_host(file))
++			policy = token ? KW_EXEC_NATIVE : KW_EXEC_EMU;
++		else if (uk_native_only_enabled())
++			policy = KW_EXEC_NATIVE;
++		else if (native && (sb->s_magic == EXT4_SUPER_MAGIC ||
++				    sb->s_magic == V9FS_MAGIC ||
++				    (sb->s_magic == TMPFS_MAGIC && !strcmp(sb->s_type->name, "tmpfs"))))
++			policy = KW_EXEC_AUTO;
++		else
++			policy = KW_EXEC_EMU;
++	}
++	if (policy == KW_EXEC_AUTO) {
++		/* On arm64 both loaders accept the same ELF. Keep the caller's
++		 * mode. On x86-64 the ELF machine disambiguates the loaders.
++		 */
++		if (uk_native_only_enabled() ||
++		    (NATIVE_APP_ARCH == UKN_AARCH64 ? native && eh.e_machine == EM_AARCH64 :
++						 eh.e_machine == EM_X86_64))
++			policy = KW_EXEC_NATIVE;
++		else
++			policy = KW_EXEC_EMU;
++	}
++	if (policy == KW_EXEC_NATIVE) {
++		if (token)
++			return uk_native_exec(bprm, token);
++		return uk_native_exec_memfd(bprm);
++	}
++	if (uk_native_only_enabled())
++		return -EACCES;
++	if (uk_native_exec_blocked(bprm))
++		return -EOPNOTSUPP;
++	return 1;
++}
++
+ struct native_proc_counts {
+ 	unsigned int active, slots, pending;
+ 	unsigned int queued, calls, sleeping, waiters;
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -81,6 +81,7 @@
+ #include "internal.h"
+ #include "kwfile.h"
+ #ifdef CONFIG_KW_NATIVE
++#include "mount.h"
+ #include <asm/native.h>
+ #include <linux/elf.h>
+ #endif
+@@ -1803,14 +1804,9 @@ static int search_binary_handler(struct linux_binprm *bprm)
+ 	 * another binfmt after the selected native loader rejects an ELF.
+ 	 */
+ 	if (!memcmp(bprm->buf, ELFMAG, SELFMAG)) {
+-		u64 token = kwfile_native_token(bprm->file);
+-
+-		if (token)
+-			return uk_native_exec(bprm, token);
+-		if (uk_native_only_enabled())
+-			return uk_native_exec_memfd(bprm);
+-		if (uk_native_exec_blocked(bprm))
+-			return -EOPNOTSUPP;
++		retval = uk_native_handle_elf(bprm, real_mount(bprm->file->f_path.mnt)->mnt_kw_exec);
++		if (retval <= 0)
++			return retval;
+ 	}
+ #endif
+ 
+@@ -2091,11 +2087,23 @@ int uk_native_kernel_exec_kwbox(void)
+ 	};
+ 	struct linux_binprm *bprm;
+ 	struct file *file;
++	size_t size = 0;
++	const void *image = uk_boot_kwbox_image(&size);
+ 	int retval;
+ 
+-	file = shmem_file_setup("kwbox", 0, EMPTY_VMA_FLAGS);
++	file = shmem_file_setup("kwbox", size, EMPTY_VMA_FLAGS);
+ 	if (IS_ERR(file))
+ 		return PTR_ERR(file);
++	if (image) {
++		loff_t pos = 0;
++		ssize_t n = kernel_write(file, image, size, &pos);
++
++		free_reserved_area((void *)image, (void *)image + PAGE_ALIGN(size), -1, NULL);
++		if (n != size) {
++			fput(file);
++			return n < 0 ? n : -EIO;
++		}
++	}
+ 	retval = deny_write_access(file);
+ 	if (retval) {
+ 		fput(file);
+@@ -2131,6 +2139,14 @@ int uk_native_kernel_exec_kwbox(void)
+ 	if (retval < 0)
+ 		goto out_free;
+ 
++	/* A Hybrid root starts the AArch64 image through the ordinary ELF
++	 * loader. Native-Only hands the reserved image token to the host.
++	 */
++	if (size) {
++		retval = bprm_execve(bprm);
++		goto out_free;
++	}
++
+ 	retval = prepare_bprm_creds(bprm);
+ 	if (retval)
+ 		goto out_free;
+diff --git a/fs/fs_context.c b/fs/fs_context.c
+--- a/fs/fs_context.c
++++ b/fs/fs_context.c
+@@ -21,6 +21,9 @@
+ #include <linux/user_namespace.h>
+ #include <net/net_namespace.h>
+ #include <asm/sections.h>
++#ifdef CONFIG_KW_NATIVE
++#include <asm/native.h>
++#endif
+ #include "mount.h"
+ #include "internal.h"
+ 
+@@ -128,6 +131,26 @@ int vfs_parse_fs_param(struct fs_context *fc, struct fs_parameter *param)
+ 		 */
+ 		return ret;
+ 
++#ifdef CONFIG_KW_NATIVE
++	/* Only launch policy is selected here. A host export still has to
++	 * grant native execution, and MS_NOEXEC always takes precedence.
++	 */
++	if (!strcmp(param->key, "kwexec") &&
++	    (!strcmp(fc->fs_type->name, "tmpfs") || !strcmp(fc->fs_type->name, "kwfilefs"))) {
++		if (fc->purpose != FS_CONTEXT_FOR_MOUNT || fc->kw_exec ||
++		    param->type != fs_value_is_string)
++			return -EINVAL;
++		if (!strcmp(param->string, "auto"))
++			fc->kw_exec = KW_EXEC_AUTO;
++		else if (!strcmp(param->string, "native"))
++			fc->kw_exec = KW_EXEC_NATIVE;
++		else if (!strcmp(param->string, "emu"))
++			fc->kw_exec = KW_EXEC_EMU;
++		else
++			return -EINVAL;
++		return 0;
++	}
++#endif
+ 	if (fc->ops->parse_param) {
+ 		ret = fc->ops->parse_param(fc, param);
+ 		if (ret != -ENOPARAM)
+diff --git a/fs/mount.h b/fs/mount.h
+--- a/fs/mount.h
++++ b/fs/mount.h
+@@ -71,6 +71,9 @@ struct mount {
+ 	struct mount * __aligned(1) *mnt_pprev_for_sb;
+ 					/* except that LSB of pprev is stolen */
+ #define WRITE_HOLD 1			/* ... for use by mnt_hold_writers() */
++#ifdef CONFIG_KW_NATIVE
++	u8 mnt_kw_exec;
++#endif
+ 	const char *mnt_devname;	/* Name of device e.g. /dev/dsk/hda1 */
+ 	struct list_head mnt_list;
+ 	struct list_head mnt_expire;	/* link in fs-specific expiry list */
+diff --git a/fs/namespace.c b/fs/namespace.c
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -1281,6 +1281,9 @@ struct vfsmount *vfs_create_mount(struct fs_context *fc)
+ 	if (fc->sb_flags & SB_KERNMOUNT)
+ 		mnt->mnt.mnt_flags = MNT_INTERNAL;
+ 
++#ifdef CONFIG_KW_NATIVE
++	mnt->mnt_kw_exec = fc->kw_exec;
++#endif
+ 	setup_mnt(mnt, fc->root);
+ 
+ 	return &mnt->mnt;
+@@ -1348,6 +1351,9 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
+ 
+ 	mnt->mnt.mnt_flags = READ_ONCE(old->mnt.mnt_flags) &
+ 			     ~MNT_INTERNAL_FLAGS;
++#ifdef CONFIG_KW_NATIVE
++	mnt->mnt_kw_exec = old->mnt_kw_exec;
++#endif
+ 	mnt->mnt_t_flags = old->mnt_t_flags & T_UNBINDABLE;
+ 
+ 	if (flag & (CL_SLAVE | CL_PRIVATE))
+diff --git a/include/linux/fs_context.h b/include/linux/fs_context.h
+--- a/include/linux/fs_context.h
++++ b/include/linux/fs_context.h
+@@ -104,6 +104,9 @@ struct fs_context {
+ 	unsigned int		sb_flags;	/* Proposed superblock flags (SB_*) */
+ 	unsigned int		sb_flags_mask;	/* Superblock flags that were changed */
+ 	unsigned int		s_iflags;	/* OR'd with sb->s_iflags */
++#ifdef CONFIG_KW_NATIVE
++	u8			kw_exec;
++#endif
+ 	enum fs_context_purpose	purpose:8;
+ 	enum fs_context_phase	phase:8;	/* The phase the context is in */
+ 	bool			need_free:1;	/* Need to call ops->free() */
+diff --git a/init/main.c b/init/main.c
+--- a/init/main.c
++++ b/init/main.c
+@@ -1592,11 +1592,11 @@ static int __ref kernel_init(void *unused)
+ 	do_sysctl_args();
+ 
+ #ifdef CONFIG_KW_NATIVE
+-	if (uk_native_only_enabled()) {
++	if (uk_boot_kwbox()) {
+ 		ret = uk_native_kernel_exec_kwbox();
+ 		if (!ret)
+ 			return 0;
+-		panic("Native-Only kwbox init failed (error %d).", ret);
++		panic("kwbox init failed (error %d).", ret);
+ 	}
+ #endif
+ 

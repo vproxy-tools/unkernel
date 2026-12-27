@@ -112,10 +112,15 @@ func (r *ExportRouter) AddExport(name string, backend ExportBackend) (string, er
 		return "", errors.New("fs9p: router closed")
 	}
 	if name == "" {
-		r.nextID++
-		name = fmt.Sprintf("m%d", r.nextID)
-	}
-	if _, exists := r.exps[name]; exists {
+		// Boot exports may already occupy names in the automatic sequence.
+		for {
+			r.nextID++
+			name = fmt.Sprintf("m%d", r.nextID)
+			if _, exists := r.exps[name]; !exists {
+				break
+			}
+		}
+	} else if _, exists := r.exps[name]; exists {
 		return "", fmt.Errorf("fs9p: export %q already registered", name)
 	}
 	r.exps[name] = &exportEntry{

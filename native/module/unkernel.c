@@ -24,6 +24,7 @@
 #include <linux/magic.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/net.h>
 #include <linux/pagemap.h>
@@ -63,8 +64,8 @@
 #include <asm/syscall.h>
 #include <asm/termios.h>
 #include <trace/events/sched.h>
-#include <uk_native.h>
-#include <uk_native_kernel.h>
+#include "uk_native.h"
+#include "uk_native_kernel.h"
 
 #ifdef CONFIG_X86_64
 #include <asm/ibt.h>
@@ -2156,19 +2157,58 @@ static struct file *alloc_session_file(const struct ukn_config *cfg,
 	return f;
 }
 
+/* A private tmpfs needs neither a host mountpoint nor mount privileges.
+ * The last dirfd or open file releases the mount, including on SIGKILL.
+ * Accept no caller-supplied filesystem, mount options or host path.
+ */
+static long private_tmpfs(unsigned long mib)
+{
+	struct file_system_type *type;
+	struct vfsmount *mnt;
+	struct path root;
+	struct file *dir;
+	char options[64];
+	int fd;
+
+	if (!mib || mib > 65536)
+		return -EINVAL;
+	type = get_fs_type("tmpfs");
+	if (!type)
+		return -ENODEV;
+	snprintf(options, sizeof(options), "mode=0700,size=%lum", mib);
+	mnt = vfs_kern_mount(type, 0, "tmpfs", options);
+	module_put(type->owner);
+	if (IS_ERR(mnt))
+		return PTR_ERR(mnt);
+	mnt->mnt_flags |= MNT_NOSUID | MNT_NODEV;
+	root = (struct path){ .mnt = mnt, .dentry = mnt->mnt_root };
+	dir = dentry_open(&root, O_DIRECTORY | O_RDONLY, current_cred());
+	mntput(mnt);
+	if (IS_ERR(dir))
+		return PTR_ERR(dir);
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		fput(dir);
+	else
+		fd_install(fd, dir);
+	return fd;
+}
+
 static long create_session(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ukn_config cfg;
 	struct file *sf;
 	int fd;
 
-	if (cmd != UKN_CREATE)
+	if (cmd != UKN_CREATE && cmd != UKN_TMPFS)
 		return -ENOTTY;
 	if ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE))
 		return -EPERM;
 	if (inode_permission(file_mnt_idmap(file), file_inode(file),
 			     MAY_READ | MAY_WRITE))
 		return -EPERM;
+	if (cmd == UKN_TMPFS)
+		return private_tmpfs(arg);
 	if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
 		return -EFAULT;
 	if (cfg.version != UKN_VERSION || cfg.reserved ||
@@ -2198,6 +2238,9 @@ static const struct proc_ops control_ops = {
 typedef long (*native_wrapper)(const struct pt_regs *);
 static native_wrapper host_setns __ro_after_init;
 static native_wrapper host_setsid __ro_after_init;
+static native_wrapper host_setpgid __ro_after_init;
+static native_wrapper host_exit __ro_after_init;
+static native_wrapper host_exit_group __ro_after_init;
 
 #ifdef CONFIG_HAVE_STATIC_CALL_INLINE
 DEFINE_STATIC_CALL_NULL(ukn_kernel_clone, kernel_clone);
@@ -3085,19 +3128,25 @@ static long guest_groups(struct binding *b, struct ukn_slot *slot,
 	return resp.result;
 }
 
-static long guest_setsid(struct binding *b)
+/* The host owns wait/kill and the guest owns the controlling terminal.
+ * Keep the same process group in both after Linux validates the change.
+ */
+static long guest_job_control(struct binding *b, unsigned int nr)
 {
-	struct pt_regs regs = { };
+	native_wrapper call = nr == __NR_setsid ? host_setsid : host_setpgid;
 	struct ukn_response resp;
 	long ret;
 	int err;
 
 	WRITE_ONCE(b->in_host_exec, true);
-	ret = host_setsid(&regs);
+	ret = call(task_pt_regs(current));
 	WRITE_ONCE(b->in_host_exec, false);
-	if (ret < 0)
+	/* The namespace init is already a session leader on the host. Its
+	 * guest task still needs a session before it can acquire a PTY.
+	 */
+	if (ret < 0 && !(nr == __NR_setsid && ret == -EPERM && task_tgid_vnr(current) == 1))
 		return ret;
-	err = exchange_pull(b, UKN_SYSCALL, __NR_setsid, 0, 0, &resp);
+	err = exchange_pull(b, UKN_SYSCALL, nr, 0, 0, &resp);
 	return err == -ESHUTDOWN ? err : ret;
 }
 
@@ -3213,8 +3262,8 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		return guest_res_ids(b, slot, nr, args);
 	if (nr == __NR_setgroups || nr == __NR_getgroups)
 		return guest_groups(b, slot, nr, args);
-	if (nr == __NR_setsid)
-		return guest_setsid(b);
+	if (nr == __NR_setsid || nr == __NR_setpgid)
+		return guest_job_control(b, nr);
 	if (nr == __NR_ioctl && ifreq_command(args[1]))
 		return guest_ifreq(b, slot, args);
 	if (nr == __NR_ioctl && rtentry_command(args[1]))
@@ -3552,6 +3601,17 @@ static long proxy(struct pt_regs *regs)
 	nr = syscall_get_nr(current, regs);
 	syscall_get_arguments(current, regs, args);
 
+	/* A native PID 1 tears down its entire PID namespace on exit. Give
+	 * the guest a chance to flush its relay before that happens. The
+	 * actual status still comes from the normal process-exit event.
+	 */
+	if (unlikely(nr == __NR_exit_group || nr == __NR_exit)) {
+		struct ukn_response resp;
+
+		exchange_scalar(b, UKN_SYSCALL, nr, 0, &resp);
+		WRITE_ONCE(b->in_host_exec, true);
+		return nr == __NR_exit_group ? host_exit_group(regs) : host_exit(regs);
+	}
 	if (nr == __NR_tkill) {
 		result = signal_thread(args[0], args[1]);
 		goto out_stop;
@@ -3712,7 +3772,13 @@ static void notrace redirect(unsigned long ip, unsigned long parent,
 		return;
 	switch (nr) {
 	case __NR_exit:
+		if (atomic_read(&current->signal->live) != 1)
+			return;
+		fallthrough;
 	case __NR_exit_group:
+		if (b->pidns && task_tgid_vnr(current) == 1)
+			goto intercept;
+		return;
 	case __NR_gettid:
 	case __NR_brk:
 	case __NR_mprotect:
@@ -3882,6 +3948,18 @@ static int __init ukn_init(void)
 #endif
 	if (err) {
 		pr_err("cannot verify sys_setsid wrapper: %d\n", err);
+		return err;
+	}
+	err = find_wrapper(WRAPPER "sys_setpgid", &host_setpgid);
+	if (err) {
+		pr_err("cannot verify sys_setpgid wrapper: %d\n", err);
+		return err;
+	}
+	err = find_wrapper(WRAPPER "sys_exit", &host_exit);
+	if (!err)
+		err = find_wrapper(WRAPPER "sys_exit_group", &host_exit_group);
+	if (err) {
+		pr_err("cannot verify exit wrappers: %d\n", err);
 		return err;
 	}
 	err = init_guest_signal();

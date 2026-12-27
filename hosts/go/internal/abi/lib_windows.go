@@ -323,19 +323,6 @@ func cStringFromBuf(b []byte) string {
 	return string(b)
 }
 
-// CreateParams holds Go-friendly parameters for uk_create.
-type CreateParams struct {
-	Syscalls    Syscalls
-	NrCPUs      uint32
-	MemoryBytes uint64
-	KernelPath  string
-	InitrdPath  string
-	InitrdBytes []byte
-	Cmdline     string
-	Ops         HostOps
-	Flags       uint32
-}
-
 // Create calls uk_create and returns the opaque uk_vm_t handle.
 func (l *Library) Create(p CreateParams) (uintptr, error) {
 	if p.KernelPath == "" {
@@ -370,6 +357,8 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 		InitrdPath:  iPathPtr,
 		InitrdBytes: iBytesPtr,
 		InitrdLen:   iBytesLen,
+		BootSpec:    unsafe.SliceData(p.BootSpec),
+		BootSpecLen: uint64(len(p.BootSpec)),
 		Cmdline:     cmdPtr,
 		Ops:         &ops,
 		Flags:       p.Flags,
@@ -389,6 +378,7 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 	runtime.KeepAlive(kPath)
 	runtime.KeepAlive(iPath)
 	runtime.KeepAlive(p.InitrdBytes)
+	runtime.KeepAlive(p.BootSpec)
 	runtime.KeepAlive(cmdBytes)
 	runtime.KeepAlive(&ops)
 	runtime.KeepAlive(&cfg)
@@ -589,6 +579,9 @@ func (l *Library) createSyscalls(cfg *Config, calls Syscalls, errBuf []byte) (ui
 			exports[i] = fileExport{id: item.ID, path: &cStringBytes(item.Path)[0]}
 			if item.ReadOnly {
 				exports[i].readOnly = 1
+			}
+			if item.RootFS {
+				exports[i].readOnly |= 4 // UK_FILE_EXPORT_ROOTFS
 			}
 		}
 		files.exports = &exports[0]

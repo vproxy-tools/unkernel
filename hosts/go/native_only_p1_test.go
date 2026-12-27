@@ -6,6 +6,7 @@ package unkernel_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -175,5 +176,232 @@ func TestNativeOnlyP1ScratchIdleShutdown(t *testing.T) {
 	}
 	if exitRes.Reason != unkernel.ExitPoweroff || exitRes.Code != 0 {
 		t.Fatalf("Shutdown(scratch) ExitResult = %+v, want ExitPoweroff code=0", exitRes)
+	}
+}
+
+func TestSyscallMountBootControls(t *testing.T) {
+	root := os.Getenv("UK_P1_MUSL_ROOTFS")
+	if root == "" {
+		t.Skip("set UK_P1_MUSL_ROOTFS to run both boot paths")
+	}
+	for _, mode := range []string{"hybrid", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "probe"), []byte("shared"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg := unkernel.Config{
+				DLLPath:  os.Getenv("UK_P1_DLL"),
+				Hostname: "kwboot-test", Env: []string{"BOOT=default", "REPLACE=original"},
+				Mounts:        []unkernel.MountConfig{{HostPath: dir, GuestPath: "/p9 dir", ReadOnly: true}},
+				SyscallMounts: []unkernel.MountConfig{{HostPath: dir, GuestPath: "/sc dir", ReadOnly: true}},
+			}
+			if mode == "native" {
+				cfg.SyscallMounts = append(cfg.SyscallMounts, unkernel.MountConfig{HostPath: root, GuestPath: "/", ReadOnly: true, NativeExec: true})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			vm, err := unkernel.Start(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer vm.Close()
+			res, err := vm.Exec(ctx, "/bin/sh", []string{"-ec", `test "$(hostname)" = kwboot-test
+test "$BOOT:$REPLACE" = default:extra
+test "$(id -u):$(id -g)" = 32123:32124`}, unkernel.ExecOptions{User: "32123:32124", Env: map[string]string{"REPLACE": "extra"}})
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("user or environment: %+v %v", res, err)
+			}
+			res, err = vm.Exec(ctx, "/bin/sh", []string{"-ec", `test "$REPLACE" = original
+test "$(cat '/p9 dir/probe')" = shared
+test "$(cat '/sc dir/probe')" = shared`}, unkernel.ExecOptions{User: "root"})
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("configured mounts: %+v %v", res, err)
+			}
+			if mode == "native" {
+				tools := t.TempDir()
+				if err := os.WriteFile(filepath.Join(tools, "kwbox"), []byte("#!/bin/sh\necho image-kwbox\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				shadow, err := vm.Mount(ctx, unkernel.MountConfig{HostPath: tools, GuestPath: "/usr/bin", ReadOnly: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := vm.Exec(ctx, "/usr/bin/kwbox", nil, unkernel.ExecOptions{User: "root"})
+				if err != nil || res.ExitCode != 0 || string(res.Stdout) != "image-kwbox\n" {
+					t.Fatalf("guest kwbox: %+v %v", res, err)
+				}
+				if err = shadow.Unmount(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := vm.Mount(ctx, unkernel.MountConfig{HostPath: dir, GuestPath: "/runtime", ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = m.Unmount(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = vm.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNativeOnlyBootStatus(t *testing.T) {
+	root := os.Getenv("UK_P1_MUSL_ROOTFS")
+	if root == "" {
+		t.Skip("needs the native rootfs fixture")
+	}
+	for _, cores := range []uint32{1, 2} {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cfg := unkernel.Config{CPUs: cores, DLLPath: os.Getenv("UK_P1_DLL"), DisableVsock: true,
+			SyscallMounts: []unkernel.MountConfig{{HostPath: root, GuestPath: "/", ReadOnly: true, NativeExec: true}},
+			Init:          "/bin/sh", InitArgs: []string{"-c", "exit 37"}}
+		vm, err := unkernel.Start(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := vm.Wait(ctx)
+		vm.Close()
+		if err != nil || res.Code != 37 {
+			t.Fatalf("fast exit cpus=%d: %+v %v", cores, res, err)
+		}
+		for _, c := range []struct {
+			stage, path string
+			code        int
+		}{
+			{"exec", "/missing-init", 127}, {"chdir", "/missing workdir", 126}, {"user", "missing-user", 126},
+		} {
+			failed := cfg
+			switch c.stage {
+			case "exec":
+				failed.Init = c.path
+			case "chdir":
+				failed.Workdir = c.path
+			case "user":
+				failed.User = c.path
+			}
+			vm, err := unkernel.Start(ctx, failed)
+			if vm != nil {
+				vm.Close()
+				t.Fatalf("unexpected successful boot for %s", c.stage)
+			}
+			var failure *unkernel.BootError
+			if !errors.As(err, &failure) || failure.Code != c.code || failure.Stage != c.stage || failure.Path != c.path || failure.Errno <= 0 {
+				t.Fatalf("cpus=%d expected %+v, got %v", cores, c, err)
+			}
+		}
+	}
+}
+
+func TestNativeOnlyInitialStreams(t *testing.T) {
+	root := os.Getenv("UK_P1_MUSL_ROOTFS")
+	if root == "" {
+		t.Skip("needs the native rootfs fixture")
+	}
+	for _, cpus := range []uint32{1, 2} {
+		for _, mode := range []string{"pipes", "pty"} {
+			want := bytes.Repeat([]byte("stream-data\n"), 32768)
+			command := "test $$ = 1; test -p /dev/stdin; test -p /dev/stdout; test -p /dev/stderr; cat; printf tail; printf error >&2; exit 41"
+			if mode == "pty" {
+				command = "test $$ = 1; test -t 0; test -t 1; test -t 2; stty size; read line; echo reply-$line >&2; exit 41"
+				want = []byte("hello\n")
+			}
+			var out, errOut bytes.Buffer
+			cfg := unkernel.Config{DLLPath: os.Getenv("UK_P1_DLL"), CPUs: cpus, Stdio: mode, NoTTYDaemon: true, ConsoleRows: 33, ConsoleCols: 91,
+				Stdin: bytes.NewReader(want), Stdout: &out, Stderr: &errOut,
+				Init: "/bin/sh", InitArgs: []string{"-ec", command},
+				SyscallMounts: []unkernel.MountConfig{{HostPath: root, GuestPath: "/", ReadOnly: true, NativeExec: true}}}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			vm, err := unkernel.Start(ctx, cfg)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			res, err := vm.Wait(ctx)
+			vm.Close()
+			cancel()
+			if err != nil || res.Code != 41 {
+				t.Fatalf("cpus=%d mode=%s result=%+v err=%v stderr=%q", cpus, mode, res, err, errOut.String())
+			}
+			if mode == "pipes" {
+				if !bytes.Equal(out.Bytes(), append(want, []byte("tail")...)) || errOut.String() != "error" {
+					t.Fatalf("pipe bytes=%d stderr=%q", out.Len(), errOut.String())
+				}
+			} else if !strings.Contains(out.String(), "33 91") || !strings.Contains(out.String(), "reply-hello") || errOut.Len() != 0 {
+				t.Fatalf("pty stdout=%q stderr=%q", out.String(), errOut.String())
+			}
+		}
+	}
+}
+
+func TestNativeOnlySystemInit(t *testing.T) {
+	testExportedSystemInit(t, os.Getenv("UK_P1_MUSL_ROOTFS"), true)
+}
+
+func TestSyscallMountHybridSystemInit(t *testing.T) {
+	testExportedSystemInit(t, os.Getenv("UK_P14_ROOTFS"), false)
+}
+
+func testExportedSystemInit(t *testing.T, src string, native bool) {
+	t.Helper()
+	if src == "" {
+		t.Skip("needs Linux Alpine rootfs")
+	}
+	// Launch the distro's actual /sbin/init with a minimal sysinit job
+	// to verify which process owns PID 1 and that init can power off.
+	root := t.TempDir()
+	for _, dir := range []string{"sbin", "bin", "lib", "etc", "tmp", "dev", "sys", "proc", "run"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	libs, err := filepath.Glob(filepath.Join(src, "lib/ld-musl-*.so.1"))
+	if err != nil || len(libs) != 1 {
+		t.Fatal(libs, err)
+	}
+	for _, path := range []string{"bin/busybox", "lib/" + filepath.Base(libs[0])} {
+		data, err := os.ReadFile(filepath.Join(src, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(root, path), data, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"sbin/init", "bin/sh"} {
+		if err := os.Symlink("/bin/busybox", filepath.Join(root, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = os.WriteFile(filepath.Join(root, "etc/inittab"), []byte("::sysinit:/bin/sh /etc/check\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "etc/check"), []byte("echo $PPID >/pid; /bin/busybox poweroff -f\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, cores := range []uint32{1, 2} {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		vm, err := unkernel.Start(ctx, unkernel.Config{CPUs: cores, PID1Mode: "system", DLLPath: os.Getenv("UK_P1_DLL"), DisableVsock: true,
+			SyscallMounts: []unkernel.MountConfig{{HostPath: root, GuestPath: "/", NativeExec: native}}})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		res, err := vm.Wait(ctx)
+		vm.Close()
+		cancel()
+		if err != nil || res.Code != 0 {
+			t.Fatalf("system init: %+v %v", res, err)
+		}
+		if pid, err := os.ReadFile(filepath.Join(root, "pid")); err != nil || string(pid) != "1\n" {
+			t.Fatalf("init PID: %q %v", pid, err)
+		}
+		if err = os.Remove(filepath.Join(root, "pid")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

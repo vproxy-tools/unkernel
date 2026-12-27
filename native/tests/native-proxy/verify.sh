@@ -27,6 +27,7 @@ case ${1:-} in
         cc -O2 -Wall -Wextra -Werror "$here/map-lifetime.c" -o "$out/map-lifetime"
         cc -O2 -Wall -Wextra -Werror -pthread "$here/wait-lifetime.c" -o "$out/wait-lifetime"
         cc -O2 -Wall -Wextra -Werror -pthread "$here/process-races.c" -o "$out/process-races"
+        cc -O2 -Wall -Wextra -Werror -static "$here/stage-exec.c" -o "$out/stage-exec"
         cc -O2 -Wall -Wextra -Werror -pthread "$here/exec-threads.c" -o "$out/exec-threads"
         cc -O2 -Wall -Wextra -Werror "$here/exec-lifetime.c" -o "$out/exec-lifetime"
         cc -O2 -Wall -Wextra -Werror -Iinclude "$here/waiter-registration.c" -o "$out/waiter-registration"
@@ -61,7 +62,7 @@ python3 -B "$here/threads.py" --direct
 for suite in files paths file-ops compat ipc maps map-lifetime sockets socket-options socket-signals \
              waits wait-lifetime messages rights rights-exec runtime-dup process process-races \
              unshare splice reexec exec-lifetime exec-emu child-emu exec-shared waiter-lifetime \
-             exec-threads emu-signals emu-groups emu-pidfd signal-exec pidns parallel \
+             exec-threads stage-exec emu-signals emu-groups emu-pidfd signal-exec pidns parallel \
              mount threads limits libc dynamic pressure; do
     echo "Running $suite"
     python3 -B "$here/$suite.py"

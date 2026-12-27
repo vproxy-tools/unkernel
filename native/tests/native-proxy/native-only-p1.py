@@ -213,6 +213,49 @@ def test_distro_idle_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, extra
     print(f'PASS p1-idle-exec distro={distro_kind} cpus={cpus} hb=+{d_hb}')
 
 
+def test_exit_policy(args, kernel, cpus):
+    for action, expected in [('panic', 253), ('poweroff', 47)]:
+        res = subprocess.run([
+            args.cli, '--dll', args.dll, '--kernel', kernel, '--cpus', str(cpus),
+            '--no-net', '--stdio', 'pipes', '--init-exit', action,
+            '--syscall-mount', f'{args.musl_rootfs}:/:rx', '--', '/bin/sh', '-c', 'exit 47',
+        ], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        assert res.returncode == expected, res
+    print(f'PASS Native-Only PID 1 cpus={cpus} panic and poweroff')
+
+
+def test_custom_interp(args, kernel, cpus):
+    # Keep PT_INTERP the same length. A second copy with a relative path
+    # must fail even when the corresponding file exists in the working dir.
+    src = Path(args.musl_rootfs)
+    loader, = (src / 'lib').glob('ld-musl-*.so.1')
+    original = f'/lib/{loader.name}'.encode()
+    app = (src / 'bin/busybox').read_bytes()
+    assert app.count(original) == 1
+    with tempfile.TemporaryDirectory(prefix='uk-interp-') as tmp:
+        root = Path(tmp)
+        for name in ('alt', 'xlib', 'relative'):
+            (root / name).mkdir()
+        for name in ('alt', 'xlib'):
+            shutil.copy(loader, root / name)
+        for path, prefix in [('busybox', b'/alt/'), ('relative/busybox', b'xlib/')]:
+            exe = root / path
+            exe.write_bytes(app.replace(original, prefix + loader.name.encode()))
+            exe.chmod(0o755)
+        before = read_counters()
+        res = subprocess.run([
+            args.cli, '--dll', args.dll, '--kernel', kernel, '--cpus', str(cpus),
+            '--no-net', '--stdio', 'pipes', '--syscall-mount', f'{root}:/:rx',
+            '--syscall-mount', f'{root}:/plain:ro',
+            '--', '/busybox', 'sh', '-c',
+            'test -x /plain/busybox || exit 1; /plain/busybox true && exit 2; '
+            '/relative/busybox true && exit 3; /busybox echo CUSTOM_OK',
+        ], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        assert res.returncode == 0 and res.stdout == b'CUSTOM_OK\n', res
+        check_counters(before, 'custom-interp', expect_hb=False)
+        print(f'PASS custom absolute and relative PT_INTERP cpus={cpus}')
+
+
 def test_scratch_rootfs(cli, dll, kernel, cpus):
     """Test FROM scratch RootFS: ZERO /bin/sh, ZERO libc, ZERO kwbox on disk."""
     before = read_counters()
@@ -273,6 +316,8 @@ def main():
                 test_distro_direct_pipes(args.cli, args.dll, krn, rfs, kind, cpus, False, extra_sc, extra_9p, foreign_dir)
                 test_distro_user_drop(args.cli, args.dll, krn, rfs, kind, cpus)
                 test_distro_idle_exec(args.cli, args.dll, krn, rfs, kind, cpus, extra_sc, extra_9p)
+            test_custom_interp(args, krn, cpus)
+            test_exit_policy(args, krn, cpus)
             test_scratch_rootfs(args.cli, args.dll, krn, cpus)
 
     print('ALL P1 NATIVE-ONLY TESTS PASSED!')

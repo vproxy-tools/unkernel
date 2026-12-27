@@ -78,58 +78,61 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         COMMENT "Embedding uk-pid1 ELF into uk_pid1_bin.h"
         VERBATIM
     )
-    set(UK_KWBOX_BIN "${CMAKE_CURRENT_BINARY_DIR}/generated/uk-kwbox")
-    set(UK_KWBOX_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/uk_kwbox_bin.h")
-    set(UK_KWBOX_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../guest/src")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        set(UK_ZIG_TARGET "aarch64-linux-musl")
-    else()
-        set(UK_ZIG_TARGET "x86_64-linux-musl")
-    endif()
-    find_program(UK_ZIG_EXE NAMES zig HINTS "$ENV{ZIG}" "$ENV{HOME}/.local/zig-0.16.0" /opt/zig)
+    target_sources(libunkernel PRIVATE runtime/native_spawn.c "${UK_PID1_HDR}")
+endif()
+
+# Both launchers use the same tool set. On Linux arm64 one ELF serves
+# both the native proxy and the guest AArch64 loader.
+find_program(UK_ZIG_EXE NAMES zig HINTS "$ENV{ZIG}" "$ENV{HOME}/.local/zig-0.16.0" /opt/zig)
+target_include_directories(libunkernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+function(uk_build_kwbox name arch header symbol)
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/../guest/src")
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(dir "${out}/${name}-obj")
     if(UK_ZIG_EXE)
-        set(UK_KWBOX_CC "${UK_ZIG_EXE}" cc -target "${UK_ZIG_TARGET}")
+        set(cc "${UK_ZIG_EXE}" cc -target "${arch}-linux-musl")
     else()
-        set(UK_KWBOX_CC "${CMAKE_C_COMPILER}")
+        set(cc "${CMAKE_C_COMPILER}")
     endif()
+    set(objects)
+    foreach(tool kwbox kwinit kwtty kwboot kw9p kwnetns)
+        set(defs -DKWBOX_EMBEDDED)
+        if(NOT tool MATCHES "^(kwbox|kwinit)$")
+            list(APPEND defs "-Dmain=${tool}_main")
+        endif()
+        add_custom_command(
+            OUTPUT "${dir}/${tool}.o"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
+            COMMAND ${cc} -static -O2 ${defs} -c "${src}/${tool}.c" -o "${dir}/${tool}.o"
+            DEPENDS "${src}/${tool}.c" "${src}/kwuser.h" "${src}/kwboot.h" "${src}/kwnetns.h"
+            VERBATIM)
+        list(APPEND objects "${dir}/${tool}.o")
+    endforeach()
     add_custom_command(
-        OUTPUT "${UK_KWBOX_BIN}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -DKWBOX_NATIVE_ONLY -c "${UK_KWBOX_SRC_DIR}/kwbox.c" -o "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwbox.o"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -DKWBOX_NATIVE_ONLY -c "${UK_KWBOX_SRC_DIR}/kwinit.c" -o "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwinit.o"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -DKWBOX_NATIVE_ONLY -Dmain=kwtty_main -c "${UK_KWBOX_SRC_DIR}/kwtty.c" -o "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwtty.o"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -DKWBOX_NATIVE_ONLY -Dmain=kw9p_main -c "${UK_KWBOX_SRC_DIR}/kw9p.c" -o "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kw9p.o"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -DKWBOX_NATIVE_ONLY -Dmain=kwnetns_main -c "${UK_KWBOX_SRC_DIR}/kwnetns.c" -o "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwnetns.o"
-        COMMAND ${UK_KWBOX_CC} -static -O2 -s
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwbox.o"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwinit.o"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwtty.o"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kw9p.o"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/kwbox/kwnetns.o"
-            -o "${UK_KWBOX_BIN}"
-        DEPENDS
-            "${UK_KWBOX_SRC_DIR}/kwbox.c"
-            "${UK_KWBOX_SRC_DIR}/kwinit.c"
-            "${UK_KWBOX_SRC_DIR}/kwtty.c"
-            "${UK_KWBOX_SRC_DIR}/kw9p.c"
-            "${UK_KWBOX_SRC_DIR}/kwnetns.c"
-            "${UK_KWBOX_SRC_DIR}/kwnetns.h"
-        COMMENT "Building static Native-Only uk-kwbox ELF"
-        VERBATIM
-    )
+        OUTPUT "${out}/${name}"
+        COMMAND ${cc} -static -O2 -s ${objects} -o "${out}/${name}"
+        DEPENDS ${objects}
+        VERBATIM)
     add_custom_command(
-        OUTPUT "${UK_KWBOX_HDR}"
-        COMMAND "${CMAKE_COMMAND}"
-            "-DINPUT=${UK_KWBOX_BIN}"
-            "-DOUTPUT=${UK_KWBOX_HDR}"
-            "-DSYMBOL=uk_kwbox_elf"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
-        DEPENDS "${UK_KWBOX_BIN}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
-        COMMENT "Embedding uk-kwbox ELF into uk_kwbox_bin.h"
-        VERBATIM
-    )
-    target_sources(libunkernel PRIVATE runtime/native_spawn.c "${UK_PID1_HDR}" "${UK_KWBOX_HDR}")
-    target_include_directories(libunkernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        OUTPUT "${out}/${header}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${out}/${name}" "-DOUTPUT=${out}/${header}"
+                "-DSYMBOL=${symbol}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
+        DEPENDS "${out}/${name}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/bin2header.cmake"
+        VERBATIM)
+    target_sources(libunkernel PRIVATE "${out}/${header}")
+endfunction()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    uk_build_kwbox(uk-kwbox aarch64 uk_guest_kwbox.h uk_guest_kwbox)
+    target_compile_definitions(libunkernel PRIVATE UK_GUEST_KWBOX UK_SHARED_KWBOX)
+else()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        uk_build_kwbox(uk-kwbox x86_64 uk_kwbox_bin.h uk_kwbox_elf)
+    endif()
+    if(UK_ZIG_EXE)
+        uk_build_kwbox(uk-kwbox-a64 aarch64 uk_guest_kwbox.h uk_guest_kwbox)
+        target_compile_definitions(libunkernel PRIVATE UK_GUEST_KWBOX)
+    endif()
 endif()
 target_include_directories(libunkernel
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/../include"

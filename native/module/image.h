@@ -6,7 +6,7 @@
 #include <linux/elf.h>
 #include <linux/file.h>
 #include <linux/fs.h>
-#include <uk_native_kernel.h>
+#include "uk_native_kernel.h"
 
 /*
  * The guest read the program headers through kwfilefs before submitting

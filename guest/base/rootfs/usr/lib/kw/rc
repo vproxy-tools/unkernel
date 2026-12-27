@@ -48,7 +48,7 @@ mkdir -p -m 1777 /run/lock
 h=
 IFS= read -r h 2>/dev/null < /etc/hostname
 case $h in '' | localhost | localhost.*) h=unkernel ;; esac
-hostname "$h"
+[ -e /proc/kw-boot-status ] || hostname "$h"
 echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 d=/proc/sys/fs/binfmt_misc
 if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&

@@ -68,7 +68,7 @@ AArch64 应用 → KW_EV_SYSCALL → do_syscall → sys_call_table
 
 ### 启动与使用
 
-Native Go CLI 通过 `--syscall-netns=NAME` 指定要创建的网络命名空间。省略选项时关闭，指定选项时必须提供非空名称。下例使用 `hostnet`，名称由调用者选择。默认 shell、`--exec` 和其他进程仍在初始 netns。普通 guest 用户可选择让单条命令或整个 shell 使用 host TCP/UDP。
+Native Go CLI 通过 `--syscall-netns=NAME` 或 `--host-net=netns:NAME` 指定要创建的网络命名空间。默认关闭命名网络，指定选项时必须提供非空名称。下例使用 `hostnet`，名称由调用者选择。默认 shell、`--exec` 和其他进程仍在初始 netns。普通 guest 用户可选择让单条命令或整个 shell 使用 host TCP/UDP。
 
 ```sh
 # 在 host 启动 VM
@@ -84,7 +84,7 @@ nsenter --net=/run/netns/hostnet sh
 ### 自动创建指定的 netns
 
 1. [CLI](hosts/go/cmd/unkernel/main.go) 将名称传给 [Config](hosts/go/config.go) 的 `SyscallNetNS string`，字段为空表示未启用。CLI 须在解析时拒绝缺值或显式空值。名称必须是 `/run/netns` 下的单个文件名，拒绝 `.`、`..`、包含 `/` 或 NUL 的名称及超长名称。[Start](hosts/go/unkernel.go) 按第 8 节的 Go 创建路径调用 `uk_host_syscalls_init_all(&table)` 并保留网络组。与 `--syscall-mount` 同时使用时合并到同一张表，只调用一次 `uk_create_with_syscalls`。两个选项独立，不自动启用另一组。现有 guest 网络、9P 和 kwtty 不变。
-2. guest 启动后、返回 VM 或运行用户命令之前，由 `VM.Exec` 以 **guest root** 调用一次 `kwbox syscall-netns NAME`。名称通过独立的 argv 参数传入，工具再次校验后使用。特权只用于准备环境，调用 CLI 的 host 用户和使用网络的 guest 应用均无需 root。不要给应用或 `nsenter` 安装额外 capability。与挂载工具一样，该启动方式需要 kwtty/vsock。
+2. Guest 从启动记录中读取网络命名空间名称，在运行用户程序或启动发行版服务之前，由 `kw_configure()` 通过独立的辅助进程调用 `kwnetns_main()`。辅助进程以 Guest root 运行。调用 CLI 的 Host 用户和使用网络的 Guest 应用均无需 root。此过程不依赖 kwtty 或 vsock。
 3. 在 [kwbox](guest/src/kwbox.c) 和 [base 构建](guest/base/build.sh) 加入工具。单独的辅助进程执行 `unshare(CLONE_NEWNET)`，启用 `lo`，通过 `NETLINK_ROUTE` 新建主名精确为 `host_syscall0`、类型为 `dummy` 的设备，收到成功 ACK 后立即删除并再次确认 ACK。[启动工具](guest/src/kwnetns.c)与网络探针共用[创建和删除逻辑](guest/src/kwnetns.h)。无需配置 dummy 地址、路由或保留网卡。无需依赖发行版的 iproute2。
 4. 工具仅切换自己的网络命名空间，保留与用户会话共用的挂载命名空间。准备完成后把 `/proc/self/ns/net` 绑定挂载到 `/run/netns/NAME`，父目录允许普通用户遍历，nsfs 文件可只读打开。确认目标与当前 netns 身份一致后退出，挂载引用保持 netns 存活。拒绝覆盖预先存在的同名入口或链接。缺库、镜像不支持、注册或 IRQ 初始化失败、工具不可用、创建或删除失败、发布失败均中止启动。只撤销本次创建的资源并关闭 VM，不把半成品留给用户。
 
@@ -107,7 +107,7 @@ ip -n hostnet link del host_syscall0
 
 ### 标志位与 socket 创建
 
-在 `include/net/net_namespace.h::struct net` 增加 Native 专用的 `bool kw_host_socket`。初始 `init_net` 永不置位。`copy_net_ns` 创建新对象时从零开始，即使创建者已在启用的 netns 中。共享同一对象的线程观察同一个标志。
+在 `include/net/net_namespace.h::struct net` 增加 Native 专用的 `bool kw_host_socket`。初始 `init_net` 仅在 Host 通过 `--host-net=init` 显式授权且 socket 后端成功注册后置位。Guest 创建或移动设备无法开启初始网络直通。`copy_net_ns` 创建新对象时从零开始，即使创建者已在启用的 netns 中。共享同一对象的线程观察同一个标志。
 
 | 操作 | 标志变化 |
 | --- | --- |
@@ -568,7 +568,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 
 1. 在 [Go CLI](hosts/go/cmd/unkernel/main.go) 用 `parseMountSpec` 解析 `--syscall-mount HOST_DIR:/guest/path[:MODE]`，省略 `MODE` 或指定 `rw` 表示读写，`ro`、`r` 表示只读。受信任的目录可通过 `rx`（只读）或 `x`、`rwx`（读写）启用 [Native 执行](NATIVE_SYSCALL.md#41-通过---syscall-mount-选择执行模式)，需要 Linux Host 及可用的代理会话。该选项支持重复指定和 Windows 盘符，错误提示带实际选项名。在 [Config](hosts/go/config.go) 增加 `SyscallMounts []MountConfig`。`Mounts`、`VM.Mount`、9P 的 `ExportRouter` 和端口 564 保持原义。两类挂载共用 `normalizeGuestMountPath` 和目标冲突检查，禁止同点覆盖。首版不在 `kwfilefs` 内嵌套挂载，遇到这种配置在启动前报错。仅用 9P 的行为不变。
 2. [Start](hosts/go/unkernel.go) 在启动 vCPU 前为每项分配 VM 内唯一的非零导出 ID，记录 host 目录以及相互独立的 `ReadOnly` 和 `NativeExec` 属性。经 [runtime.Start](hosts/go/internal/runtime/vm.go) 传给 [Windows](hosts/go/internal/abi/lib_windows.go) 和 [Unix](hosts/go/internal/abi/lib_unix.go) 的创建入口，Unix 同步接入 [C 桥](hosts/go/internal/abi/bridge_unix.c)。有目录挂载或启用 `--syscall-netns=NAME` 时，从主库调用 `uk_host_syscalls_init_all`，清空未请求的组。有文件导出时复制文件子表并附上导出配置。最后调用一次 `uk_create_with_syscalls`。两项都没有配置时直接调用 `uk_create`。
-3. guest 启动后、返回 VM 或执行用户命令前，用 `VM.Exec` 以 root 运行 `kwbox syscall-mount ID /guest/path [ro]`。在 [kwbox](guest/src/kwbox.c) 和 [base 构建](guest/base/build.sh) 注册工具，复用 [kw9p](guest/src/kw9p.c) 的建目录和已挂载检查，调用 `mount("kwfile:ID", target, "kwfilefs", flags, NULL)`。只把 ID 交给 guest，host 目录名不进入命令行或挂载表。此启动方式依赖 kwtty/vsock 执行一次命令，文件访问不经过 vsock。缺库、镜像不支持、工具缺失、禁用 vsock 或任一挂载失败均返回启动错误，关闭部分启动的 VM 并回收导出，禁止自动改走 9P。
+3. [Start](hosts/go/unkernel.go) 在启动前注册 9P 导出，把导出名、kwfilefs ID、目标路径和挂载模式写入启动记录。[kwboot](guest/src/kwboot.c) 统一应用主机名、挂载和命名网络。内嵌 init 和 initramfs 在最终根目录就绪后、启动目标程序或发行版服务前执行配置。Hybrid 的 `/run` 存放切根状态，需提前挂载并随根目录切换一起移动。SDK 通过设备回调等待启动结果，失败时关闭 VM 并回收导出。9P 仍通过 vsock 传输。kwfilefs 文件访问不经过 vsock，Host 目录名不进入 Guest 命令行或挂载表。
 
 #### 每 VM 的目录授权
 

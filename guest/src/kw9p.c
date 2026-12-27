@@ -42,11 +42,12 @@ static int fail(const char *what, const char *arg)
 	int e = errno;
 
 	fprintf(stderr, "%s: %s%s%s: %s (errno %d)\n", tool, what, arg ? " " : "", arg ? arg : "", strerror(e), e);
+	errno = e;
 	return 1;
 }
 
 /* mkdir -p */
-static int mkdirs(char *path)
+int kw_mkdirs(char *path)
 {
 	struct stat st;
 	char *p;
@@ -55,9 +56,10 @@ static int mkdirs(char *path)
 		if (*p != '/')
 			continue;
 		*p = 0;
-		if (mkdir(path, 0755) && errno != EEXIST)
-			return -1;
+		int rc = mkdir(path, 0755);
 		*p = '/';
+		if (rc && errno != EEXIST)
+			return -1;
 	}
 	if (mkdir(path, 0755) && errno != EEXIST)
 		return -1;
@@ -80,8 +82,7 @@ int main(int argc, char **argv)
 	int s;
 	int direct = argc && !strcmp(argv[0], "kwfilefs");
 
-	if (direct)
-		tool = "kwfilefs";
+	tool = direct ? "kwfilefs" : "kw9p";
 	if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "ro")) || !*argv[1] ||
 	    strchr(argv[1], ',') || strlen(argv[1]) > 64 || argv[2][0] != '/' || strlen(argv[2]) >= sizeof(path) - 4) {
 		fprintf(stderr, "usage: kwbox %s MOUNTPOINT [ro]\n", direct ? "syscall-mount ID" : "9p NAME");
@@ -93,13 +94,12 @@ int main(int argc, char **argv)
 		flags |= MS_RDONLY;
 
 	strcpy(path, dir);
-	if (mkdirs(path)) {
-#ifdef KWBOX_NATIVE_ONLY
+	if (kw_mkdirs(path)) {
+		/* An export may supply a synthetic mount point on a read-only
+		 * root. The mount itself still validates its target.
+		 */
 		if (errno != EROFS)
 			return fail("mkdir", dir);
-#else
-		return fail("mkdir", dir);
-#endif
 	} else {
 		snprintf(path, sizeof(path), "%s/..", dir);
 		if (stat(dir, &st) || stat(path, &pst))
@@ -126,7 +126,7 @@ int main(int argc, char **argv)
 		return fail("connect to the host's 9p server", NULL);
 	snprintf(data, sizeof(data), "trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s," KW9P_OPTIONS, s, s, name);
 	snprintf(source, sizeof(source), "kw9p:%s", name);
-	if (mount(source, dir, "9p", flags, data))
-		return fail("mount", name);
-	return 0;
+	int rc = mount(source, dir, "9p", flags, data) ? fail("mount", name) : 0;
+	close(s);
+	return rc;
 }

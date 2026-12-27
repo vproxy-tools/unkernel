@@ -149,7 +149,7 @@ func encodeOpenPayload(rows, cols uint16, term string, env map[string]string, fi
 	binary.LittleEndian.PutUint16(head[0:2], Version)
 	binary.LittleEndian.PutUint16(head[2:4], rows)
 	binary.LittleEndian.PutUint16(head[4:6], cols)
-	binary.LittleEndian.PutUint16(head[6:8], 0) // xpixel
+	binary.LittleEndian.PutUint16(head[6:8], 0)  // xpixel
 	binary.LittleEndian.PutUint16(head[8:10], 0) // ypixel
 	buf.Write(head[:])
 
@@ -209,8 +209,8 @@ func encodeOpenPayload(rows, cols uint16, term string, env map[string]string, fi
 	return buf.Bytes(), nil
 }
 
-// dialRetry retries connecting to the guest kwtty daemon while the guest is booting.
-func dialRetry(ctx context.Context, vh *vsock.Host, port uint32) (*vsock.Conn, error) {
+// Dial retries connecting to the guest kwtty daemon while the guest is booting.
+func Dial(ctx context.Context, vh *vsock.Host, port uint32) (*vsock.Conn, error) {
 	if port == 0 {
 		port = DefaultPort
 	}
@@ -232,7 +232,7 @@ func dialRetry(ctx context.Context, vh *vsock.Host, port uint32) (*vsock.Conn, e
 	}
 }
 
-func handshakeOpened(ctx context.Context, conn *vsock.Conn) (version uint16, features, pid, pts uint32, err error) {
+func handshakeOpened(ctx context.Context, conn net.Conn) (version uint16, features, pid, pts uint32, err error) {
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.SetReadDeadline(time.Now())
 	})
@@ -271,15 +271,22 @@ func Exec(ctx context.Context, vh *vsock.Host, opts ExecOptions) (ExecResult, er
 	if opts.File == "" {
 		return ExecResult{}, errors.New("kwtty: Exec requires a command file")
 	}
+	conn, err := Dial(ctx, vh, opts.Port)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return ExecConn(ctx, conn, opts, nil, nil, nil)
+}
+
+// ExecConn runs a PIPES command on an already connected kwtty stream.
+// A nil stream uses the buffered Exec API. A streaming caller owns stdin
+// and must unblock a pending read if the process exits before EOF.
+func ExecConn(ctx context.Context, conn net.Conn, opts ExecOptions, in io.Reader, out, errOut io.Writer) (ExecResult, error) {
 	maxBuf := opts.MaxBuffer
 	if maxBuf <= 0 {
 		maxBuf = 64 << 20
 	}
 
-	conn, err := dialRetry(ctx, vh, opts.Port)
-	if err != nil {
-		return ExecResult{}, err
-	}
 	defer conn.Close()
 
 	openPayload, err := encodeOpenPayload(0, 0, "", opts.Env, opts.File, opts.Args, opts.Cwd, opts.User, true, 0)
@@ -305,22 +312,26 @@ func Exec(ctx context.Context, vh *vsock.Host, opts ExecOptions) (ExecResult, er
 	}
 
 	stdinDone := make(chan struct{})
+	if in == nil {
+		in = bytes.NewReader(opts.Stdin)
+		defer func() {
+			_ = conn.Close()
+			<-stdinDone
+		}()
+	}
 	go func() {
 		defer close(stdinDone)
-		for off := 0; off < len(opts.Stdin); off += MaxWrite {
-			end := off + MaxWrite
-			if end > len(opts.Stdin) {
-				end = len(opts.Stdin)
+		buf := make([]byte, MaxWrite)
+		for {
+			n, err := in.Read(buf)
+			if n > 0 && sendFrame(FrameData, 0, buf[:n]) != nil {
+				return
 			}
-			if err := sendFrame(FrameData, 0, opts.Stdin[off:end]); err != nil {
+			if err != nil {
+				_ = sendFrame(FrameEOF, 0, nil)
 				return
 			}
 		}
-		_ = sendFrame(FrameEOF, 0, nil)
-	}()
-	defer func() {
-		_ = conn.Close()
-		<-stdinDone
 	}()
 
 	// On context cancellation, send SIGKILL and unblock reads.
@@ -340,18 +351,21 @@ func Exec(ctx context.Context, vh *vsock.Host, opts ExecOptions) (ExecResult, er
 			return ExecResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, fmt.Errorf("kwtty: read frame: %w", err)
 		}
 		switch fr.typ {
-		case FrameData:
-			if stdout.Len()+len(fr.payload) > maxBuf {
-				_ = sendFrame(FrameSignal, FlagCritical, []byte("KILL"))
-				return ExecResult{}, errors.New("kwtty: stdout exceeded maxBuffer")
+		case FrameData, FrameStderr:
+			dst, buf, name := out, &stdout, "stdout"
+			if fr.typ == FrameStderr {
+				dst, buf, name = errOut, &stderr, "stderr"
 			}
-			stdout.Write(fr.payload)
-		case FrameStderr:
-			if stderr.Len()+len(fr.payload) > maxBuf {
-				_ = sendFrame(FrameSignal, FlagCritical, []byte("KILL"))
-				return ExecResult{}, errors.New("kwtty: stderr exceeded maxBuffer")
+			if dst == nil {
+				if buf.Len()+len(fr.payload) > maxBuf {
+					_ = sendFrame(FrameSignal, FlagCritical, []byte("KILL"))
+					return ExecResult{}, fmt.Errorf("kwtty: %s exceeded maxBuffer", name)
+				}
+				dst = buf
 			}
-			stderr.Write(fr.payload)
+			if _, err := dst.Write(fr.payload); err != nil {
+				return ExecResult{}, err
+			}
 		case FrameExit:
 			if len(fr.payload) < 3 {
 				return ExecResult{}, fmt.Errorf("kwtty: short EXIT frame (%d bytes)", len(fr.payload))
@@ -383,7 +397,7 @@ func Exec(ctx context.Context, vh *vsock.Host, opts ExecOptions) (ExecResult, er
 
 // Session represents a live interactive PTY session over kwtty.
 type Session struct {
-	conn    *vsock.Conn
+	conn    net.Conn
 	PID     uint32
 	PTS     uint32
 	writeMu sync.Mutex
@@ -400,6 +414,16 @@ type Session struct {
 
 // OpenPTY starts an interactive PTY session (login shell if opts.File is empty).
 func OpenPTY(ctx context.Context, vh *vsock.Host, opts PTYOptions) (*Session, error) {
+	conn, err := Dial(ctx, vh, opts.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	return OpenPTYConn(ctx, conn, opts)
+}
+
+// OpenPTYConn starts a PTY session on an already connected kwtty stream.
+func OpenPTYConn(ctx context.Context, conn net.Conn, opts PTYOptions) (*Session, error) {
 	rows := opts.Rows
 	cols := opts.Cols
 	if rows == 0 {
@@ -411,11 +435,6 @@ func OpenPTY(ctx context.Context, vh *vsock.Host, opts PTYOptions) (*Session, er
 	termName := opts.Term
 	if termName == "" {
 		termName = DefaultTerm
-	}
-
-	conn, err := dialRetry(ctx, vh, opts.Port)
-	if err != nil {
-		return nil, err
 	}
 
 	openPayload, err := encodeOpenPayload(rows, cols, termName, opts.Env, opts.File, opts.Args, opts.Cwd, opts.User, false, 0)
@@ -569,7 +588,7 @@ func ConnectGuest(ctx context.Context, vh *vsock.Host, tcpPort uint16) (net.Conn
 	if tcpPort == 0 {
 		return nil, errors.New("kwtty: invalid TCP port 0")
 	}
-	conn, err := dialRetry(ctx, vh, DefaultPort)
+	conn, err := Dial(ctx, vh, DefaultPort)
 	if err != nil {
 		return nil, err
 	}

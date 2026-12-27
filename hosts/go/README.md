@@ -4,7 +4,7 @@ Go Native Host SDK and standalone CLI (`unkernel.exe` / `unkernel`) for Windows
 x86_64, Linux x86_64 and AArch64, and macOS AArch64. On Windows it loads `libunkernel.dll` via zero-`cgo`
 Win32 `syscall.LazyDLL`; on Linux and macOS it loads `libunkernel.so` or `libunkernel.dylib` via
 `dlopen`/`dlsym` (`cgo` trampoline for SMP-safe cross-thread callbacks). It
-boots the external native Linux 7.3 kernel (plus `base.cpio` for Hybrid) with a pure-Go device stack and no Node.js, V8, or libuv
+boots the external native Linux 7.3 kernel (plus `base.cpio` for initramfs boot) with a pure-Go device stack and no Node.js, V8, or libuv
 dependency:
 
 - **Runtime & FFI** (`internal/abi/`, `internal/runtime/`): static process-level
@@ -187,14 +187,17 @@ with `./native/build/unkernel` (and use Unix paths for `--mount`).
 
 ### Interactive terminal
 
-With no command, the CLI opens a login shell over `kwtty`. When the shell
+With no command on an initramfs boot, the CLI opens a login shell over `kwtty`. When the shell
 exits (including `exit 7` or Ctrl-D), the CLI opens a fresh login shell in
 the same VM. Mounts and running services stay up. With `--console`, the CLI
 connects the keyboard and screen directly to `hvc0` and guest init handles
 shell restarts. Both modes forward Ctrl-C to the guest and track terminal size.
 
 Use `poweroff` for a clean shutdown or Ctrl-] to stop the VM immediately.
-An explicit program or `--exec` runs once and returns its exit status.
+A bare initramfs program or `--exec` runs once and returns its exit status.
+With either root, `--init PROGRAM` or `-- PROGRAM [ARGS...]` launches the
+program as PID 1. An interactive invocation with an exported root defaults to
+`/bin/sh` as PID 1.
 The SDK's `VM.Interactive` still opens a single session.
 
 Run the [terminal checks](../../native/tests/check-terminal.py) from the repo
@@ -204,7 +207,10 @@ Windows ConPTY (Python package `pywinpty`) and both kernel images.
 ### Direct host networking and files
 
 The native runtime library includes both syscall implementations. The CLI
-registers only the groups selected below. Both use vsock for guest setup.
+registers only the groups selected below. The guest applies
+these settings before starting services. Only 9P mounts need vsock for
+file access. For initramfs boot an explicit `/run` must be writable because
+the initramfs stores boot state there and moves it to the final root.
 
 ```sh
 unkernel --syscall-netns=hostnet --syscall-mount ./src:/work --syscall-mount ./doc:/refs:ro
@@ -241,13 +247,21 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--data` | `""` | Persistent read-write ext4 data disk image (created if missing) |
 | `--data-template` | auto | Optional `kwsparse.gz` template for initializing a new `--data` disk |
 | `--disk` | — | Attach extra block image `FILE` or `FILE:ro` (repeatable) |
+| `--host-net=init\|netns:NAME` | — | Enable host TCP/UDP in the initial namespace or publish a named namespace |
+| `--init-exit=panic\|poweroff` | By mode | Choose what happens when PID 1 exits. System init from an initramfs defaults to panic. Other modes default to poweroff. |
+| `--pid1-mode` | By command | Choose `direct` for a program, `idle` for a launcher awaiting commands or `system` for the root's init. Without a command the SDK selects `system` with an initramfs and `idle` with an exported root. |
+| `--init` | — | Program for direct PID 1 |
+| `--stdio` | `console` | Direct PID 1 streams. Both `pipes` (separate outputs) and `pty` (merged outputs) require vsock and work without the tty daemon. |
+| `--workdir` | `/` | Initial working directory for direct PID 1 |
 | `--syscall-netns=NAME` | — | Publish host TCP/UDP under `/run/netns/NAME` |
-| `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:MODE]` via kwfilefs (repeatable). Use `rw` (default), `ro` or `r` for emulation. On Linux with the native proxy, `rx` (read-only) and `x` or `rwx` (writable) enable native execution from trusted exports. |
+| `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:MODE]` via kwfilefs (repeatable). An export at `/` skips the initrd and distro disk. Use an AArch64 root for Hybrid or a host-architecture root for Native-Only. Use `rw` (default), `ro` or `r` for emulation. On Linux with the native proxy, `rx` (read-only) and `x` or `rwx` (writable) enable native execution from trusted exports. |
+| `--hostname` | Guest default | Set the guest hostname |
+| `--env`, `-e` | — | Supply a KEY=VALUE default for commands and direct PID 1 (repeatable) |
 | `--mount` | — | Mount host directory via 9P: `HOST_DIR:/guest/path[:ro]` (repeatable) |
 | `--cpus` | `1` | Guest vCPU count (`> 1` auto-selects the SMP image for the chosen mode) |
 | `--memory` | `512` | Guest RAM in MiB (max `4096`) |
 | `--cmdline` | `DefaultCmdline` | Override Linux kernel command line |
-| `--user` | `""` | Guest user for PTY / `--exec` sessions |
+| `--user` | `""` | Guest user for direct PID 1, PTY and `--exec` sessions |
 | `--exec` | `""` | Run a command via `kwtty` (`sh -c ...`), print output, shut down, and exit |
 | `--console` | `false` | Attach keyboard, output and window size directly to the `hvc0` console |
 | `--boot-log` | `false` | Stream complete `hvc0` log lines to `stderr` until interactive PTY/exec starts |

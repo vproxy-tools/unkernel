@@ -264,19 +264,6 @@ func DefaultHostOps(vmID uintptr) HostOps {
 	}
 }
 
-// CreateParams holds Go-friendly parameters for uk_create.
-type CreateParams struct {
-	Syscalls    Syscalls
-	NrCPUs      uint32
-	MemoryBytes uint64
-	KernelPath  string
-	InitrdPath  string
-	InitrdBytes []byte
-	Cmdline     string
-	Ops         HostOps
-	Flags       uint32
-}
-
 // Create calls uk_create and returns the opaque uk_vm_t handle.
 func (l *Library) Create(p CreateParams) (uintptr, error) {
 	if p.KernelPath == "" {
@@ -299,6 +286,13 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 		defer C.free(buf)
 		cInitrdBytes = (*C.uint8_t)(buf)
 		cInitrdLen = C.uint64_t(len(p.InitrdBytes))
+	}
+
+	var bootSpec *C.uint8_t
+	if len(p.BootSpec) != 0 {
+		data := C.CBytes(p.BootSpec)
+		defer C.free(data)
+		bootSpec = (*C.uint8_t)(data)
 	}
 
 	var cCmdline *C.char
@@ -349,6 +343,7 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 		cInitrdPath,
 		cInitrdBytes,
 		cInitrdLen,
+		bootSpec, C.uint64_t(len(p.BootSpec)),
 		cCmdline,
 		C.uintptr_t(p.Ops.UserData),
 		C.uint32_t(p.Flags),

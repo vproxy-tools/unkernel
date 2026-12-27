@@ -211,6 +211,9 @@ function macroName(devKey, opName) {
 	return `UK_OP_${devKey.toUpperCase()}_${opName.replace(/^wasm_driver_/, "").toUpperCase()}`;
 }
 
+// Native boot notifications share the device callback, without a wasm import.
+const BOOT_DEVICE = 13;
+
 function genIdsHeader() {
 	const lines = [
 		"/* SPDX-License-Identifier: GPL-2.0-or-later */",
@@ -222,7 +225,7 @@ function genIdsHeader() {
 	for (const d of DEVICES) {
 		lines.push(`#define UK_DEV_${d.key.toUpperCase().padEnd(8)} ${d.id}U`);
 	}
-	lines.push("");
+	lines.push(`#define UK_DEV_BOOT     ${BOOT_DEVICE}U`, "");
 	for (const d of DEVICES) {
 		lines.push(`/* ${d.key} (${d.ops.length} ops) */`);
 		for (const o of d.ops) {
@@ -382,7 +385,7 @@ function genGoDeviceABI() {
 	for (const d of DEVICES) {
 		lines.push(`\tDev${goCamel(d.key).padEnd(8)} uint32 = ${d.id}`);
 	}
-	lines.push(")", "");
+	lines.push(`\tDevBoot     uint32 = ${BOOT_DEVICE}`, ")", "");
 
 	for (const d of DEVICES) {
 		lines.push(`// ${d.key} (${d.ops.length} ops)`);
@@ -416,8 +419,8 @@ function genGoDeviceABI() {
 		"\t_ uint = 72 - uint(unsafe.Offsetof(HostOps{}.DeviceCall))",
 		"\t_ uint = uint(unsafe.Offsetof(HostOps{}.DeviceCall)) - 72",
 		"",
-		"\t_ uint = 72 - uint(unsafe.Sizeof(Config{}))",
-		"\t_ uint = uint(unsafe.Sizeof(Config{})) - 72",
+		"\t_ uint = 88 - uint(unsafe.Sizeof(Config{}))",
+		"\t_ uint = uint(unsafe.Sizeof(Config{})) - 88",
 		"\t_ uint = 56 - uint(unsafe.Offsetof(Config{}.Ops))",
 		"\t_ uint = uint(unsafe.Offsetof(Config{}.Ops)) - 56",
 		"\t_ uint = 64 - uint(unsafe.Offsetof(Config{}.Flags))",

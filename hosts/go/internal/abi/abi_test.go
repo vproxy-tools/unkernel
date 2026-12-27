@@ -36,8 +36,8 @@ func TestABILayout(t *testing.T) {
 		t.Fatalf("offsetof(HostOps.DeviceCall) = %d, want 72", got)
 	}
 
-	if got := unsafe.Sizeof(Config{}); got != 72 {
-		t.Fatalf("sizeof(Config) = %d, want 72", got)
+	if got := unsafe.Sizeof(Config{}); got != 88 {
+		t.Fatalf("sizeof(Config) = %d, want 88", got)
 	}
 	if got := unsafe.Offsetof(Config{}.Ops); got != 56 {
 		t.Fatalf("offsetof(Config.Ops) = %d, want 56", got)

@@ -4,7 +4,9 @@
 #include "internal.h"
 #include "uk_native.h"
 #include "uk_pid1_bin.h"
+#ifndef UK_SHARED_KWBOX
 #include "uk_kwbox_bin.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1608,11 +1610,13 @@ static int open_session(uk_vm_t *vm)
         return -error;
     }
 
-    struct ukn_pid1_image kw = {
-        .addr = (uintptr_t)uk_kwbox_elf,
-        .len = (uint32_t)uk_kwbox_elf_len,
-        .reserved = 0,
-    };
+    struct ukn_pid1_image kw = {0};
+#ifdef UK_SHARED_KWBOX
+    kw.addr = (uintptr_t)vm_shared_kwbox(&kw.len);
+#else
+    kw.addr = (uintptr_t)uk_kwbox_elf;
+    kw.len = (uint32_t)uk_kwbox_elf_len;
+#endif
     if (ioctl(fd, UKN_SET_KWBOX_IMAGE, &kw) < 0) {
         error = errno;
         close(fd);

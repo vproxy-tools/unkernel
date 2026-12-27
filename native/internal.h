@@ -17,7 +17,7 @@
 
 UK_STATIC_ASSERT(sizeof(uk_exit_t) == 16, "uk_exit_t must be 16 bytes");
 UK_STATIC_ASSERT(sizeof(uk_host_ops_t) == 80, "uk_host_ops_t must be 80 bytes");
-UK_STATIC_ASSERT(sizeof(uk_config_t) == 72, "uk_config_t must be 72 bytes");
+UK_STATIC_ASSERT(sizeof(uk_config_t) == 88, "uk_config_t must be 88 bytes");
 
 /* Platform lock and atomic primitives */
 #ifdef _WIN32
@@ -273,6 +273,9 @@ struct uk_vm {
 /* Runtime ownership and syscall dispatch. */
 #ifdef __linux__
 int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req);
+#ifdef UK_SHARED_KWBOX
+const uint8_t *vm_shared_kwbox(uint32_t *len);
+#endif
 int vm_native_mount(uk_vm_t *vm);
 int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only);
 int vm_native_exec_fd(uk_vm_t *vm, uint64_t token);
@@ -287,8 +290,9 @@ void vm_release(uk_vm_t *vm);
 int vm_begin_notify(uk_vm_t *vm);
 void vm_end_notify(uk_vm_t *vm);
 void vm_close_notifications(uk_vm_t *vm);
-int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_boot_info *boot,
-                       char *err, uint64_t cap);
+int vm_prepare_syscalls(uk_vm_t *vm, uk_config_t *cfg, const uk_syscall_table_t *table,
+                        char *err, uint64_t cap);
+int vm_attach_syscalls(uk_vm_t *vm, struct uk_boot_info *boot, char *err, uint64_t cap);
 void vm_stop_syscalls(uk_vm_t *vm);
 void vm_detach_syscalls(uk_vm_t *vm);
 void vm_free_syscalls(uk_vm_t *vm);

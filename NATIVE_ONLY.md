@@ -17,20 +17,9 @@
 
 ### 1.1 现有混合模式（Hybrid Mode）的局限
 
-在当前实现中，即使开启了 `--syscall-mount HOST_DIR:/work:x`，Unkernel 仍采用“EMU + Native 混合模式”，存在以下结构性约束：
+Hybrid 可以使用 AArch64 的 `base.cpio` 和可选的发行版镜像，也可以用 `--syscall-mount ./alpine-arm64:/:ro` 直接启动 AArch64 根目录。仅为工作目录指定 `--syscall-mount HOST_DIR:/work:x` 时，基础程序仍由 kwemu 执行，工作目录中的目标 ELF 原生执行。模拟程序与原生程序使用不同的用户 ABI，需要保持共享 VFS 标志和描述符的语义一致。
 
-1. **强依赖 `kwemu` 与 AArch64 `base.cpio`**：
-   - Guest 启动必须加载 `base.cpio`（内置静态 AArch64 `busybox`、`/init`、`/usr/bin/kwbox` 与 `/usr/lib/kw/*` 脚本）及专用 AArch64 `erofs`/`ext4` distro 镜像。
-   - 早期启动、网络初始化（`udhcpc`）、挂载安装（`kwbox 9p` / `kwbox syscall-mount` / `kwbox syscall-netns`）、控制面守护进程（`kwbox tty serve`）以及默认登录 shell 全部运行在 `kwemu` 模拟器中。
-2. **无法直接引导宿主机同架构的标准 RootFS 目录**：
-   - `hosts/go/unkernel.go` 当前禁止 `--syscall-mount` 将目录挂载到 `/`。
-   - x86-64 宿主机无法直接以现有 `erofs` 方式引导 x86-64 RootFS（`kwemu` 只模拟 AArch64）。
-3. **跨发行版动态链接隔离不完整**：
-   - 当前 `native/module/runtime_files.h` 与 `arch/wasm/kernel/native_user.c` 将 `PT_INTERP` 与系统动态库（`/lib/*`、`/etc/ld.so.cache`）重定向到 **Host 宿主机的 `/lib`**。在 Ubuntu 宿主机上直接运行 Alpine（musl）或不同 glibc 版本的 Debian/Fedora RootFS 会因缺少 `/lib/ld-musl-*.so.1` 或 glibc 符号版本冲突而失败。
-4. **启动后依赖二次 `kwtty Exec` 挂载与管理**：
-   - Go SDK 启动 VM 后，需等待 Guest 跑完 `/init` 并拉起 EMU `kwbox tty serve`，再逐条执行 `/usr/bin/kwbox syscall-mount`、`umount`、`poweroff` 等，既增加启动延迟又要求镜像里包含相应工具。
-5. **x86-64 宿主机上的跨架构系统调用适配开销**：
-   - 模拟程序与原生程序使用不同的用户 ABI，处理共享的 VFS 标志和跨模式描述符时需保持语义一致。
+将可执行的同架构根目录挂载到 `/` 会选择 Native-Only，直接运行嵌入式 kwbox，动态加载器从隔离的根目录解析。两种模式共用启动配置。初始挂载、主机名和命名网络在 Guest 启动期间应用。运行时控制命令由 kwtty 提供。
 
 ### 1.2 Native-Only 模式的核心目标与设计边界
 
@@ -101,14 +90,14 @@ Host Linux (x86-64 / AArch64)
 
 | 维度 | Hybrid 模式（现有） | Native-Only 模式（本设计） |
 | --- | --- | --- |
-| 用户态是否跑在 `kwemu` | 是（`/init`、`kwbox`、默认 shell） | **否（零 `kwemu`）** |
-| `base.cpio` / initramfs | 必需（static busybox + `/init` + `kwbox`） | **不需要**（`initrd_size == 0`） |
-| RootFS 引入方式 | 专用 AArch64 `erofs`/`ext4` 盘 + overlay | **`--syscall-mount HOST_DIR:/[:rx\|x]`** |
-| RootFS 侵入度 | 需叠加 `/kw/layer` | **完全零侵入**（`kwbox` 内嵌于 `libunkernel.so` 只读 `shmem` 释放） |
-| 早期初始化与挂载 | EMU `/init` + shell 脚本 + 启动后 `kwtty Exec` | **内嵌静态 Native `kwbox init`**（毫秒级纯 C syscall，随后 `execve` 到 PID 1） |
+| 用户态是否跑在 `kwemu` | 是（`kwbox`、默认 shell） | **否（零 `kwemu`）** |
+| `base.cpio` / initramfs | 使用发行版镜像时需要，导出根目录时不需要 | **不需要**（`initrd_size == 0`） |
+| RootFS 引入方式 | AArch64 盘 + overlay 或 `kwfilefs` 根目录 | **`--syscall-mount HOST_DIR:/[:rx\|x]`** |
+| RootFS 侵入度 | 磁盘启动使用 overlay，导出根目录时内嵌 `kwbox` | **完全零侵入**（`kwbox` 内嵌于 `libunkernel.so` 只读 `shmem` 释放） |
+| 早期初始化与挂载 | `/init` 选择磁盘根，导出根目录直接运行内嵌 AArch64 `kwbox init` | **内嵌静态 Native `kwbox init`**（毫秒级纯 C syscall，随后 `execve` 到 PID 1） |
 | `Exec` / PTY / `CONNECT` | EMU 版 `kwbox tty serve` | **同镜像 `fork` 出的 Native `kwbox tty serve`**（零内核控制面代码膨胀） |
-| `PT_INTERP` 与 `.so` | Host 宿主机 `/lib` | **100% 来自 `/` RootFS**（支持任意同架构发行版与 `scratch` 镜像） |
-| PID 1 退出行为 | 触发 Linux `Attempted to kill init!` panic | **优雅收尾并通过 `UK_YIELD_HALT` 透传退出码** |
+| `PT_INTERP` 与 `.so` | 模拟程序使用 Guest 根目录，原生程序使用 Host `/lib` | **100% 来自 `/` RootFS**（支持任意同架构发行版与 `scratch` 镜像） |
+| PID 1 退出行为 | 仅 initramfs 的 `system` 默认 panic，其余默认关机 | 默认关机并透传退出码，可用 `--init-exit=panic` 覆盖 |
 
 ---
 
@@ -118,13 +107,10 @@ Host Linux (x86-64 / AArch64)
 
 **交付产物不引入任何 Docker 依赖或镜像拉取命令**，直接扩展现有 `--syscall-mount` 语义：
 
-1. 放宽 [hosts/go/unkernel.go](hosts/go/unkernel.go) 中 `normalizeGuestMountPath()` 对 `"/"` 的限制：
-   - 当 `--syscall-mount` 目标路径为 `/` 时，必须带 Native 执行权限（`x` / `rwx` / `rx`）；若仅传 `rw` 或 `ro`，在 Native-Only 模式下直接报错退出。
-   - 根导出固定分配为 **export ID `1`**，其余子路径挂载（如 `--syscall-mount ./data:/work:x`）从 ID `2` 起顺延，不再与 `/` 报“父子路径冲突”（仅校验非根导出之间不重叠）。
-2. 当检测到目标为 `/` 的 `--syscall-mount`（或显式 `--native-only`）时，自动进入 Native-Only 模式：
-   - 不查找/不加载 `base.cpio`（`InitrdPath = ""`）；
-   - 不挂载默认 `alpine.erofs` distro 盘（`Distro = "none"`）；
-   - 会话初始化时将 export ID `1` 的目录路径经 `UKN_SET_ROOTFS` 注册给 `unkernel.ko`。
+根导出固定分配 ID `1`。两种模式都会跳过 `base.cpio` 和默认发行版盘，直接从 `kwfilefs` 启动。根目录的权限决定执行模式。
+
+- `--syscall-mount ./alpine-arm64:/:ro` 或 `:rw` 选择 Hybrid。运行库携带静态 AArch64 `kwbox`，内核通过内存文件启动它。根目录无需安装 `/init` 或 `kwbox`，额外的 `:x` 子挂载仍可运行原生程序。
+- `--syscall-mount ./rootfs:/:rx` 或 `:x` 选择 Native-Only。运行库经 `UKN_SET_ROOTFS` 注册原生程序的解释器根目录。显式 `--native-only` 要求根目录带原生执行权限。
 
 > **关于测试 RootFS 的准备（仅测试脚本使用，不写入交付产物）**：
 > 在 WSL2 / OrbStack 的自动化测试脚本中，可通过外部 Docker 命令拉取与宿主机同架构的公开镜像并释放为普通目录，传给 `--syscall-mount <dir>:/:x`：
@@ -142,7 +128,7 @@ Host Linux (x86-64 / AArch64)
 
 | 挂载形式 | 适用场景 | 隔离机制 |
 | --- | --- | --- |
-| `--syscall-mount ./rootfs:/:rx` | 只读共享 RootFS、多实例并发、无状态服务 | 多实例共享同一只读 Host 目录；`/tmp`、`/run`、`/dev/shm` 为每实例独立 `tmpfs`（或独立 scratch 目录）；内嵌 `kwbox` 走内存 `shmem`，绝不写入 RootFS |
+| `--syscall-mount ./rootfs:/:rx` | 只读共享 RootFS、多实例并发、无状态服务 | 多实例共享同一只读 Host 目录；`/tmp`、`/run`、`/dev/shm` 默认使用每实例独立的 Host `tmpfs`；内嵌 `kwbox` 走内存 `shmem`，绝不写入 RootFS |
 | `--syscall-mount ./rootfs:/:x` | 可写开发环境、`apk`/`apt` 安装验证 | 直接读写目标目录；测试中可用 `cp --reflink=auto -a` 或临时目录克隆副本保持原目录洁净 |
 | Guest `overlayfs`（远期可选） | `lower=kwfilefs:rx, upper=tmpfs/ext4` | 依赖第 3.3 节阶段 2 的 dentry-backed `kwfilefs` 与第 3.4 节 `UKN_STAGE_MEMFD` 兜底 |
 
@@ -200,12 +186,14 @@ Host Linux (x86-64 / AArch64)
 
 ---
 
-### 3.4 非 `kwfilefs` 文件（`/tmp`、`memfd`、`overlayfs upper`）的 Native 执行兜底
+### 3.4 Host tmpfs 和非 kwfilefs 文件的 Native 执行
 
 `go run`、`cc`、`pip` 等工具常在 `/tmp` 生成 ELF 并立即 `execve`，或通过 `memfd_create()` + `fexecve()` 执行。为确保**任何情况下绝不回退 `kwemu`**：
 
-1. **可选的 `--tmpfs-exec=scratch`**：`/tmp` 可挂载为每 VM 独立的 Host scratch 目录导出（`kwfilefs :x`，VM 退出自动清理），零拷贝直接具备 Host FD。
-2. **通用内核兜底（Native Shmem Staging，`UKN_STAGE_MEMFD`）**：当 Native-Only 模式下 `search_binary_handler()` 遇到非 `kwfilefs` 文件系统（Guest `tmpfs`、`memfd`、`ext4`、`9p`）上的合法本机架构 ELF64 时，Guest 内核将镜像字节（默认上限 64 MiB）经 `UKN_STAGE_MEMFD` 传给 `unkernel.ko`，由后者复用 `shmem_file_setup("uk-memexec", ...)` + `dentry_open(O_RDONLY)` + `ukn_check_image()` 构造只读匿名 Host 文件后原生执行。
+1. **`--tmpfs-backend=auto`** 在 Native-Only 下选择 Host，在 Hybrid 下选择 Guest。两种模式都可以显式选择 `host` 或 `guest`。选择 Host 时，Go Host 通过 `UKN_TMPFS` 获取每实例私有的 Host tmpfs 目录 FD。挂载设置 `nodev,nosuid`，容量上限与实例配置的 RAM 大小相同。默认的 `/tmp`、`/dev/shm`（1777）、`/run`（0755）和显式 tmpfs 各用独立子目录，共用这一配额。目录通过 kwfilefs 导出，使用 Guest UID、GID 与权限。Native-Only 直接执行 Host FD。用户显式挂载优先。宿主进程异常退出时，最后一个引用释放后挂载自动销毁。嵌套实例没有挂载接口时，在父实例可执行的 tmpfs 中建立私有目录，共用父实例配额。
+2. 两个 CLI 都支持 `--mount type=tmpfs,target=/work,backend=host`。未指定 `backend` 时继承全局设置。SDK 使用 `Config.TmpfsBackend` 和 `MountConfig{Tmpfs: true, TmpfsBackend: "guest"}`。要使用已有目录，可指定 `--syscall-mount /path/to/dir:/tmp:x`。兼容参数 `--tmpfs-exec=host|shmem` 分别对应 `host` 和 `guest`。
+3. `--tmpfs-exec=auto|native|emu|noexec` 单独选择执行方式。`--mount type=tmpfs,target=/work,backend=guest,exec=native` 可以逐个覆盖，SDK 通过 `TmpfsExec` 设置。`noexec` 同时禁止直接执行脚本，Native-Only 拒绝 `emu`。Host tmpfs 使用已校验的文件描述符，Guest tmpfs 需要原生执行时使用暂存。自动策略在 x86-64 上按 ELF 架构选择加载器，在 ARM64 上保留调用进程的执行模式。显式选择的加载器失败后直接返回错误。Hybrid 的普通宿主目录仍由 `:x` 决定是否启用原生加载器。跨模式切换仍要求单线程组长独占文件描述符表。
+4. **通用内核兜底（Native Shmem Staging，`UKN_STAGE_MEMFD`）**：当 Native-Only 模式下 `search_binary_handler()` 遇到非 `kwfilefs` 文件系统（Guest `tmpfs`、`memfd`、`ext4`、`9p`）上的合法本机架构 ELF64 时，Guest 内核将镜像字节（默认上限 64 MiB）经 `UKN_STAGE_MEMFD` 传给 `unkernel.ko`，由后者复用 `shmem_file_setup("uk-memexec", ...)` + `dentry_open(O_RDONLY)` + `ukn_check_image()` 构造只读匿名 Host 文件后原生执行。
 
 ---
 
@@ -227,13 +215,16 @@ Host Linux (x86-64 / AArch64)
    - **安全红利**：进程及其全部 `fork`/`clone` 后代永久保持 `fs->root = session->rootfs_path`，叠加 ftrace 拦截、降权 `nobody` 与 `no_new_privs` 形成纵深防御。
 3. **`replace_image()` 消除 Host `/proc/thread-self/fd/%d` 依赖**：
    - Hybrid 和 Native-Only 都先固定已校验的可执行文件，再调用 `execveat(fd, "", argv, envp, AT_EMPTY_PATH)`。Host 无需挂载 `/proc` 来重新打开该文件。
-4. **放宽 `ukn_validate_elf()` 的 `PT_INTERP` 校验**：
-   - Native-Only 模式下取消硬编码 3 条路径的白名单，改为：Guest 在 `uk_native_exec()` 中验证 `PT_INTERP` 通过 Guest VFS 解析为 RootFS 内合法本机架构 ELF64，Host 在 `ukn_check_image()` 中验证路径语法合法且在 `rootfs_path` 下解析为常规可执行 ELF64。
+4. **根据隔离根目录校验 `PT_INTERP`**
+
+   Host 成功注册会话根目录后才设置 `UK_BOOT_FLAG_NATIVE_ROOTFS`。Guest 和 Host 共用 `ukn_validate_elf_ex()`。有隔离根目录时，解释器路径必须是合法的绝对路径，Host 的 ELF 加载器在该根目录下解析它。没有隔离根目录时，只允许本机架构白名单中的解释器。
 
 ### 4.3 解决共享库（`.so`）：禁用宿主机 `/lib` 透传 + `kwfilefs` 只读 `mmap` 零缺页直通
 
-1. **彻底禁用 Host `/lib` 重定向**：
-   - 在 `UK_BOOT_FLAG_NATIVE_ONLY` 下，Guest `native_open()` 跳过 `ukn_runtime_path()` 分支，Host `open_library()` 直接返回 `-EACCES`，所有 `.so` 与 `/etc/ld.so.cache` 100% 走 Guest VFS（RootFS）。
+1. **按根目录选择运行库**
+
+   有隔离根目录时，Guest 从自己的 VFS 打开共享库和 `/etc/ld.so.cache`，Host 模块拒绝打开宿主运行库。没有隔离根目录时保留宿主运行库白名单。两种情况都允许读取本进程的 `/proc/self/smaps`。
+
 2. **`kwfilefs` 只读 `MAP_PRIVATE` 零缺页直通（Direct Host Backing）**：
    - 当 `native_mmap()` 收到针对 `kwfilefs` 常规文件的 `MAP_PRIVATE` 请求（满足 `noexec` 策略）时，Guest 返回 `UKN_MMAP_HOST_BACKED` 与对应 `kwfile` token；
    - Host 通过与 `vm_native_exec_fd()` / `resolve_exec_file()` 同源的只读验证路径取得真实 Host 只读 `struct file *`，直接传入 Host `vm_mmap(..., MAP_PRIVATE)`：
@@ -284,7 +275,7 @@ Native kwbox init (运行于 Host CPU，Host Level-1 PID 1 == Guest PID 1)
   ├─ 1. 读取 uk_boot_spec（经 O_CLOEXEC FD 3 或 /proc/kw-boot）
   ├─ 2. 基础伪文件系统挂载：
   │      /proc (proc), /sys (sysfs), /sys/fs/cgroup (cgroup2),
-  │      /dev/pts (devpts), /dev/shm (tmpfs), /run (tmpfs), /tmp (scratch 或 tmpfs),
+  │      /dev/pts (devpts), /dev/shm、/run、/tmp（默认 Host tmpfs）,
   │      建 /dev/{fd,stdin,stdout,stderr} 符号链接与 /run/lock
   ├─ 3. 主机名与 sysctl：
   │      sethostname() + 写 /proc/sys/net/ipv4/ping_group_range
@@ -297,7 +288,7 @@ Native kwbox init (运行于 Host CPU，Host Level-1 PID 1 == Guest PID 1)
   │      • 若有 eth0：Go NAT 模式按 uk_boot_spec 静态配置 IP/掩码/网关（0 ms，零 DHCP 往返）；
   │        WebTransport/L2 模式执行内建极简 C DHCPv4 客户端
   │      • DNS 写入 /run/kw-resolv.conf 并单文件 bind-mount 至 /etc/resolv.conf（保护只读 RootFS）
-  │      • 若配置 --host-net / --syscall-netns：调用内建 kwnetns（支持 init_net 或 /run/netns/NAME）
+  │      • 主网络由内核按 host_net=init 显式启用，命名网络由 kwnetns 创建
   ├─ 6. 按需 fork() 后台 Native 守护进程（同镜像内存 fork，无需磁盘文件！）：
   │      • Native kwbox tty serve (AF_VSOCK:1022)：提供 vm.Exec / OpenPTY / ConnectGuest / DETACH，
   │        并内建处理动态 mount / umount2 / shutdown(SIGTERM PID 1 -> reboot)，
@@ -318,7 +309,7 @@ Native kwbox init (运行于 Host CPU，Host Level-1 PID 1 == Guest PID 1)
 | --- | --- | --- | --- |
 | 1 | `kwbox init`（新增） | **内嵌静态 Native，核心入口** | 取代原 `/init`、`/usr/lib/kw/{rc,net,shutdown}` 与 Go SDK `setupSyscalls()`，完成后原地 `execve` 到目标 PID 1 |
 | 2 | `kwbox tty` (`serve`) | **内嵌静态 Native，由 `kwbox init` 内存 `fork` 拉起** | 100% 兼容 Go/JS SDK `kwtty` v1 协议；新增内建控制动作处理运行期 `mount`/`umount2`/`shutdown`，不再依赖镜像内存在 `sh`/`umount`/`poweroff`；其派生的 `Exec`/PTY 进程自动进入同一 Level-1 PIDNS（`docker exec` 语义） |
-| 3 | `kwbox syscall-mount` / `9p` / `syscall-netns` / `growfs` | **编译在同一个内嵌 Native `kwbox` 中** | 启动期由 `kwbox init` 直接函数调用（零 `fork`），运行期由 `kwbox tty serve` 直接函数调用 |
+| 3 | `kwbox syscall-mount` / `9p` / `syscall-netns` / `growfs` | **编译在同一个内嵌 Native `kwbox` 中** | 启动期通过共享的 `kw_configure()` 安装挂载和命名网络，运行期由 `kwbox tty serve` 直接函数调用 |
 | 4 | `kwbox hotplug` | **编译在同一个内嵌 Native `kwbox` 中（按需拉起）** | 仅在附带热插拔设备时启用；常规容器不常驻 |
 | 5 | `kwbox cmd` | **按需可选** | 常规容器默认不启用 |
 | 6 | `kwbox vsock` / `shm` | **不内嵌（测试程序直调 syscall）** | 独立测试小工具，不占用常驻体积 |
@@ -371,39 +362,45 @@ unkernel --native-only --syscall-mount ./rootfs:/:rx --pid1-mode idle --exec 'id
 | 参数 | 类型 / 默认值 | 说明 |
 | --- | --- | --- |
 | `--native-only` | `bool`（检测到 `--syscall-mount ...:/...` 自动启用） | 启用纯 Native 模式，禁用 `base.cpio` 与 `kwemu` |
-| `--syscall-mount HOST_DIR:/[:rx\|x]` | 复用现有参数 | 挂载 Host RootFS 到 `/`（固定 export #1，必须带 `x` 或 `rx`） |
+| `--syscall-mount HOST_DIR:/[:MODE]` | 默认 `rw` | `ro` 或 `rw` 选择 Hybrid，`rx` 或 `x` 选择 Native-Only |
 | `--init` / 位置参数 `-- CMD [ARGS...]` | `string` + `[]string` | 指定最终 PID 1 程序及参数（支持按 `PATH` 解析） |
-| `--pid1-mode` | `direct\|idle`（默认有命令时 `direct`，`--exec` 时 `idle`） | `direct`：引导后原地 `execve` 为目标 PID 1；`idle`：驻留收割孤儿供 `Exec`/PTY 使用 |
+| `--pid1-mode` | `direct\|idle\|system` | `direct` 原地执行目标程序，`idle` 等待控制命令并收割孤儿，`system` 交给发行版 init 或基础系统 init |
 | `--workdir` / `-w` | `string`（默认 `/`） | PID 1 工作目录 |
 | `--env` / `-e` | 可重复 `KEY=VALUE` | 注入 PID 1 环境变量 |
 | `--user` / `-u` | `NAME\|UID[:GID]`（默认 `0:0`） | PID 1 运行身份 |
 | `--hostname` | `string`（默认读 `/etc/hostname`，否则 `unkernel`） | Guest 主机名 |
-| `--stdio` | `auto\|pty\|pipes\|console` | PID 1 标准输入输出模式 |
+| `--stdio` | `pty\|pipes\|console` | PID 1 标准输入输出模式 |
 | `--rootfs-idmap` | `auto\|on\|off`（默认 `auto`） | 非 root 宿主机 `kwfilefs` 属主虚拟化开关 |
-| `--tmpfs-exec` | `shmem\|scratch`（默认 `shmem`） | `/tmp` 使用 Guest `tmpfs` + `UKN_STAGE_MEMFD` 兜底，或自动导出每 VM 临时宿主机目录至 `/tmp:x` |
+| `--tmpfs-exec` | `auto\|native\|emu\|noexec` | 临时挂载的 ELF 执行策略，可通过 `--mount` 的 `exec=` 覆盖 |
+| `--tmpfs-backend` | `auto\|host\|guest`（默认 `auto`） | Host 私有 tmpfs 或 Guest tmpfs，支持逐挂载覆盖 |
 | `--host-net` | `init\|netns:NAME`（兼容 `--syscall-netns`） | `init` 直接标记 `init_net` 走宿主 socket；`netns:NAME` 发布至 `/run/netns/NAME` |
 | `--no-tty-daemon` | `bool`（默认 `false`） | 纯单次批处理模式不后台 `fork` `kwbox tty serve`，极致精简进程数 |
+
+启动方式和 PID 1 的职责可以分别选择。两种模式都可以用 `--init` 或 `-- CMD [ARGS...]` 启动直接作为 PID 1 运行的程序。使用 initramfs 时，普通位置参数启动单次 PTY 会话。未指定程序时，SDK 对 initramfs 默认选择 `system`，对导出根目录默认选择 `idle`。导出根目录交互启动时 CLI 默认直接运行 `/bin/sh`。显式选择 `system` 时，导出根目录需要提供可执行的 `/sbin/init`，网络和系统服务由它管理。
 
 ### 6.2 内核选择与运行期检查
 
 `kernel/build.sh native` 和 `kernel/build.sh native-smp` 生成 `vmlinux.elf` 和 `vmlinux-smp.elf`。x86-64 默认不构建或链接 `libkwemu.a`，仅能启动 Native-Only。需要运行模拟程序或 Hybrid 测试时，两条构建命令都加 `KW_NATIVE_HYBRID=1`。生成的 `vmlinux-hybrid.elf` 和 `vmlinux-hybrid-smp.elf` 与专用内核并存。AArch64 默认包含模拟器，同一内核支持两种模式。SDK 按执行模式和 CPU 数量自动选核，也可用 `--kernel` 指定兼容的镜像。
 
 - `UK_BOOT_FLAG_NATIVE_ONLY` 让内核直接启动内嵌的同架构 `kwbox`。SDK 跳过 initramfs。
-- `fs/exec.c` 对具有 `kwfile` 令牌的 ELF 调用 `uk_native_exec()`，其余 ELF 经 `uk_native_exec_memfd()` 暂存。异构 ELF 返回 `-ENOEXEC`，禁止回退到模拟器。
+- `fs/exec.c` 对具有 `kwfile` 令牌的 ELF 调用 `uk_native_exec()`，未授权 `:x` 的 `kwfilefs` 导出拒绝原生执行。Guest 文件系统上的 ELF 经 `uk_native_exec_memfd()` 暂存，仍检查执行权限和 `noexec`。异构 ELF 返回 `-ENOEXEC`，禁止回退到模拟器。
 - `user_mode_loop()` 在此模式下拒绝未设置 `TIF_KW_NATIVE` 的用户任务。
 
 ### 6.3 PID 1 退出语义与 `UK_YIELD_HALT` 扩展
 
-Linux 默认在 `kernel/exit.c` 对全局 PID 1 退出触发 `panic("Attempted to kill init!")`。Native-Only 模式下：
-1. `kernel/exit.c` 在全局 PID 1 的最后一个线程退出时检查 `uk_native_only_enabled()`，直接使用 `synchronize_group_exit()` 已确定的 `tsk->signal->group_exit_code`。成功状态 0 也必须保留，最后一个工作线程的退出码不能覆盖它。
+两种模式均支持 `--init-exit=panic|poweroff`。Hybrid 的 `system` 默认保留 Linux 的 panic 行为，其他组合默认关机，undocker 显式请求关机。内核从 Host 启动记录读取策略。关机时按以下步骤处理。
+
+1. `kernel/exit.c` 在全局 PID 1 的最后一个线程退出时直接使用 `synchronize_group_exit()` 已确定的 `tsk->signal->group_exit_code`。成功状态 0 也必须保留，最后一个工作线程的退出码不能覆盖它。
 2. `uk_native_init_exit()` 调用 `ksys_sync()`，SMP 下排空尚未发出的 vsock 数据，再通过 `wasm_halt_status(0, status)` 将等待状态传给 Runtime。
 3. Host CLI 按 POSIX 约定以 `(status >> 8) & 0xff` 或 `128 + (status & 0x7f)` 退出，**零 kernel panic**。
 
 ### 6.4 PID 1 的三种 Stdio 模式
 
-- **`console`**：打开 `/dev/hvc0`（`setsid()` + `TIOCSCTTY` 支持 job control），直接绑定 FD 0/1/2；
-- **`pty`**（交互终端默认）：由 `kwbox init` / `kwbox tty serve` 分配 PTY 并经 `AF_VSOCK:1022` 对接 Host 终端，与内核 `hvc0` 启动日志完全隔离，支持 `Ctrl-C`/`Ctrl-Z`/`vim`/`top`/`SIGWINCH`；
-- **`pipes`**（非终端默认）：独立 stdin/stdout/stderr 管道经 `AF_VSOCK:1022` 对接 Host，零 `\r\n` 转换污染，并在 Host 就绪握手后释放目标命令以防短命命令丢输出。
+- `console` 默认使用 Guest 的控制台。
+- `pty` 使用独立的伪终端，合并输出，支持交互和窗口尺寸变化。
+- `pipes` 为 stdin、stdout、stderr 建立三条独立的管道，按字节传输。
+
+后两种模式使用相同的 kwtty 帧和输出排空逻辑。初始进程主动连接 Host 的 vsock 1023 端口，不需要 Guest 的 tty 守护进程。后续 `exec` 由 Host 连接 Guest 的 1022 端口。初始进程退出时内核有界等待转发进程排空尾部输出，退出状态以 PID 1 为准。
 
 ---
 
@@ -413,8 +410,9 @@ Linux 默认在 `kernel/exit.c` 对全局 PID 1 退出触发 `panic("Attempted t
 
 | 头文件 | 变更摘要 |
 | --- | --- |
-| `include/uk_runtime_abi.h` | `UK_BOOT_FLAG_NATIVE_ONLY (1U << 5)`；`uk_boot_info` 扩展 `boot_spec_gpa`/`boot_spec_size`；定义只读 `struct uk_boot_spec`；`UK_YIELD_HALT` 扩展 `a1 = init_wait_status` |
-| `include/uk_native.h` | 升级至 `UKN_VERSION 16U`；新增 `UKN_SET_ROOTFS`（`0xa2`）、`UKN_STAGE_MMAP`（`0xa3`）、`UKN_SET_KWBOX_IMAGE`（`0xa4`）、`UKN_STAGE_MEMFD`（`0xa5`）；`UKN_TOKEN_KWBOX` / `UKN_LAUNCH_KWBOX`；`native_mmap` 支持 `UKN_MMAP_F_HOST_BACKED` 零缺页直通 |
+| `include/unkernel.h` | 公共 ABI 4 的 `uk_config_t` 单独提供 `boot_spec` 和 `boot_spec_len`，可与 Hybrid initrd 共存 |
+| `include/uk_runtime_abi.h` | 运行时 ABI 6 通过 `boot_spec_gpa` 和 `boot_spec_size` 传递以 NUL 分隔的启动记录。`UK_BOOT_FLAG_NATIVE_ONLY` 选择执行模式，`UK_BOOT_FLAG_NATIVE_ROOTFS` 表示会话根目录已注册 |
+| `include/uk_native.h` | 升级至 `UKN_VERSION 17U`；新增 `UKN_SET_ROOTFS`（`0xa2`）、`UKN_STAGE_MMAP`（`0xa3`）、`UKN_SET_KWBOX_IMAGE`（`0xa4`）、`UKN_STAGE_MEMFD`（`0xa5`）；`UKN_TOKEN_KWBOX` / `UKN_LAUNCH_KWBOX`；`native_mmap` 支持 `UKN_MMAP_F_HOST_BACKED` 零缺页直通 |
 | `include/uk_syscall.h` / `uk_syscall_types.h` | 新增 `UK_FILE_EXPORT_ROOTFS`、`UK_FILE_EXPORT_ROOTLESS_MAP` 及 `UK_HOST_FILE_OP_LINK` / `STATFS` / `UTIMENS` |
 
 ### 7.2 嵌套 Unkernel（`U0 -> U1 -> U2`）兼容性
@@ -436,7 +434,7 @@ Linux 默认在 `kernel/exit.c` 对全局 PID 1 退出触发 `panic("Attempted t
 
 - **分派**。专用版通过 `CONFIG_KW_X64_ABI` 从 Linux 的 `arch/x86/entry/syscalls/syscall_64.tbl` 生成 `common` 和 `64` 调用号。已校验的标量请求按原编号进入唯一的 `sys_call_table`，未开放的入口返回 `ENOSYS`。Hybrid 中 x86-64 Native 将允许的标量调用号映射到 AArch64，和 EMU 共用 AArch64 调用表。指针仍通过共享槽和专用函数处理。
 - **数据布局**。专用版直接使用 x86-64 的文件标志、144 字节 `stat` 和 12 字节 `epoll_event`。Hybrid 的内核使用 AArch64 布局，分别为 128 和 16 字节。x86-64 Native 在边界适配这两种结构和 `O_DIRECTORY`、`O_NOFOLLOW`、`O_DIRECT`、`O_LARGEFILE`。两类任务共享底层文件、套接字和锁。
-- **加载**。加载器校验 ELF 架构、`UK_IMG_FLAG_USER_ABI_X64` 和 `UK_IMG_FLAG_NO_EMU`。模块、Guest 与运行库按 `UKN_VERSION 16` 握手。
+- **加载**。加载器校验 ELF 架构、`UK_IMG_FLAG_USER_ABI_X64` 和 `UK_IMG_FLAG_NO_EMU`。模块、Guest 与运行库按 `UKN_VERSION 17` 握手。
 - **验收**。`bash native/tests/native-proxy/native-only-p3.sh` 在 UP 和双核 SMP 下使用静态程序直接发出系统调用，检查传统入口、结构布局、标志和事件缓冲区。再运行混合模式及嵌套套件。
 
 ## 9. 分阶段实施路线与双平台验收标准
@@ -456,7 +454,7 @@ Linux 默认在 `kernel/exit.c` 对全局 PID 1 退出触发 `panic("Attempted t
 | --- | --- | --- | --- |
 | **P0** | `--syscall-mount` `/` 根挂载与跨发行版动态链接隔离 | 1. Go CLI/SDK 放开 `--syscall-mount HOST_DIR:/[:rx\|x]` 根挂载；<br>2. Mount-Aware `kwfilefs`（stub mountpoint dentries + 子挂载前缀路由 + `linkat`/`statfs`/`utimensat`）；<br>3. `UKN_SET_ROOTFS` + 受控 `set_fs_root` + 无 `/proc` `replace_image`；<br>4. Native-Only 关闭 Host `/lib` 透传 + `kwfilefs` 只读 `MAP_PRIVATE` 零缺页直通；<br>5. 放宽受控 `PT_INTERP` 校验 | 1. 准备 `alpine` (musl) 与 `debian` (glibc) 目录，经 `--syscall-mount <dir>:/:x` 挂载；<br>2. Ubuntu WSL2 (glibc) 宿主机直接 Native 运行 `alpine` 动态 musl `/bin/sh`、`apk --version`；OrbStack AArch64 同时跑通 `alpine` 与 `debian`；<br>3. 断言 `nr_runtime_opens == 0`（零宿主机 `/lib` 访问）；<br>4. 现有 Hybrid `verify.sh` 37 组回归 100% PASS |
 | **P1** | 内嵌静态 Native `kwbox` 终极引导、零 `kwemu` 与 PID 1 退出码 | 1. 编译同架构静态 musl Native `kwbox`（~100–130 KiB，含 `kwbox init` + 完整 `tty`/`9p`/`mount`/`net`/`growfs`/`shutdown`）内嵌进 `libunkernel.so`，通过 `UKN_SET_KWBOX_IMAGE` 只读 `shmem` 零侵入释放；<br>2. 补齐第 5.5 节 Native `kwbox` 所需 Guest 系统调用转发（`mount`/`umount2`/`sethostname`/`reboot`/`AF_VSOCK`/PTY/网络配置/`setuid` 等）；<br>3. `uk_boot_spec` 传递、统一内核与运行期零 `kwemu` 门禁；<br>4. `kernel/exit.c` PID 1 优雅停机与 `UK_YIELD_HALT` 退出码透传；<br>5. Go CLI/SDK 接入 `--native-only`/`--init`/`--stdio`/`--workdir`/`--env`/`--user`，移除启动后 `setupSyscalls()` 依赖 | 1. 不带 `base.cpio`、使用统一内核对**完全未改动的只读/可写 `alpine` 与 `debian` 及 `scratch` 空目录**直接启动；<br>2. `-- /bin/sh -c 'exit 42'` 优雅退出且 CLI 返回精确退出码 `42`（零 panic）；<br>3. 容器内 `ps` 确认 PID 1 为目标程序本身，后台 Native `kwbox tty serve` 完整支撑 `vm.Exec`、`OpenPTY`（`vim`/`top` + `SIGWINCH`）、`ConnectGuest`、动态 `vm.Mount`/`Unmount`、`vm.Shutdown`；<br>4. 尝试执行异构架构 ELF 返回 `-ENOEXEC`，绝不进入 `kwemu` |
-| **P2** | Rootless 虚拟属主、`UKN_STAGE_MEMFD` 兜底与嵌套容器验收 | 1. `UK_FILE_EXPORT_ROOTLESS_MAP`（`user.unkernel.cred` xattr + 内存回退）；<br>2. `/tmp` scratch 导出与 `UKN_STAGE_MEMFD` 非 `kwfilefs` ELF 执行兜底；<br>3. 嵌套 Native-Only（`U0 -> U1 -> U2`）与真实镜像负载压测 | 1. 普通用户 `uid=1000` 解包并运行 `alpine`（`apk update && apk add curl`）、`debian`（`dpkg`/Python）、`golang`（`go run` 在 `/tmp` 编译并执行）、`nginx`、`redis`；<br>2. 非 root 下 `U0(debian) -> U1(alpine) -> U2(alpine)` 三层 Native-Only 嵌套全部 PASS，`pidns_active == 0`、`bindings == 0`、dmesg 零告警 |
+| **P2** | Rootless 虚拟属主、`UKN_STAGE_MEMFD` 兜底与嵌套容器验收 | 1. `UK_FILE_EXPORT_ROOTLESS_MAP`（`user.unkernel.cred` xattr + 内存回退）；<br>2. `/tmp` 私有 tmpfs 导出与 `UKN_STAGE_MEMFD` 非 `kwfilefs` ELF 执行兜底；<br>3. 嵌套 Native-Only（`U0 -> U1 -> U2`）与真实镜像负载压测 | 1. 普通用户 `uid=1000` 解包并运行 `alpine`（`apk update && apk add curl`）、`debian`（`dpkg`/Python）、`golang`（`go run` 在 `/tmp` 编译并执行）、`nginx`、`redis`；<br>2. 非 root 下 `U0(debian) -> U1(alpine) -> U2(alpine)` 三层 Native-Only 嵌套全部 PASS，`pidns_active == 0`、`bindings == 0`、dmesg 零告警 |
 | **P3** | **x86-64 原生系统调用表直通** | 以 Linux x86-64 编号直接分派，使用同架构 stat 和 epoll 布局，检查模块与内核 ABI。 | 双平台运行原始调用号专项、P0–P2、Hybrid、嵌套及 I/O 基准。 |
 
 ---

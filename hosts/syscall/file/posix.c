@@ -382,11 +382,18 @@ int file_getcwd(host_file_t fd, char *path)
 #endif
     /* A removed directory can still have a printable fd name. Check
      * identity so a replacement at that name cannot masquerade as cwd. */
-    struct stat held, named;
-    if (fstat(fd, &held) || stat(path, &named))
+    struct stat held;
+    if (fstat(fd, &held))
         return file_error();
-    if (!held.st_nlink || held.st_dev != named.st_dev || held.st_ino != named.st_ino)
+    if (!held.st_nlink)
         return -2;
+#ifndef __linux__
+    struct stat named;
+    if (stat(path, &named))
+        return file_error();
+    if (held.st_dev != named.st_dev || held.st_ino != named.st_ino)
+        return -2;
+#endif
     return 0;
 }
 

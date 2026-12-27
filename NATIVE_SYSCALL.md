@@ -115,13 +115,15 @@ enum kw_exec_mode {
 | `rx` | 只读 | Native |
 | `x`、`rwx` | 读写 | Native |
 
-`x` 只选择执行模式。没有 `x` 时保留原有 Guest 执行流程，包括 Host 与 Guest 都是 AArch64 的情况。文件执行权限、目录搜索权限和 `noexec` 仍然生效。普通 `--mount` 的 9P 语义不变。Host 不支持 Native 代理或无法建立会话时，显式请求 `x` 的配置应在启动时失败。
+`x` 只选择执行模式。未授权 `x` 的 `kwfilefs` 导出在 Hybrid 下走 Guest 的 EMU 加载流程，包括 Host 与 Guest 都是 AArch64 的情况。在 Native-Only 下直接执行此类导出的 ELF 返回 `-EACCES`。文件执行权限、目录搜索权限和 `noexec` 仍然生效。Host 不支持 Native 代理或无法建立会话时，显式请求 `x` 的配置应在启动时失败。
 
 Go SDK、每 VM 的 Host 导出表及 `kwfilefs` 分别传递只读和 Native 执行两个独立属性。Host 按导出 ID 授权，Guest 重新挂载不能扩大权限。同一 Host 目录可以多次导出，分别配置执行策略。`x` 允许 Guest 写入并原生执行程序，适用于受信任的工作目录。Launcher 必须按实例策略设置 Host 身份、权限和 `no_new_privs`，不能把加载模块或创建会话所需的特权直接交给目标程序。
 
 ### 4.2 按最终执行对象判定
 
 复用 [kwfilefs 的路径和符号链接解析](HOST_SYSCALL.md#通过---syscall-mount-挂载-host-目录)。在 Guest 的 `exec_binprm()` 流程中，根据当前待加载 ELF 的 `bprm->file` 及其实际导出决定模式。不得按调用者提供的路径前缀、链接所在目录、`argv[0]` 或 Host inode 全局判断。
+
+Hybrid 下，Native 进程执行 Guest tmpfs（含 memfd）、ext4 或普通 9P 挂载上的本机 ELF 时，由 Host 暂存为只读内存文件继续原生执行，仍受 Guest 执行权限和 `noexec` 约束。EMU 调用者在这些文件系统上继续使用 EMU。基础 initramfs 和发行版 overlay 保持 EMU，以便在 AArch64 上区分同架构的两种执行模式。其他架构的目标仍按 Guest 的可执行格式处理。
 
 例如 `--syscall-mount .:/work:rx --syscall-mount ./data:/data`，假设下列目标均可执行且符合所选 ABI。
 
@@ -136,7 +138,7 @@ Go SDK、每 VM 的 Host 导出表及 `kwfilefs` 分别传递只读和 Native �
 
 相对路径、目录 FD 和多级链接遵循 Guest VFS 语义。通过已打开的 FD 执行时沿用该对象的导出身份。Host 已存在的硬链接按本次打开经过的导出判断，跨挂载创建硬链接仍遵循原有限制。
 
-`#!` 脚本由 Guest 解析解释器，按最终解释器 ELF 的导出选择模式。例如 `/work/build.sh` 指定 `#!/bin/sh` 时运行 Guest shell，指定 `#!/work/bin/sh` 且解释器位于该 Native 导出时原生执行。ELF 的 `PT_INTERP` 不重新选择模式，Native 动态链接按第 11.3 节处理。Native 目标与 Host 架构不匹配时返回 `-ENOEXEC`，不自动回退到 EMU。
+`#!` 脚本由 Guest 解析解释器，按最终解释器 ELF 选择模式。例如 `/work/build.sh` 指定 `#!/bin/sh` 时运行 Guest shell，指定 `#!/work/bin/sh` 且解释器位于该 Native 导出时原生执行。ELF 的 `PT_INTERP` 不重新选择模式，Native 动态链接按第 11.3 节处理。Native 目标与 Host 架构不匹配时返回 `-ENOEXEC`，不自动回退到 EMU。
 
 ### 4.3 首次切换到 Native
 
@@ -739,7 +741,7 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 
 按第 10.3 节的独立 PID 域约定，模块转发信号时使用 `kill_pid_info`，保留权限检查和线程组交付。两端 UP/SMP 均在 Native 的 `SA_SIGINFO` 处理器中核对了 `si_code = SI_USER` 和 `si_pid = 0`，覆盖 EMU 父进程直接发送以及子进程经 EMU 再次进入 Native 后由原 Native 父进程发送。同一 Native 启动树内的 [`kill` 测试](native/tests/native-proxy/process-races.py)仍核对发送者的实际 Host PID。
 
-**进程组信号（2026-12-22）**　每个从挂载启动的 Native 进程树由启动器调用 `setsid` 建立独立 Host 会话。树内支持 `getpgrp`、`getpgid`、`getsid`、`setpgid` 和 `setsid`。Native 发起 `kill(0, sig)` 或 `kill(-pgid, sig)` 时，模块在本树内按 Host 进程组选择成员，每个 TGID 只投递一次。对已进入 EMU 的子进程，按原等待关系转发。`kill(-1, sig)` 的范围限于本树内除调用者外的活跃进程。EMU 调用者按 Guest 进程组选择成员，锁内向 EMU 成员投递，固定 Native 成员的 TGID 引用后在锁外转发。两侧进程组编号各自独立。
+**进程组信号（2026-12-22）**　每个从挂载启动的 Native 进程树由启动器调用 `setsid` 建立独立 Host 会话。树内支持 `getpgrp`、`getpgid`、`getsid`、`setpgid` 和 `setsid`。Native 发起 `kill(0, sig)` 或 `kill(-pgid, sig)` 时，模块在本树内按 Host 进程组选择成员，每个 TGID 只投递一次。对已进入 EMU 的子进程，按原等待关系转发。`kill(-1, sig)` 的范围限于本树内除调用者外的活跃进程。EMU 调用者按 Guest 进程组选择成员，锁内向 EMU 成员投递，固定 Native 成员的 TGID 引用后在锁外转发。Native 的 `setpgid` 在 Host 检查并执行后同步到 Guest，供 Guest 终端向前台进程组转发 Ctrl-C 等信号。
 
 两端 UP/SMP 的[伪终端测试](native/tests/native-proxy/emu-groups.c)由 EMU 父进程配置 Guest 伪终端，子进程把从端作为标准输入和输出后进入 Native。新进程确认自己是 Host 会话和进程组的首进程，`isatty`、`tcgetattr` 和 `TIOCGWINSZ` 仍读到 Guest 设置的原始模式和 37 行、109 列，双向字节传输正确。代理支持 `TCGETS` 和 `TCGETS2` 两种查询。
 
@@ -942,7 +944,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 **进程管理验收边界。** 按第 5、10.1 和 10.3 节验收独立 PID 域、跨模式投递、失败回滚和单次回收。树外发给 Native 的信号使用 `si_pid = 0`，树内保留真实发送者。无需对齐 PID、TID 或 PGID 数值，也不提供跨树按数字查找的接口。
 
 - 保留 Runtime 用 Host pidfd 监控退出，以及 EMU 通过已有 Guest pidfd 向切换后的目标发信号。两者各自引用本侧的进程对象，旧句柄不能因数字复用而命中新进程。网络命名空间的 pidfd 权限检查仍按 HOST_SYSCALL.md 验收。
-- 保留挂载启动器的 `setsid()`，使 Native 树内的进程组操作与 Runtime 隔离。启动器不继承 Runtime 的 Host 控制终端，标准流和终端查询仍走 Guest。该选择不要求映射两侧的会话或前台进程组。
+- 保留挂载启动器的 `setsid()`，使 Native 树内的进程组操作与 Runtime 隔离。启动器不继承 Runtime 的 Host 控制终端，标准流和终端查询仍走 Guest。Native 任务建立会话时，同时在 Guest 建立相应会话，使其可以取得 Guest PTY 作为控制终端。
 - Native 应用主动调用 `pidfd_open`、`pidfd_send_signal`、`waitid(P_PIDFD)`，以及 `SCM_PIDFD`、pidfd 线程定向和自定义信号信息、完整作业控制与广播信号扩展均不列入本阶段必做项。已有支持和明确拒绝的路径保留回归测试。
 
 在上述范围内按 [HOST_SYSCALL.md](HOST_SYSCALL.md) 第 3–9 节验收适用于 Linux 的文件、目录和 Socket 能力。下表用于安排工作。逐项核对 [现有接口表](include/uk_syscall.h) 的 21 个文件槽和 15 个 Socket 槽，包含完成环和取消等内部操作。建立应用 syscall、Guest 路径、后端操作与测试用例的对应关系，覆盖已支持行为、明确拒绝的操作和指定错误码。

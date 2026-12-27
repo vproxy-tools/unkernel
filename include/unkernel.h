@@ -24,7 +24,7 @@ extern "C" {
 #  define UK_API __attribute__((visibility("default")))
 #endif
 
-#define UK_PUBLIC_ABI_VERSION 3U
+#define UK_PUBLIC_ABI_VERSION 4U
 
 typedef struct uk_vm uk_vm_t;
 typedef struct uk_syscall_table uk_syscall_table_t;
@@ -78,6 +78,8 @@ typedef struct uk_config {
     const uk_host_ops_t *ops;
     uint32_t             flags;         /* UK_CFG_FLAG_* */
     uint32_t             _reserved;
+    const uint8_t       *boot_spec;     /* Optional NUL-terminated key=value records */
+    uint64_t             boot_spec_len; /* At most 64 KiB, independent of initrd */
 } uk_config_t;
 
 /* Config flags */
@@ -85,6 +87,7 @@ typedef struct uk_config {
 #define UK_CFG_FLAG_NO_PAGE_REPORTING (1U << 1) /* Disable iOS free-page reporting */
 #define UK_CFG_FLAG_C_IDLE_WAIT       (1U << 2) /* Sleep CPU 0 in C futex_wait on UK_YIELD_IDLE */
 #define UK_CFG_FLAG_NATIVE_ONLY       (1U << 3) /* Native-Only mode: forbid kwemu userspace */
+#define UK_CFG_FLAG_NATIVE_STAGE      (1U << 4) /* Allow native staging from guest files */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,

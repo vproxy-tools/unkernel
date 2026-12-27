@@ -2,6 +2,9 @@
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
 #include "uk_syscall.h"
+#ifdef UK_GUEST_KWBOX
+#include "uk_guest_kwbox.h"
+#endif
 #ifdef __linux__
 #include "../../hosts/syscall/native.h"
 #include <errno.h>
@@ -10,6 +13,14 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef UK_SHARED_KWBOX
+const uint8_t *vm_shared_kwbox(uint32_t *len)
+{
+    *len = (uint32_t)uk_guest_kwbox_len;
+    return uk_guest_kwbox;
+}
+#endif
 
 /* This cookie is outside the arena. detach must disconnect its last user
  * before returning. Never call host code while holding lock. */
@@ -28,6 +39,8 @@ struct uk_syscalls {
     uk_socket_syscalls_t socket;
     uk_file_syscalls_t file;
     uk_file_export_t *exports;
+    const uk_file_export_t *root;
+    bool native;
     struct {
         uint64_t gpa, size;
         int bound;
@@ -116,6 +129,8 @@ static void raise_irq(void *cookie, uint32_t mask)
 int vm_native_exec_fd(uk_vm_t *vm, uint64_t token)
 {
     struct uk_syscalls *s = vm->syscalls;
+    if (!s || !s->table.file)
+        return -ENODEV;
     uk_mutex_lock(&s->lock);
     if (s->state != ATTACHED) {
         uk_mutex_unlock(&s->lock);
@@ -131,6 +146,8 @@ int vm_native_exec_fd(uk_vm_t *vm, uint64_t token)
 int vm_native_resolve_fd(uk_vm_t *vm, uint64_t token)
 {
     struct uk_syscalls *s = vm->syscalls;
+    if (!s || !s->table.file)
+        return -ENODEV;
     uk_mutex_lock(&s->lock);
     if (s->state != ATTACHED) {
         uk_mutex_unlock(&s->lock);
@@ -186,8 +203,10 @@ int vm_native_export_dir_fd(uk_vm_t *vm, uint64_t export_id)
 }
 #endif
 
-int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_boot_info *boot,
-                       char *err, uint64_t cap)
+/* Validate and snapshot exports before the ELF loader chooses a boot ABI.
+ * No provider callbacks run until the image has passed its feature checks. */
+int vm_prepare_syscalls(uk_vm_t *vm, uk_config_t *cfg, const uk_syscall_table_t *table,
+                        char *err, uint64_t cap)
 {
     if (table->struct_size != sizeof(*table)) {
         uk_set_err(err, cap, "invalid syscall table size");
@@ -217,11 +236,6 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
         return -1;
     }
 
-    if ((net && !(vm->image_flags & UK_IMG_FLAG_HOST_SOCKET)) ||
-        (file && !(vm->image_flags & UK_IMG_FLAG_HOST_FILE))) {
-        uk_set_err(err, cap, "kernel image lacks requested syscall support");
-        return -1;
-    }
     if (file && (!file->exports || !file->export_count)) {
         uk_set_err(err, cap, "file syscalls require directory exports");
         return -1;
@@ -251,9 +265,6 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
     s->table.socket = net ? &s->socket : NULL;
     s->table.file = file ? &s->file : NULL;
     vm->syscalls = s;
-    bool native = false;
-    uint64_t rootfs_id = 0;
-    int rootfs_ro = 0;
     if (file) {
         s->exports = calloc(file->export_count, sizeof(*s->exports));
         if (!s->exports)
@@ -263,12 +274,26 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
             if (!item.id || !item.host_path || !*item.host_path ||
                 (item.read_only & ~UK_FILE_EXPORT_MASK))
                 goto bad_exports;
-            native |= !!(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC);
+            s->native |= !!(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC);
             if (item.read_only & UK_FILE_EXPORT_ROOTFS) {
-                if (rootfs_id || !(item.read_only & UK_FILE_EXPORT_NATIVE_EXEC))
+                if (s->root)
                     goto bad_exports;
-                rootfs_id = item.id;
-                rootfs_ro = !!(item.read_only & UK_FILE_EXPORT_READ_ONLY);
+                s->root = &s->exports[i];
+                if (item.read_only & UK_FILE_EXPORT_NATIVE_EXEC) {
+                    cfg->flags |= UK_CFG_FLAG_NATIVE_ONLY;
+                } else {
+                    if (cfg->flags & UK_CFG_FLAG_NATIVE_ONLY)
+                        goto bad_exports;
+#ifdef UK_GUEST_KWBOX
+                    cfg->initrd_path = NULL;
+                    cfg->initrd_bytes = uk_guest_kwbox;
+                    cfg->initrd_len = uk_guest_kwbox_len;
+#else
+                    vm_free_syscalls(vm);
+                    uk_set_err(err, cap, "Hybrid root requires a runtime built with AArch64 kwbox");
+                    return -1;
+#endif
+                }
             }
             for (uint32_t j = 0; j < i; ++j)
                 if (s->exports[j].id == item.id)
@@ -281,6 +306,66 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
             s->exports[i] = item;
         }
         s->file.exports = s->exports;
+    }
+    return 0;
+
+bad_exports:
+    vm_free_syscalls(vm);
+    uk_set_err(err, cap, "invalid or duplicate file export");
+    return -1;
+}
+
+/* A guest tmpfs can request the native loader without any host exports. */
+static int attach_native(uk_vm_t *vm, struct uk_boot_info *boot, char *err, uint64_t cap)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    if ((!s || !s->native) && !(vm->cfg_flags & UK_CFG_FLAG_NATIVE_STAGE))
+        return 0;
+#ifdef __linux__
+    if (s && s->native && !uk_host_native_provider(&s->table)) {
+        uk_set_err(err, cap, "native execution requires the Linux host file provider");
+        return -1;
+    }
+    int rc = vm_native_mount(vm);
+    if (rc) {
+        uk_set_err(err, cap, "cannot enable native mount execution (%d)", (int)rc);
+        return -1;
+    }
+    if (s && s->root && (vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY)) {
+        rc = vm_native_set_rootfs(vm, s->root->id,
+                                  !!(s->root->read_only & UK_FILE_EXPORT_READ_ONLY));
+        if (rc) {
+            uk_set_err(err, cap, "cannot register native rootfs (%d)", (int)rc);
+            return -1;
+        }
+        boot->flags |= UK_BOOT_FLAG_NATIVE_ROOTFS;
+    }
+    return 0;
+#else
+    (void)boot;
+    uk_set_err(err, cap, "native execution requires a Linux host");
+    return -1;
+#endif
+}
+
+int vm_attach_syscalls(uk_vm_t *vm, struct uk_boot_info *boot, char *err, uint64_t cap)
+{
+    struct uk_syscalls *s = vm->syscalls;
+    if (!s)
+        return attach_native(vm, boot, err, cap);
+    const uk_socket_syscalls_t *net = s->table.socket;
+    const uk_file_syscalls_t *file = s->table.file;
+    if ((net && !(vm->image_flags & UK_IMG_FLAG_HOST_SOCKET)) ||
+        (file && !(vm->image_flags & UK_IMG_FLAG_HOST_FILE))) {
+        uk_set_err(err, cap, "kernel image lacks requested syscall support");
+        return -1;
+    }
+    if (s->root && !(vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY)) {
+        if (!(vm->image_flags & UK_IMG_FLAG_KWBOX)) {
+            uk_set_err(err, cap, "kernel image lacks Hybrid kwfilefs boot support");
+            return -1;
+        }
+        boot->flags |= UK_BOOT_FLAG_KWBOX;
     }
     uk_syscall_env_t env = {
         .struct_size = sizeof(env),
@@ -305,36 +390,7 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
     uk_mutex_lock(&s->lock);
     s->state = ATTACHED;
     uk_mutex_unlock(&s->lock);
-    if (native) {
-#ifdef __linux__
-        if (uk_host_native_provider(&s->table)) {
-            rc = vm_native_mount(vm);
-            if (rc) {
-                uk_set_err(err, cap, "cannot enable native mount execution (%d)", (int)rc);
-                return -1;
-            }
-            int native_only = !!(vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY) || rootfs_id != 0;
-            if (rootfs_id) {
-                rc = vm_native_set_rootfs(vm, rootfs_id, rootfs_ro);
-                if (rc) {
-                    uk_set_err(err, cap, "cannot register native rootfs (%d)", (int)rc);
-                    return -1;
-                }
-            }
-            if (native_only)
-                boot->flags |= UK_BOOT_FLAG_NATIVE_ONLY;
-            return 0;
-        }
-#endif
-        uk_set_err(err, cap, "native execution requires the Linux host file provider");
-        return -1;
-    }
-    return 0;
-
-bad_exports:
-    vm_free_syscalls(vm);
-    uk_set_err(err, cap, "invalid or duplicate file export");
-    return -1;
+    return attach_native(vm, boot, err, cap);
 }
 
 void vm_stop_syscalls(uk_vm_t *vm)

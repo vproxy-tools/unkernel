@@ -87,6 +87,14 @@ type MountConfig struct {
 	ReadOnly  bool
 	// NativeExec permits native ELF execution from a trusted SyscallMounts export.
 	NativeExec bool
+	// RootlessMap stores guest permissions and ownership in user xattrs.
+	RootlessMap bool
+	// Tmpfs creates an empty memory mount at GuestPath in SyscallMounts.
+	Tmpfs bool
+	// TmpfsBackend overrides Config.TmpfsBackend for this mount.
+	TmpfsBackend string
+	// TmpfsExec overrides the ELF policy for this temporary mount.
+	TmpfsExec string
 }
 
 // DefaultCmdline is the default Linux kernel command line when Config.Cmdline is empty.
@@ -101,6 +109,7 @@ type Config struct {
 	// KernelPath overrides automatic selection by CPU count and execution mode.
 	// If empty, Start locates native/build/vmlinux[-hybrid][-smp].elf automatically.
 	KernelPath string
+	// A SyscallMount at "/" takes precedence over InitrdPath, InitrdBytes and Distro.
 	// InitrdPath is the path to base.cpio (mutually exclusive with InitrdBytes).
 	InitrdPath string
 	// InitrdBytes provides an in-memory initrd image.
@@ -115,7 +124,7 @@ type Config struct {
 	Disks []DiskConfig
 	// Mounts configures host directories mounted into the guest via 9P2000.L (os.Root sandbox).
 	Mounts []MountConfig
-	// SyscallMounts exports directories via kwfilefs. Requires guest setup over vsock.
+	// SyscallMounts exports directories via kwfilefs. Distro setup uses vsock.
 	SyscallMounts []MountConfig
 	// SyscallNetNS publishes host TCP/UDP in /run/netns/NAME. Empty disables it.
 	SyscallNetNS string
@@ -138,35 +147,44 @@ type Config struct {
 	// DisablePageReporting disables free-page reporting on iOS.
 	DisablePageReporting bool
 	// NativeOnly runs all userspace natively without kwemu or base.cpio.
-	// Automatically enabled when a SyscallMounts entry targets "/".
+	// Enabled by a root SyscallMount with NativeExec. Without NativeExec the
+	// exported root uses Hybrid with embedded AArch64 kwbox and no initrd.
 	NativeOnly bool
-	// Init sets the PID 1 executable path in NativeOnly mode.
+	// Init sets the direct PID 1 executable path.
 	Init string
-	// InitArgs sets PID 1 arguments in NativeOnly mode (excluding Init when Init != "").
+	// InitArgs sets direct PID 1 arguments (excluding Init when Init != "").
 	InitArgs []string
-	// PID1Mode selects "direct" (default when Init/InitArgs given) or "idle" in NativeOnly mode.
+	// PID1Mode selects "direct" (default with an initial command), "idle" or "system".
+	// Without a command an exported root defaults to idle and an initramfs to system.
 	PID1Mode string
-	// Workdir sets PID 1's initial working directory in NativeOnly mode.
+	// Workdir sets the direct PID 1 working directory.
 	Workdir string
-	// Env sets PID 1 KEY=VALUE environment entries in NativeOnly mode.
+	// Env supplies KEY=VALUE defaults for Exec, OpenPTY and direct PID 1.
 	Env []string
-	// User sets PID 1's user ("uid", "uid:gid", "name", or "name:group") in NativeOnly mode.
+	// User selects the direct PID 1 user ("uid", "uid:gid", "name", or "name:group").
 	User string
-	// Hostname sets the guest hostname in NativeOnly mode.
+	// Hostname sets the guest hostname.
 	Hostname string
-	// Stdio selects "console" (default) or "pipes" (clean AF_VSOCK:1023 streams) in NativeOnly mode.
+	// Stdio selects "console" (default), "pipes" or "pty" for direct PID 1.
 	Stdio string
-	// HostNet configures host networking in NativeOnly mode: "", "init", or "netns:NAME".
+	// InitExit selects "panic" (initramfs system default) or "poweroff" (other modes)
+	// when the last thread of PID 1 exits.
+	InitExit string
+	// HostNet configures host networking: "", "init", or "netns:NAME".
 	HostNet string
-	// NoTTYDaemon disables the background in-memory kwbox tty serve daemon in NativeOnly mode.
+	// NoTTYDaemon disables the kwbox tty server started by the launcher. Distro services are independent.
 	NoTTYDaemon bool
 	// RootfsIDMap controls rootless credential virtualization on the "/" export:
 	// "" or "auto" (default: enabled when host euid != 0), "on", or "off".
 	RootfsIDMap string
-	// TmpfsExec selects how executables on /tmp run in NativeOnly mode:
-	// "" or "shmem" (default: Guest tmpfs + universal UKN_EXEC_MEMFD fallback), or "scratch" (per-VM writable host scratch dir exported at /tmp:x).
+	// TmpfsBackend selects "host" (one private tmpfs per VM) or "guest".
+	// "" and "auto" use host in Native-Only and guest in Hybrid.
+	TmpfsBackend string
+	// TmpfsExec selects "auto" (default), "native", "emu" or "noexec".
+	// Legacy "host" and "shmem" select a backend instead.
 	TmpfsExec string
-	// Stdin, Stdout, Stderr attach PID 1 streams when Stdio == "pipes" in NativeOnly mode.
+	// Stdin, Stdout, Stderr attach PID 1 streams. A PTY merges output.
+	// A streaming caller owns Stdin and must unblock reads on early exit.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer

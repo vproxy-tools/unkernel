@@ -4,12 +4,10 @@
 package unkernel
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"unkernel-host/internal/abi"
@@ -35,32 +33,58 @@ func normalizeSyscallMountPath(p string) (string, error) {
 	return "/" + strings.Join(parts, "/"), nil
 }
 
-func prepareSyscalls(cfg Config) (abi.Syscalls, []MountConfig, bool, bool, error) {
+// IsRoot reports whether a mount selects the guest root after normalization.
+func (m MountConfig) IsRoot() bool {
+	target, err := normalizeSyscallMountPath(m.GuestPath)
+	return err == nil && target == "/"
+}
+
+func prepareSyscalls(cfg *Config, temp *temporaryRoot) (abi.Syscalls, []MountConfig, error) {
 	name := cfg.SyscallNetNS
-	calls := abi.Syscalls{Network: name != ""}
-	if !calls.Network && len(cfg.SyscallMounts) == 0 {
-		return calls, nil, false, false, nil
+	var calls abi.Syscalls
+	if cfg.HostNet != "" {
+		if name != "" && cfg.HostNet != "netns:"+name {
+			return calls, nil, errors.New("unkernel: conflicting HostNet and SyscallNetNS")
+		}
+		if cfg.HostNet != "init" {
+			var ok bool
+			name, ok = strings.CutPrefix(cfg.HostNet, "netns:")
+			if !ok || name == "" {
+				return calls, nil, errors.New("unkernel: expected HostNet init or netns:NAME")
+			}
+		}
 	}
+	if name != "" {
+		cfg.SyscallNetNS = name
+		cfg.HostNet = "netns:" + name
+	}
+	calls.Network = cfg.HostNet != ""
 	if name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\x00") {
-		return calls, nil, false, false, fmt.Errorf("unkernel: invalid network namespace name %q", name)
+		return calls, nil, fmt.Errorf("unkernel: invalid network namespace name %q", name)
 	}
 	var rootMount *MountConfig
 	var nonRoot []MountConfig
 	for _, m := range cfg.SyscallMounts {
 		target, err := normalizeSyscallMountPath(m.GuestPath)
 		if err != nil {
-			return calls, nil, false, false, err
+			return calls, nil, err
 		}
 		m.GuestPath = target
-		if m.HostPath == "" || strings.ContainsRune(m.HostPath, 0) {
-			return calls, nil, false, false, errors.New("unkernel: invalid syscall mount source")
+		if m.Tmpfs {
+			if m.HostPath != "" || target == "/" {
+				return calls, nil, errors.New("unkernel: tmpfs requires a non-root mount without a source")
+			}
+		} else if m.TmpfsBackend != "" || m.TmpfsExec != "" {
+			return calls, nil, errors.New("unkernel: tmpfs options require a tmpfs mount")
+		} else if m.HostPath == "" || strings.ContainsRune(m.HostPath, 0) {
+			return calls, nil, errors.New("unkernel: invalid syscall mount source")
 		}
 		if target == "/" {
 			if rootMount != nil {
-				return calls, nil, false, false, errors.New("unkernel: duplicate rootfs syscall mount '/'")
+				return calls, nil, errors.New("unkernel: duplicate rootfs syscall mount '/'")
 			}
-			if !m.NativeExec {
-				return calls, nil, false, false, errors.New("unkernel: rootfs --syscall-mount / requires native execution (:x or :rx)")
+			if cfg.NativeOnly && !m.NativeExec {
+				return calls, nil, errors.New("unkernel: NativeOnly rootfs --syscall-mount / requires native execution (:x or :rx)")
 			}
 			cp := m
 			rootMount = &cp
@@ -68,10 +92,19 @@ func prepareSyscalls(cfg Config) (abi.Syscalls, []MountConfig, bool, bool, error
 			nonRoot = append(nonRoot, m)
 		}
 	}
-	hasRootFS := rootMount != nil
-	rootRO := hasRootFS && rootMount.ReadOnly
-	if !hasRootFS && !cfg.NativeOnly && cfg.DisableVsock {
-		return calls, nil, false, false, errors.New("unkernel: syscall setup requires vsock")
+	if err := cfg.resolveBoot(rootMount); err != nil {
+		return calls, nil, err
+	}
+	// kwboot reserves three additional slots for temporary mounts.
+	if len(nonRoot) > 64 || len(cfg.Mounts) > 64 {
+		return calls, nil, errors.New("unkernel: too many mounts (maximum 64 per type plus root)")
+	}
+	if err := cfg.resolveTmpfs(); err != nil {
+		return calls, nil, err
+	}
+	customTmpfs := cfg.TmpfsBackend == "host" || cfg.TmpfsExec != ""
+	if !calls.Network && len(cfg.SyscallMounts) == 0 && !customTmpfs {
+		return calls, nil, nil
 	}
 	var rootlessMap bool
 	switch cfg.RootfsIDMap {
@@ -82,17 +115,69 @@ func prepareSyscalls(cfg Config) (abi.Syscalls, []MountConfig, bool, bool, error
 	case "off":
 		rootlessMap = false
 	default:
-		return calls, nil, false, false, fmt.Errorf("unkernel: invalid RootfsIDMap %q (expected auto, on, or off)", cfg.RootfsIDMap)
+		return calls, nil, fmt.Errorf("unkernel: invalid RootfsIDMap %q (expected auto, on, or off)", cfg.RootfsIDMap)
+	}
+	for i, m := range append(nonRoot[:len(nonRoot):len(nonRoot)], cfg.Mounts...) {
+		target, err := normalizeSyscallMountPath(m.GuestPath)
+		if err != nil {
+			return calls, nil, err
+		}
+		if target == "/" {
+			continue
+		}
+		for j, parent := range nonRoot {
+			if i != j && (target == parent.GuestPath || strings.HasPrefix(target, parent.GuestPath+"/")) {
+				return calls, nil, fmt.Errorf("unkernel: %s conflicts with kwfilefs mount %s", target, parent.GuestPath)
+			}
+		}
 	}
 	var direct []MountConfig
 	if rootMount != nil {
 		direct = append(direct, *rootMount)
 	}
+	// Guest defaults are already provided by init, including custom
+	// system boots which do not use the kwbox handshake.
+	if customTmpfs {
+		defaults, err := temporaryMounts(*cfg, nonRoot)
+		if err != nil {
+			return calls, nil, err
+		}
+		direct = append(direct, defaults...)
+	}
 	direct = append(direct, nonRoot...)
-	for i, m := range direct {
+	for i := range direct {
+		m := &direct[i]
+		if m.Tmpfs {
+			if m.TmpfsBackend == "" {
+				m.TmpfsBackend = cfg.TmpfsBackend
+			}
+			backend, err := tmpfsBackend(m.TmpfsBackend, cfg.NativeOnly)
+			if err != nil {
+				return calls, nil, err
+			}
+			m.TmpfsBackend = backend
+			if m.TmpfsExec == "" {
+				m.TmpfsExec = cfg.TmpfsExec
+			}
+			if m.TmpfsExec == "" {
+				m.TmpfsExec = "auto"
+			}
+			if err := cfg.checkTmpfsExec(m.TmpfsExec); err != nil {
+				return calls, nil, err
+			}
+			if backend == "guest" {
+				if m.TmpfsExec == "native" {
+					calls.NativeStage = true
+				}
+				continue
+			}
+			if err := temp.prepare(*cfg, m, i+1); err != nil {
+				return calls, nil, fmt.Errorf("unkernel: prepare temporary filesystem: %w", err)
+			}
+		}
 		source, err := filepath.Abs(m.HostPath)
 		if err != nil {
-			return calls, nil, false, false, err
+			return calls, nil, err
 		}
 		calls.Exports = append(calls.Exports, abi.Export{
 			ID:          uint64(i + 1),
@@ -100,54 +185,8 @@ func prepareSyscalls(cfg Config) (abi.Syscalls, []MountConfig, bool, bool, error
 			ReadOnly:    m.ReadOnly,
 			NativeExec:  m.NativeExec,
 			RootFS:      m.GuestPath == "/",
-			RootlessMap: m.GuestPath == "/" && rootlessMap,
+			RootlessMap: m.RootlessMap || (m.GuestPath == "/" && rootlessMap),
 		})
 	}
-	for i, m := range append(direct[:len(direct):len(direct)], cfg.Mounts...) {
-		target, err := normalizeSyscallMountPath(m.GuestPath)
-		if err != nil {
-			return calls, nil, false, false, err
-		}
-		if target == "/" {
-			continue
-		}
-		for j, parent := range direct {
-			if parent.GuestPath == "/" {
-				continue
-			}
-			if i != j && (target == parent.GuestPath || strings.HasPrefix(target, parent.GuestPath+"/")) {
-				return calls, nil, false, false, fmt.Errorf("unkernel: %s conflicts with kwfilefs mount %s", target, parent.GuestPath)
-			}
-		}
-	}
-	return calls, direct, hasRootFS, rootRO, nil
-}
-
-func (v *VM) setupSyscalls(ctx context.Context, name string) error {
-	run := func(args ...string) error {
-		res, err := v.Exec(ctx, "/usr/bin/kwbox", args, ExecOptions{User: "root"})
-		if err != nil {
-			return fmt.Errorf("unkernel: %s: %w", args[0], err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("unkernel: %s failed (exit=%d): %s", args[0], res.ExitCode,
-				strings.TrimSpace(string(res.Stderr)+string(res.Stdout)))
-		}
-		return nil
-	}
-	if name != "" {
-		if err := run("syscall-netns", name); err != nil {
-			return err
-		}
-	}
-	for i, m := range v.direct {
-		args := []string{"syscall-mount", strconv.Itoa(i + 1), m.GuestPath}
-		if m.ReadOnly {
-			args = append(args, "ro")
-		}
-		if err := run(args...); err != nil {
-			return err
-		}
-	}
-	return nil
+	return calls, direct, nil
 }

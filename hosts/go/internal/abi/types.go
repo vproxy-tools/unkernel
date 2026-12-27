@@ -13,8 +13,9 @@ type Export struct {
 }
 
 type Syscalls struct {
-	Network bool
-	Exports []Export
+	NativeStage bool // allow native staging without an executable host export
+	Network     bool
+	Exports     []Export
 }
 
 func (s Syscalls) Enabled() bool { return s.Network || len(s.Exports) != 0 }
@@ -61,7 +62,21 @@ type HostOps struct {
 	DeviceCall     uintptr
 }
 
-// Config mirrors uk_config_t (72 bytes).
+// CreateParams holds Go-friendly parameters for uk_create.
+type CreateParams struct {
+	Syscalls    Syscalls
+	NrCPUs      uint32
+	MemoryBytes uint64
+	KernelPath  string
+	InitrdPath  string
+	InitrdBytes []byte
+	BootSpec    []byte
+	Cmdline     string
+	Ops         HostOps
+	Flags       uint32
+}
+
+// Config mirrors uk_config_t (88 bytes).
 type Config struct {
 	ABIVersion  uint32
 	NrCPUs      uint32
@@ -74,6 +89,8 @@ type Config struct {
 	Ops         *HostOps
 	Flags       uint32
 	Reserved    uint32
+	BootSpec    *byte
+	BootSpecLen uint64
 }
 
 // Memory and config flag constants from include/unkernel.h.
@@ -83,6 +100,7 @@ const (
 	CfgFlagNoPageReporting uint32 = 1 << 1
 	CfgFlagCIdleWait       uint32 = 1 << 2
 	CfgFlagNativeOnly      uint32 = 1 << 3
+	CfgFlagNativeStage     uint32 = 1 << 4
 )
 
 // Linux negative errno values returned across the device/host ABI.

@@ -84,7 +84,13 @@ func TestAttachDrainsLateDSRReply(t *testing.T) {
 
 	// Verify zero leaked DSR bytes remain unread on slave stdin.
 	fds := []unix.PollFd{{Fd: int32(slave.Fd()), Events: unix.POLLIN}}
+	deadline := time.Now().Add(40 * time.Millisecond)
 	n, err := unix.Poll(fds, 40)
+	for err == unix.EINTR {
+		// A signal need not imply input. Preserve the original observation window.
+		left := time.Until(deadline)
+		n, err = unix.Poll(fds, max(0, int((left+time.Millisecond-1)/time.Millisecond)))
+	}
 	if err != nil {
 		t.Fatalf("poll slave: %v", err)
 	}

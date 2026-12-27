@@ -43,10 +43,14 @@
 export PATH=/bin
 umask 022
 msg=/run/kw-overlay.msg
-mount -t devtmpfs devtmpfs /dev
-mount -t proc -o nosuid,nodev,noexec proc /proc
-mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
-mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run
+/usr/bin/kwbox configure early || exit 125
+managed=
+[ ! -e /proc/kw-boot-status ] || managed=1
+
+handoff() {
+	[ -z "$managed" ] || exec /usr/bin/kwbox init "$@"
+	exec "$@"
+}
 
 say() { echo "$*" >> $msg; }
 now() { date +%Y%m%d-%H%M%S; }
@@ -65,7 +69,7 @@ base_shell() {
 	state
 	# The kw layer's scripts find busybox at /run/kw-lower/bin.
 	ln -s / /run/kw-lower
-	exec /bin/busybox init
+	handoff /bin/busybox init
 }
 
 mode=
@@ -98,15 +102,9 @@ bylabel() {
 # expiry.
 if bylabel kwdata; then
 	d=$found
-	o=noatime,commit=1
-	[ "$(cat /sys/class/block/${d#/dev/}/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard
-	if mount -t ext4 -o $o "$d" /data; then
+	if g=$(/usr/bin/kwbox configure data "$d" 2>&1); then
 		data=1
-		[ "$(stat -c %u:%g /data)" = 0:0 ] || chown 0:0 /data
-		# A disk the host made larger (the page's Disk size): the file system fills it.
-		g=$(/usr/bin/kwbox growfs "$d" /data 2>&1)
 		[ -z "$g" ] || say "kw-data: $g"
-		sysctl -q -w vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=100
 	else
 		say "kw-data: cannot mount $d (LABEL=kwdata) on /data"
 	fi
@@ -222,16 +220,16 @@ state
 mount -o remount,ro / || say "kw-overlay: cannot make the base root read-only"
 for m in dev proc sys run; do mount --move /$m /mnt/$m; done
 [ -z "$data" ] || mount --move /data /mnt/data
-mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /mnt/tmp
+[ -n "$managed" ] || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /mnt/tmp
 mkdir -p /mnt/run/kw-lower
 if ! cd /mnt || ! pivot_root . run/kw-lower; then
 	cd /
 	for m in dev proc sys run; do mount --move /mnt/$m /$m; done
 	[ -z "$data" ] || mount --move /mnt/data /data
-	umount /mnt/tmp
+	[ -n "$managed" ] || umount /mnt/tmp
 	mount -o remount,rw /
 	base_shell "pivot_root into the overlay failed"
 fi
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-[ ! -x /usr/local/sbin/kw-init ] || exec /usr/local/sbin/kw-init
-exec /sbin/init
+[ ! -x /usr/local/sbin/kw-init ] || handoff /usr/local/sbin/kw-init
+handoff /sbin/init

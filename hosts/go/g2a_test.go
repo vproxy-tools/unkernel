@@ -236,6 +236,11 @@ fi
 		script += fmt.Sprintf(`
 python3 - <<'PY' >/dev/null 2>&1 &
 import http.server
+import socketserver
+# HTTPServer does a reverse DNS lookup on the private TAP address before
+# listening. This local traffic test must also work with DNS offline.
+class Server(socketserver.TCPServer):
+    allow_reuse_address = True
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/big':
@@ -247,7 +252,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def log_message(self, *a): pass
-http.server.HTTPServer(('%s', %d), H).serve_forever()
+Server(('%s', %d), H).serve_forever()
 PY
 HTTP_PID=$!
 echo "$WT_PID $HTTP_PID" > %s

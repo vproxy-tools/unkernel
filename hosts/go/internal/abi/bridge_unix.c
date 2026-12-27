@@ -137,6 +137,8 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
                          const char *initrd_path,
                          const uint8_t *initrd_bytes,
                          uint64_t initrd_len,
+                         const uint8_t *boot_spec,
+                         uint64_t boot_spec_len,
                          const char *cmdline,
                          uintptr_t vm_id,
                          uint32_t flags,
@@ -162,6 +164,8 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
     cfg.initrd_path  = initrd_path;
     cfg.initrd_bytes = initrd_bytes;
     cfg.initrd_len   = initrd_len;
+    cfg.boot_spec    = boot_spec;
+    cfg.boot_spec_len = boot_spec_len;
     cfg.cmdline      = cmdline;
     cfg.ops          = &ops;
     cfg.flags        = flags;

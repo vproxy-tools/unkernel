@@ -22,6 +22,8 @@ struct ukn_memory {
     __u64 pool_bytes, private_bytes, peak_private_bytes;
 };
 
+/* Detached private tmpfs, argument is MiB, returns a CLOEXEC root fd. */
+#define UKN_TMPFS _IO('U', 0xa6)
 #define UKN_CREATE _IOW('U', 0x90, struct ukn_config) /* returns a session fd */
 #define UKN_TRANSFER _IOW('U', 0x91, struct ukn_transfer) /* direct user-buffer slice transfer */
 #define UKN_PAUSE_SUBMISSIONS _IO('U', 0x92) /* session owner, 0/1 for queue tests */

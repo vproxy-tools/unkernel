@@ -814,7 +814,10 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
 
     uk_mutex_init(&vm->sec_io_lock);
     vm->nr_cpus = nr_cpus;
-    vm->cfg_flags = cfg->flags;
+    uk_config_t effective = *cfg;
+    if (table && vm_prepare_syscalls(vm, &effective, table, err_buf, err_cap) != 0)
+        goto fail;
+    vm->cfg_flags = effective.flags;
     vm->vcpus[0].vm = vm;
     vm->vcpus[0].cpu_id = 0;
 
@@ -823,12 +826,8 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
 
     uk_elf_loaded_t loaded;
     memset(&loaded, 0, sizeof(loaded));
-    if (uk_load_image(cfg, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0) {
-        uk_mutex_destroy(&vm->sec_io_lock);
-        free(vm->vcpus);
-        free(vm);
-        return NULL;
-    }
+    if (uk_load_image(&effective, &vm->vcpus[0].ctx, &loaded, err_buf, err_cap) != 0)
+        goto fail;
 
     vm->arena                 = loaded.arena;
 #ifdef UK_IOS
@@ -840,13 +839,20 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
     vm->vcpus[0].ctx.kernel_sp    = loaded.boot_stack_top_va;
     vm->vcpus[0].ctx.started      = 0;
     vm->refs = 1;
-    if (table && vm_attach_syscalls(vm, table, (struct uk_boot_info *)(uintptr_t)loaded.boot_info_va,
-                                    err_buf, err_cap) != 0) {
+    if (vm_attach_syscalls(vm, (struct uk_boot_info *)(uintptr_t)loaded.boot_info_va,
+                           err_buf, err_cap) != 0) {
         vm_release(vm);
         return NULL;
     }
     vm->state                 = UK_STATE_IDLE;
     return vm;
+
+fail:
+    vm_free_syscalls(vm);
+    uk_mutex_destroy(&vm->sec_io_lock);
+    free(vm->vcpus);
+    free(vm);
+    return NULL;
 }
 
 UK_API void uk_request_stop(uk_vm_t *vm)

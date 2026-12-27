@@ -15,6 +15,7 @@
 #define UK_DEV_SERIAL   10U
 #define UK_DEV_BT       11U
 #define UK_DEV_USB      12U
+#define UK_DEV_BOOT     13U
 
 /* blk (3 ops) */
 #define UK_OP_BLK_BLOCK_INFO                         1U

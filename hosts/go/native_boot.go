@@ -5,24 +5,11 @@ package unkernel
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"io"
-	"net"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
-
-	"unkernel-host/internal/vsock"
 )
-
-const nativeStdioVsockPort uint32 = 1023
-
-type nativeP9BootMount struct {
-	exportName string
-	guestPath  string
-	readOnly   bool
-}
 
 func appendBootKV(buf *bytes.Buffer, key, val string) {
 	if strings.ContainsRune(val, 0) {
@@ -34,57 +21,98 @@ func appendBootKV(buf *bytes.Buffer, key, val string) {
 	buf.WriteByte(0)
 }
 
-func buildNativeBootSpec(cfg Config, direct []MountConfig, p9Mounts []nativeP9BootMount, dataDev string) []byte {
-	var buf bytes.Buffer
-
-	var argv []string
-	if cfg.Init != "" {
-		argv = append(argv, cfg.Init)
-		argv = append(argv, cfg.InitArgs...)
-	} else if len(cfg.InitArgs) > 0 {
-		argv = append(argv, cfg.InitArgs...)
-	}
-
-	mode := cfg.PID1Mode
-	if mode == "" {
-		if len(argv) > 0 {
-			mode = "direct"
-		} else {
-			mode = "idle"
+// resolveBoot applies defaults to Start's private copy of Config once the
+// syscall mount targets have been canonicalized and validated.
+func (cfg *Config) resolveBoot(root *MountConfig) error {
+	if root == nil {
+		if cfg.NativeOnly {
+			return errors.New("unkernel: NativeOnly mode requires a rootfs --syscall-mount HOST_DIR:/[:rx|x]")
+		}
+		if cfg.Cmdline == "" {
+			cfg.Cmdline = DefaultCmdline
+		}
+	} else {
+		cfg.NativeOnly = root.NativeExec
+		cfg.InitrdPath, cfg.InitrdBytes, cfg.Distro = "", nil, ""
+		if cfg.Cmdline == "" {
+			mode := "rw"
+			if root.ReadOnly {
+				mode = "ro"
+			}
+			cfg.Cmdline = "console=hvc0 root=kwfile:1 rootfstype=kwfilefs " + mode + " bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none"
 		}
 	}
-	appendBootKV(&buf, "mode", mode)
+	hasInit := cfg.Init != "" || len(cfg.InitArgs) > 0
+	if cfg.PID1Mode == "" {
+		switch {
+		case hasInit:
+			cfg.PID1Mode = "direct"
+		case root != nil:
+			cfg.PID1Mode = "idle"
+		default:
+			cfg.PID1Mode = "system"
+		}
+	}
+	switch cfg.PID1Mode {
+	case "direct":
+		if !hasInit {
+			return errors.New("unkernel: direct mode requires an init program")
+		}
+	case "system":
+		if hasInit {
+			return errors.New("unkernel: system mode uses the root filesystem init, use direct for a custom command")
+		}
+	case "idle":
+	default:
+		return fmt.Errorf("unkernel: invalid PID1Mode %q", cfg.PID1Mode)
+	}
+	switch cfg.InitExit {
+	case "":
+		cfg.InitExit = "poweroff"
+		if root == nil && cfg.PID1Mode == "system" {
+			cfg.InitExit = "panic"
+		}
+	case "poweroff", "panic":
+	default:
+		return fmt.Errorf("unkernel: invalid InitExit %q (expected panic or poweroff)", cfg.InitExit)
+	}
+	if len(cfg.InitArgs) > 256 || (len(cfg.InitArgs) == 256 && cfg.Init != "") || len(cfg.Env) > 256 {
+		return errors.New("unkernel: at most 256 init arguments and environment entries")
+	}
+	switch cfg.Stdio {
+	case "":
+		cfg.Stdio = "console"
+	case "console":
+	case "pipes", "pty":
+		if cfg.DisableVsock || cfg.PID1Mode != "direct" {
+			return errors.New("unkernel: pipes and pty require direct PID 1 and vsock")
+		}
+	default:
+		return fmt.Errorf("unkernel: invalid stdio %q", cfg.Stdio)
+	}
+	return nil
+}
 
-	stdio := cfg.Stdio
-	if stdio == "" {
-		stdio = "console"
-	}
-	appendBootKV(&buf, "stdio", stdio)
+func exportedRoot(direct []MountConfig) bool {
+	return len(direct) != 0 && direct[0].GuestPath == "/"
+}
 
-	if cfg.NoTTYDaemon || cfg.DisableVsock {
-		appendBootKV(&buf, "tty_daemon", "0")
-	} else {
-		appendBootKV(&buf, "tty_daemon", "1")
+func buildBootSpec(cfg Config, direct []MountConfig, p9Mounts []bootMount, dataDev string) ([]byte, *bootStatus) {
+	var buf bytes.Buffer
+	// A plain system boot may use an arbitrary rdinit without kwbox.
+	// Request a handshake exactly when the launcher has work to do.
+	var status *bootStatus
+	if cfg.PID1Mode != "system" || len(direct) != 0 || len(p9Mounts) != 0 || cfg.SyscallNetNS != "" || cfg.Hostname != "" {
+		status = &bootStatus{result: make(chan error, 1)}
+		appendBootKV(&buf, "notify", "1")
 	}
-
-	if cfg.Workdir != "" {
-		appendBootKV(&buf, "workdir", cfg.Workdir)
+	if cfg.HostNet != "" {
+		appendBootKV(&buf, "host_net", cfg.HostNet)
 	}
-	if cfg.User != "" {
-		appendBootKV(&buf, "user", cfg.User)
-	}
+	appendBootKV(&buf, "init_exit", cfg.InitExit)
 	if cfg.Hostname != "" {
 		appendBootKV(&buf, "hostname", cfg.Hostname)
 	}
-	for _, e := range cfg.Env {
-		if e != "" {
-			appendBootKV(&buf, "env", e)
-		}
-	}
-	for _, a := range argv {
-		appendBootKV(&buf, "argv", a)
-	}
-
 	// Non-root kwfilefs exports (root "/" is export ID 1).
 	for i, m := range direct {
 		if m.GuestPath == "/" {
@@ -94,7 +122,16 @@ func buildNativeBootSpec(cfg Config, direct []MountConfig, p9Mounts []nativeP9Bo
 		if m.ReadOnly {
 			rw = "ro"
 		}
-		appendBootKV(&buf, "syscall_mount", strconv.Itoa(i+1)+" "+m.GuestPath+" "+rw)
+		source := strconv.Itoa(i + 1)
+		if m.Tmpfs {
+			rw += "," + m.TmpfsExec
+			if m.HostPath == "" {
+				source = "tmpfs"
+			} else {
+				source = "tmpfs:" + source
+			}
+		}
+		appendBootKV(&buf, "syscall_mount", source+" "+m.GuestPath+" "+rw)
 	}
 	for _, pm := range p9Mounts {
 		rw := "rw"
@@ -103,8 +140,44 @@ func buildNativeBootSpec(cfg Config, direct []MountConfig, p9Mounts []nativeP9Bo
 		}
 		appendBootKV(&buf, "mount_9p", pm.exportName+" "+pm.guestPath+" "+rw)
 	}
-	if dataDev != "" {
+	if status == nil {
+		return buf.Bytes(), nil
+	}
+
+	appendBootKV(&buf, "mode", cfg.PID1Mode)
+	appendBootKV(&buf, "stdio", cfg.Stdio)
+
+	// The distro's system init starts its own services. Exported roots
+	// rely on the launcher for the tty server and the data disk.
+	hasRoot := exportedRoot(direct)
+	if cfg.NoTTYDaemon || cfg.DisableVsock || (cfg.PID1Mode == "system" && !hasRoot) {
+		appendBootKV(&buf, "tty_daemon", "0")
+	} else {
+		appendBootKV(&buf, "tty_daemon", "1")
+	}
+
+	if hasRoot && dataDev != "" {
 		appendBootKV(&buf, "data_disk", dataDev+" /data")
+	}
+	if cfg.PID1Mode == "system" {
+		return buf.Bytes(), status
+	}
+	if cfg.Workdir != "" {
+		appendBootKV(&buf, "workdir", cfg.Workdir)
+	}
+	if cfg.User != "" {
+		appendBootKV(&buf, "user", cfg.User)
+	}
+	for _, e := range cfg.Env {
+		if e != "" {
+			appendBootKV(&buf, "env", e)
+		}
+	}
+	if cfg.Init != "" {
+		appendBootKV(&buf, "argv", cfg.Init)
+	}
+	for _, a := range cfg.InitArgs {
+		appendBootKV(&buf, "argv", a)
 	}
 
 	if cfg.NAT != nil && cfg.NetDevice == nil && cfg.WebTransport == nil {
@@ -120,105 +193,8 @@ func buildNativeBootSpec(cfg Config, direct []MountConfig, p9Mounts []nativeP9Bo
 		if dnsIP == "" {
 			dnsIP = "10.0.2.3"
 		}
-		appendBootKV(&buf, "net_ip", fmt.Sprintf("%s 255.255.255.0 %s %s", guestIP, gwIP, dnsIP))
+		appendBootKV(&buf, "net", fmt.Sprintf("static %s 255.255.255.0 %s %s", guestIP, gwIP, dnsIP))
 	}
 
-	hostNet := cfg.HostNet
-	if hostNet == "" && cfg.SyscallNetNS != "" {
-		hostNet = "netns:" + cfg.SyscallNetNS
-	}
-	if hostNet != "" {
-		appendBootKV(&buf, "host_net", hostNet)
-	}
-
-	return buf.Bytes()
-}
-
-type nativeStdioServer struct {
-	ln     net.Listener
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	wg     sync.WaitGroup
-	once   sync.Once
-}
-
-func startNativeStdioServer(vh *vsock.Host, stdin io.Reader, stdout, stderr io.Writer) (*nativeStdioServer, error) {
-	ln, err := vh.Listen(nativeStdioVsockPort)
-	if err != nil {
-		return nil, fmt.Errorf("unkernel: listen stdio vsock:%d: %w", nativeStdioVsockPort, err)
-	}
-	if stdout == nil {
-		stdout = io.Discard
-	}
-	if stderr == nil {
-		stderr = io.Discard
-	}
-	s := &nativeStdioServer{
-		ln:     ln,
-		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
-	}
-	go s.acceptLoop()
-	return s, nil
-}
-
-func (s *nativeStdioServer) acceptLoop() {
-	for {
-		c, err := s.ln.Accept()
-		if err != nil {
-			return
-		}
-		s.wg.Add(1)
-		go s.handleConn(c)
-	}
-}
-
-func (s *nativeStdioServer) handleConn(c net.Conn) {
-	defer s.wg.Done()
-	defer c.Close()
-
-	var kind [1]byte
-	if _, err := io.ReadFull(c, kind[:]); err != nil {
-		return
-	}
-	if _, err := c.Write([]byte{'G'}); err != nil {
-		return
-	}
-	switch kind[0] {
-	case 'I':
-		if s.stdin != nil {
-			go func() {
-				_, _ = io.Copy(c, s.stdin)
-				if cw, ok := c.(interface{ CloseWrite() error }); ok {
-					_ = cw.CloseWrite()
-				}
-			}()
-		} else if cw, ok := c.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		_, _ = io.Copy(s.stdout, c)
-	case 'E':
-		_, _ = io.Copy(s.stderr, c)
-	}
-}
-
-func (s *nativeStdioServer) Close() {
-	s.once.Do(func() {
-		_ = s.ln.Close()
-	})
-}
-
-func (s *nativeStdioServer) WaitDrain(timeout time.Duration) {
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		s.Close()
-	}
+	return buf.Bytes(), status
 }

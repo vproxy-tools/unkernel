@@ -12,7 +12,7 @@
 #include "uk_device_req.h"
 #include "uk_syscall_types.h"
 
-#define UK_RUNTIME_ABI_VERSION 5U
+#define UK_RUNTIME_ABI_VERSION 6U
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -30,6 +30,7 @@
 #define UK_IMG_FLAG_NATIVE         (1U << 12)
 #define UK_IMG_FLAG_USER_ABI_X64   (1U << 13)
 #define UK_IMG_FLAG_NO_EMU         (1U << 14)
+#define UK_IMG_FLAG_KWBOX          (1U << 15) /* can start the embedded AArch64 launcher */
 
 #define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)
 #define UK_BOOT_FLAG_HOST_SOCKET    (1U << 1)
@@ -37,6 +38,8 @@
 #define UK_BOOT_FLAG_WIDE_INO       (1U << 3)
 #define UK_BOOT_FLAG_NATIVE         (1U << 4)
 #define UK_BOOT_FLAG_NATIVE_ONLY    (1U << 5)
+#define UK_BOOT_FLAG_NATIVE_ROOTFS  (1U << 6) /* Host installed an isolated interpreter root */
+#define UK_BOOT_FLAG_KWBOX          (1U << 7) /* initrd slot carries a static AArch64 ELF */
 
 struct uk_host_socket_req {
     uint32_t size, op, reserved;
@@ -197,7 +200,7 @@ struct uk_boot_info {
     uint64_t host_vcpu;           /* Opaque CPU 0 handle returned verbatim to yield_entry */
     uint64_t host_page_size;     /* bytes, required when reporting */
     uint64_t yield_entry;         /* uk_yield_fn_t (SysV x64 / AAPCS64 callable) */
-    uint64_t boot_spec_gpa;       /* Native-Only NUL-delimited key=val boot spec GPA (0 if none) */
+    uint64_t boot_spec_gpa;       /* NUL-delimited key=val boot spec GPA (0 if none) */
     uint64_t boot_spec_size;
 };
 

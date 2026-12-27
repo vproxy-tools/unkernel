@@ -87,6 +87,7 @@ type Options struct {
 	KernelPath           string
 	InitrdPath           string
 	InitrdBytes          []byte
+	BootSpec             []byte
 	Cmdline              string
 	MemoryBytes          uint64
 	CPUs                 uint32
@@ -220,6 +221,9 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	if opts.DisablePageReporting {
 		flags |= abi.CfgFlagNoPageReporting
 	}
+	if opts.Syscalls.NativeStage {
+		flags |= abi.CfgFlagNativeStage
+	}
 	if opts.NativeOnly {
 		flags |= abi.CfgFlagNativeOnly
 	}
@@ -230,6 +234,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 		KernelPath:  opts.KernelPath,
 		InitrdPath:  opts.InitrdPath,
 		InitrdBytes: opts.InitrdBytes,
+		BootSpec:    opts.BootSpec,
 		Cmdline:     opts.Cmdline,
 		Ops:         ops,
 		Flags:       flags,
@@ -522,6 +527,9 @@ func (vm *VM) ResumeOnceForTest() abi.Exit {
 	}
 	return vm.lib.ResumeOut(vm.handle)
 }
+
+// Done closes after the final callback and exit result have been published.
+func (vm *VM) Done() <-chan struct{} { return vm.cpu0Done }
 
 // Wait blocks until the VM exits or ctx is cancelled.
 func (vm *VM) Wait(ctx context.Context) (ExitResult, error) {

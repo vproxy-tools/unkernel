@@ -79,6 +79,12 @@ def network():
             assert conn.makefile('rb').readline() == b'host\n'
         response.result()
         run(f"""
+            tr '\\0' '\\n' < /proc/kw-boot | grep -qx host_net=init
+            {send}
+        """, '--host-net=init', distro='debian')
+        with tcp.accept()[0] as conn:
+            assert conn.makefile('rb').readline() == b'host\n'
+        run(f"""
             test "$(ls /run/netns)" = worknet
             if kwbox syscall-netns worknet; then exit 20; fi
             ip netns add plain
@@ -102,7 +108,7 @@ def network():
             ip netns add plain
             ip -n plain link set lo up
             if plain {send}; then exit 26; fi
-        """, '--syscall-netns=worknet', distro='debian')
+        """, '--host-net=netns:worknet', distro='debian')
         with tcp.accept()[0] as conn:
             assert conn.makefile('rb').readline() == b'host\n'
 
@@ -214,6 +220,23 @@ def links(root):
     """, direct + ':ro', distro='debian', user='1000')
 
 
+def early_mounts(root):
+    # Distro services and base sysinit must not shadow explicit exports.
+    for distro in ('none', 'alpine', 'debian'):
+        for name in ('tmp', 'run', 'shm'):
+            path = root / distro / name
+            path.mkdir(parents=True)
+            (path / 'probe').write_text(name)
+        run("""
+            test "$(hostname)" = early-boot
+            test "$(cat /tmp/probe)" = tmp
+            test "$(cat /run/probe)" = run
+            test "$(cat /dev/shm/probe)" = shm
+        """, '--hostname=early-boot', f'--mount={root}/{distro}/tmp:/tmp',
+            f'--syscall-mount={root}/{distro}/run:/run',
+            f'--syscall-mount={root}/{distro}/shm:/dev/shm', distro=distro)
+
+
 def mounts(root):
     direct = f'--syscall-mount={root}:/work'
     readonly = f'--syscall-mount={root}:/refs:ro'
@@ -267,13 +290,28 @@ def mounts(root):
     assert (root / 'output').read_bytes() == b'new\n'
     assert not (root / 'x').exists()
     for args in [('--syscall-netns',), ('--syscall-netns=',), ('--syscall-netns=..',),
-                 ('--syscall-netns=a/b',), (direct, direct), (direct, f'--mount={root}:/work'),
+                 ('--syscall-netns=a/b',), ('--host-net=netns:..',), ('--init-exit=unknown',), (direct, direct), (direct, f'--mount={root}:/work'),
                  (direct, f'--syscall-mount={root}:/work/nested'),
                  (direct, f'--syscall-mount={root}/input:/bad')]:
         run('true', *args, reject=True)
 
 
+def init_exit():
+    # A false applet as PID 1 has no shutdown logic. The action belongs to
+    # the host boot policy and must not be overridable from the command line.
+    for action, status in [([], 253), (['--init-exit=panic'], 253),
+                           (['--init-exit=poweroff'], 1)]:
+        cmd = [sys.argv[1], '--dll', sys.argv[2], '--cpus', str(cpus), '--console',
+               '--no-net', '--distro=none', '--timeout=15s', *action,
+               '--cmdline=console=hvc0 rdinit=/bin/false init_exit=poweroff']
+        res = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        assert res.returncode == status, (cmd, res.returncode, res.stdout[-500:], res.stderr[-500:])
+        assert (b'Attempted to kill init' in res.stdout + res.stderr) == (status == 253), res
+    print(f'PASS Hybrid PID 1 cpus={cpus} default, panic and poweroff')
+
+
 for cpus in (1, 2):
+    init_exit()
     run('test ! -e /run/netns/hostnet', distro='none')
     run('test -r /run/netns/hostnet && nsenter --net=/run/netns/hostnet ip link show lo',
         '--syscall-netns=hostnet', distro='none')
@@ -281,9 +319,159 @@ for cpus in (1, 2):
         identities(Path(tmp).resolve())
     network()
     with TemporaryDirectory() as tmp:
+        early_mounts(Path(tmp).resolve())
         mounts(Path(tmp).resolve())
     with TemporaryDirectory() as tmp:
         links(Path(tmp).resolve())
     with TemporaryDirectory() as tmp:
         create_links(Path(tmp).resolve())
     print(f'PASS Go CLI cpus={cpus} netns, kwfilefs, symlinks, ELF, 9P and startup errors')
+
+
+def init_modes(cpus):
+    common = [sys.argv[1], '--dll', sys.argv[2], '--no-net', '--cpus', str(cpus),
+              '--timeout', '35s', '--hostname', 'kw-init-test']
+    for distro in ('none', 'alpine', 'debian'):
+        cmd = [*common, '--distro', distro]
+        for mode in ('idle', 'system'):
+            result = subprocess.run([*cmd, '--pid1-mode', mode, '--user', 'root',
+                                     '--exec', 'hostname'], capture_output=True, timeout=45)
+            assert result.returncode == 0 and result.stdout == b'kw-init-test\n', result
+        result = subprocess.run([*cmd, '--stdio', 'pipes', '--no-tty-daemon',
+                                 '--env', 'CHECK=direct', '--workdir', '/tmp', '--user', '1201:1202',
+                                 '--', '/bin/sh', '-ec',
+                                 'test $$ = 1; test "$(id -u):$(id -g)" = 1201:1202; '
+                                 'echo "$PWD:$CHECK"; cat; echo err >&2; exit 43'],
+                                input=b'stdin\n', capture_output=True, timeout=45)
+        assert (result.returncode, result.stdout, result.stderr) == (43, b'/tmp:direct\nstdin\n', b'err\n'), result
+        result = subprocess.run([*cmd, '--pid1-mode', 'direct', '--stdio', 'pty',
+                                 '--init', '/bin/sh', '--', '-ec',
+                                 'test $$ = 1; test -t 0; read line; echo "got $line" >&2; exit 9'],
+                                input=b'input\n', capture_output=True, timeout=45)
+        assert result.returncode == 9 and b'got input' in result.stdout and not result.stderr, result
+    result = subprocess.run([*common, '--distro=none', '--init-exit=panic', '--stdio=pipes',
+                             '--', '/bin/sh', '-c', 'echo last; exit 51'],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    assert result.returncode == 253 and result.stdout == b'last\n', result
+    for args in [['--pid1-mode=bad'], ['--pid1-mode=direct'], ['--pid1-mode=idle', '--stdio=pipes'],
+                 ['--pid1-mode=system', '--init=/bin/sh']]:
+        res = subprocess.run([*common, *args], capture_output=True, timeout=10)
+        assert res.returncode and b'start failed' in res.stderr, res
+    print(f'PASS Hybrid init modes cpus={cpus} direct, idle, system, PTY, pipes and invalid options')
+
+
+for count in (1, 2):
+    init_modes(count)
+
+
+def temporary_filesystems():
+    for distro in ('none','alpine'):
+        run("""
+            for dir in /tmp /run /dev/shm /extra/empty; do
+                grep -q " $dir kwfilefs " /proc/mounts
+                test "$(grep -c " $dir " /proc/mounts)" = 1
+                test ! -e "$dir/marker"
+                echo ok >"$dir/marker"
+            done
+            test "$(stat -c %a /run)" = 755 && test -d /run/lock
+            test "$(stat -c %a /tmp)" = 1777
+            test "$(stat -c %a /dev/shm)" = 1777
+            grep -q " /guest tmpfs " /proc/mounts
+            if touch /guest/fail; then exit 1; fi
+            mkfifo /tmp/fifo
+            echo yes >/tmp/fifo & test "$(cat /tmp/fifo)" = yes
+        """, '--tmpfs-backend=host', '--mount=type=tmpfs,target=/extra/empty',
+            '--mount=type=tmpfs,target=/guest,backend=guest,ro', distro=distro)
+    run("""
+        grep -q " /tmp kwfilefs " /proc/mounts
+        grep -q " /run tmpfs " /proc/mounts
+        grep -q " /dev/shm tmpfs " /proc/mounts
+        test ! -e /tmp/marker
+        test "$(stat -c %a /run)" = 755
+        test -d /run/lock
+    """, '--tmpfs-backend=guest', '--mount=type=tmpfs,target=/tmp,backend=host',
+        '--mount=type=tmpfs,target=/run', distro='none')
+    for arg in ['--tmpfs-backend=bad', '--tmpfs-exec=scratch', '--mount=type=tmpfs,target=/',
+                '--mount=type=tmpfs,target=/work,source=.', '--mount=type=tmpfs,target=/work,backend=bad']:
+        run('true', arg, distro='none', reject=True)
+    print(f'PASS Hybrid tmpfs cpus={cpus} defaults, overrides, permissions and lifetime')
+
+
+if sys.platform.startswith('linux') and Path('/proc/unkernel').exists():
+    for cpus in (1, 2):
+        temporary_filesystems()
+
+
+def data_mounts(cpus, root):
+    with TemporaryDirectory() as d:
+        disk = Path(d) / 'data.img'
+        common = [sys.argv[1], '--dll', sys.argv[2], '--cpus', str(cpus),
+                  '--data', disk, '--no-net', '--timeout=45s', '--stdio=pipes']
+        for mode, opts in [('hybrid', ['--distro=alpine']), ('native', ['--syscall-mount', f'{root}:/:rx'])]:
+            result = subprocess.run([*common, *opts, '--', '/bin/sh', '-ec', """
+                for m in /dev /proc /sys /dev/pts /dev/shm /run /tmp /data; do
+                    test "$(grep -c " $m " /proc/mounts)" = 1 || { cat /proc/mounts; exit 1; }
+                done
+                grep -q ' /data ext4 .*noatime' /proc/mounts
+                test "$(cat /proc/sys/vm/dirty_writeback_centisecs)" = 100
+                if test "$1" = hybrid; then
+                    echo persistent >/data/probe
+                else
+                    test "$(cat /data/probe)" = persistent
+                fi
+            """, 'check', mode], stdin=subprocess.DEVNULL, capture_output=True, timeout=55)
+            assert result.returncode == 0, result
+    print(f'PASS shared data disk cpus={cpus} single mounts and persistence')
+
+
+if root := os.environ.get('UK_P1_MUSL_ROOTFS'):
+    for cpus in (1, 2):
+        data_mounts(cpus, root)
+
+
+def hybrid_root(cpus, root):
+    # A missing initrd and distro must not be opened. No kwbox or /init
+    # needs installing in the unmodified, read-only Alpine directory.
+    common = [sys.argv[1], '--dll', sys.argv[2], '--no-net', '--timeout=35s',
+              '--cpus', str(cpus), '--distro=missing', '--initrd=/missing/base.cpio']
+    ro = [*common, '--syscall-mount', f'{root}:/:ro']
+    result = subprocess.run([*ro, '--stdio=pipes', '--user=1234:1235', '--workdir=/tmp',
+                             '--', '/bin/sh', '-ec', """
+        test $$ = 1
+        test "$(id -u):$(id -g)" = 1234:1235
+        test "$PWD" = /tmp
+        test ! -e /run/kw-lower && test ! -e /usr/bin/kwbox
+        grep -q '^kwfile:1 / kwfilefs ro,' /proc/mounts
+        test -x /lib/ld-musl-aarch64.so.1
+        echo HELLO; cat; exit 53
+    """], input=b'input\n', capture_output=True, timeout=45)
+    assert (result.returncode, result.stdout, result.stderr) == (53, b'HELLO\ninput\n', b''), result
+    result = subprocess.run([*ro, '--stdio=pipes', '--', '/missing'],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    assert result.returncode == 127 and b'boot exec' in result.stderr, result
+    with TemporaryDirectory() as tmp:
+        import shutil
+        tools = Path(tmp, 'tools')
+        tools.mkdir()
+        shutil.copy2(Path(os.environ['UK_P14_STAGE']), tools / 'stage')
+        rw = Path(tmp, 'root')
+        shutil.copytree(root, rw, symlinks=True)
+        before = set(rw.iterdir())
+        result = subprocess.run([*common, '--syscall-mount', f'{rw}:/:ro',
+                                 '--syscall-mount', f'{tools}:/tools:rx', '--user=root',
+                                 '--exec', 'if touch /probe 2>/dev/null; then exit 1; fi; /tools/stage ok'],
+                                capture_output=True, timeout=45)
+        assert result.returncode == 0 and result.stdout == b'STAGED\n', result
+        assert set(rw.iterdir()) == before
+        result = subprocess.run([*common, '--syscall-mount', f'{rw}:/:rw',
+                                 '--pid1-mode=idle', '--exec', 'echo hello >/probe; cat /probe'],
+                                capture_output=True, timeout=45)
+        assert result.returncode == 0 and result.stdout == b'hello\n', result
+        assert set(rw.iterdir()) == before | {rw / 'probe'} and (rw / 'probe').read_text() == 'hello\n'
+        assert not (rw / 'usr/bin/kwbox').exists()
+    print(f'PASS Hybrid exported root cpus={cpus} direct, idle, credentials, dynamic ELF and native tools')
+
+
+if root := os.environ.get('UK_P14_ROOTFS'):
+    for cpus in (1, 2):
+        hybrid_root(cpus, root)

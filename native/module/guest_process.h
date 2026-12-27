@@ -13,14 +13,10 @@ static bool notrace native_process_direct(struct binding *b, unsigned int nr, st
 {
 	unsigned long args[6];
 
-	/* Linux limits setpgid to the caller and its own unexeced
-	 * children, and refuses to join a group in another session.
-	 */
 	switch (nr) {
 #ifdef __NR_getpgrp
 	case __NR_getpgrp:
 #endif
-	case __NR_setpgid:
 	case __NR_wait4:
 		return true;
 	case __NR_getpgid:

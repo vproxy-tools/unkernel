@@ -7,7 +7,7 @@ package abi
 import "unsafe"
 
 const (
-	PublicABIVersion uint32 = 3
+	PublicABIVersion uint32 = 4
 	DeviceABIVersion uint32 = 1
 	DeviceMaxArgs    uint32 = 8
 	DeviceOpCount    int    = 63
@@ -27,6 +27,7 @@ const (
 	DevSerial   uint32 = 10
 	DevBT       uint32 = 11
 	DevUSB      uint32 = 12
+	DevBoot     uint32 = 13
 )
 
 // blk (3 ops)
@@ -161,8 +162,8 @@ const (
 	_ uint = 72 - uint(unsafe.Offsetof(HostOps{}.DeviceCall))
 	_ uint = uint(unsafe.Offsetof(HostOps{}.DeviceCall)) - 72
 
-	_ uint = 72 - uint(unsafe.Sizeof(Config{}))
-	_ uint = uint(unsafe.Sizeof(Config{})) - 72
+	_ uint = 88 - uint(unsafe.Sizeof(Config{}))
+	_ uint = uint(unsafe.Sizeof(Config{})) - 88
 	_ uint = 56 - uint(unsafe.Offsetof(Config{}.Ops))
 	_ uint = uint(unsafe.Offsetof(Config{}.Ops)) - 56
 	_ uint = 64 - uint(unsafe.Offsetof(Config{}.Flags))

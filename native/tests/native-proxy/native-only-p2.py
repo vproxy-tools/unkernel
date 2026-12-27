@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 unkernel contributors
 """Verify P2 Native-Only mode: rootless credential virtualization (xattr + mem fallback),
-/tmp executable & memfd_create+fexecve (UKN_STAGE_MEMFD), --tmpfs-exec=scratch, and
+/tmp executable & memfd_create+fexecve (UKN_STAGE_MEMFD), a user-supplied /tmp, and
 3-layer nested Native-Only (U0 -> U1 -> U2) across musl and glibc, UP and SMP."""
 
 import argparse
 import os
 from pathlib import Path
 import platform
+import select
 import shutil
+import time
 import struct
 import subprocess
 import tempfile
@@ -44,7 +46,7 @@ def make_foreign_elf(path: Path):
 
 
 def build_static_helpers(out_dir: Path):
-    """Build two freestanding static host-arch ELF helpers with zero libc deps:
+    """Build a shared-memory test and two libc-free ELF helpers:
     1) static_hello: prints 'STATIC_MEMFD_OK\\n' and exits 19
     2) memfd_exec: reads argv[1] into memfd_create() and runs execveat(AT_EMPTY_PATH)
        with argv[1..] (works identically on musl and glibc rootfs!).
@@ -52,6 +54,8 @@ def build_static_helpers(out_dir: Path):
     cc = shutil.which('gcc') or shutil.which('clang') or shutil.which('cc')
     assert cc, 'need C compiler to build P2 test helpers'
 
+    subprocess.run([cc, '-static', '-Wall', '-Werror', '-O2',
+                    Path(__file__).with_name('host-tmpfs.c'), '-o', out_dir / 'host-tmpfs'], check=True)
     hello_src = r"""
 #include <sys/syscall.h>
 static long sc3(long nr, long a0, long a1, long a2) {
@@ -312,7 +316,59 @@ def test_rootless_creds(cli, dll, kernel, rootfs_dir, distro_kind, cpus, work_di
 
 
 def test_tmpfs_and_memfd_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, helpers_dir: Path):
-    # 1. Default --tmpfs-exec=shmem: dynamic ELF in /tmp, static ELF in /tmp,
+    before = read_counters()
+    base = [
+        cli, '--no-net', '--no-tty-daemon', '--memory', '256', '--cpus', str(cpus),
+        '--stdio=pipes', '--dll', dll, '--kernel', kernel,
+        '--syscall-mount', f'{rootfs_dir}:/:rx',
+        '--syscall-mount', f'{helpers_dir}:/helpers:rx', '--', '/bin/sh', '-ec',
+    ]
+    script = """
+        for dir in /tmp /run /dev/shm; do
+            grep -q " $dir kwfilefs rw,nosuid,nodev" /proc/mounts
+            mode=1777
+            if test "$dir" = /run; then mode=755; fi
+            test "$(stat -c '%u:%g:%a' "$dir")" = "0:0:$mode"
+            set -- $(stat -f -c '%t %b %S' "$dir")
+            test "$1" = 1021994
+            test "$(($2 * $3))" -eq 268435456
+            mkdir "$dir/sub"
+            cd "$dir/sub"
+            test "$(/bin/pwd)" = "$dir/sub"
+            mkfifo fifo
+            test -p fifo
+        done
+        cp -L /bin/echo /tmp/echo
+        test "$(/tmp/echo DYNAMIC)" = DYNAMIC
+        cp /helpers/static_hello /tmp/static_hello
+        rc=0
+        out=$(/tmp/static_hello) || rc=$?
+        test "$rc:$out" = "19:STATIC_MEMFD_OK"
+        /helpers/host-tmpfs
+        echo HOST_TMPFS_OK
+    """
+    p = subprocess.run(base + [script], capture_output=True, text=True, timeout=45)
+    assert p.returncode == 0 and 'HOST_TMPFS_OK' in p.stdout, p
+    check_counters(before, f'tmpfs-host-{distro_kind}-{cpus}')
+    if distro_kind == 'musl':
+        before = read_counters()
+        with subprocess.Popen(base + ['touch /tmp/private; echo READY; exec sleep 60'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            try:
+                assert select.select([first.stdout], [], [], 25)[0]
+                assert first.stdout.readline().strip() == 'READY'
+                p = subprocess.run(base + ['test ! -e /tmp/private'], capture_output=True, timeout=25)
+                assert p.returncode == 0, p
+            finally:
+                first.kill()
+                first.communicate(timeout=10)
+        for _ in range(100):
+            if not read_counters().get('sessions'):
+                break
+            time.sleep(.05)
+        check_counters(before, f'tmpfs-isolation-{cpus}')
+
+    # Explicit --tmpfs-backend=guest: dynamic ELF in /tmp, static ELF in /tmp,
     #    memfd_create+execveat(AT_EMPTY_PATH) for BOTH dynamic & static ELFs,
     #    shebang script in /tmp, and foreign ELF rejection in /tmp.
     before = read_counters()
@@ -338,7 +394,7 @@ def test_tmpfs_and_memfd_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, h
     cmd = [
         cli, '--native-only', '--no-net', '--no-tty-daemon',
         '--memory', '256', '--cpus', str(cpus),
-        '--stdio=pipes', '--tmpfs-exec=shmem',
+        '--stdio=pipes', '--tmpfs-backend=guest',
         '--dll', dll, '--kernel', kernel,
         '--syscall-mount', f'{rootfs_dir}:/:rx',
         '--syscall-mount', f'{helpers_dir}:/helpers:rx',
@@ -349,35 +405,31 @@ def test_tmpfs_and_memfd_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, h
     assert 'TMPFS_MEMFD_ALL_OK' in p.stdout, p.stdout
     check_counters(before, f'tmpfs-shmem-{distro_kind}-{cpus}')
 
-    # 2. --tmpfs-exec=scratch: /tmp is kwfilefs, executes ELF directly, cleans host temp dir on exit
-    before_dirs = set(Path(tempfile.gettempdir()).glob('unkernel-tmp-*'))
+    # A caller-supplied execution directory overrides only /tmp.
     before = read_counters()
-    script_scratch = (
-        'set -e; '
-        'grep -q " /tmp kwfilefs " /proc/mounts; '
-        'test "$(stat -c %a /tmp)" = 1777; '
-        'src_echo=$([ -e /bin/echo ] && echo /bin/echo || echo /usr/bin/echo); '
-        'cp -L "$src_echo" /tmp/echo; chmod 755 /tmp/echo; '
-        'test "$(/tmp/echo SCRATCH_TMP_OK)" = "SCRATCH_TMP_OK"; '
-        'echo "TMPFS_SCRATCH_OK"'
-    )
-    cmd_scratch = [
-        cli, '--native-only', '--no-net', '--no-tty-daemon',
-        '--memory', '256', '--cpus', str(cpus),
-        '--stdio=pipes', '--tmpfs-exec=scratch',
-        '--dll', dll, '--kernel', kernel,
-        '--syscall-mount', f'{rootfs_dir}:/:rx',
-        '--', '/bin/sh', '-c', script_scratch,
-    ]
-    ps = subprocess.run(cmd_scratch, capture_output=True, text=True, timeout=45)
-    assert ps.returncode == 0, f'tmpfs-scratch ({distro_kind} {cpus}vCPU) rc={ps.returncode}\nout={ps.stdout}\nerr={ps.stderr}'
-    assert 'TMPFS_SCRATCH_OK' in ps.stdout, ps.stdout
-    check_counters(before, f'tmpfs-scratch-{distro_kind}-{cpus}')
-    after_dirs = set(Path(tempfile.gettempdir()).glob('unkernel-tmp-*'))
-    leaked = after_dirs - before_dirs
-    assert not leaked, f'leaked scratch /tmp dirs: {leaked}'
-
-    print(f'[PASS] tmpfs-exec+memfd ({distro_kind:5s}, {cpus}vCPU, shmem + scratch)')
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp).chmod(0o1777)
+        cmd = [
+            cli, '--no-net', '--no-tty-daemon', '--memory', '256', '--cpus', str(cpus),
+            '--stdio=pipes', '--tmpfs-backend=guest', '--dll', dll, '--kernel', kernel,
+            '--syscall-mount', f'{rootfs_dir}:/:rx', '--syscall-mount', f'{tmp}:/tmp:x',
+            '--tmpfs-exec=noexec',
+            '--mount', 'type=tmpfs,target=/other,backend=host,exec=native',
+            '--mount', 'type=tmpfs,target=/blocked,backend=host',
+            '--', '/bin/sh', '-ec',
+            'grep -q " /tmp kwfilefs " /proc/mounts; grep -q " /other kwfilefs " /proc/mounts; '
+            'grep -q " /run tmpfs " /proc/mounts; test "$(stat -c %a /tmp)" = 1777; '
+            'src_echo=$([ -e /bin/echo ] && echo /bin/echo || echo /usr/bin/echo); '
+            'cp -L "$src_echo" /tmp/echo; chmod 755 /tmp/echo; /tmp/echo OK >/tmp/out; '
+            'for d in /blocked /run; do cp /tmp/echo "$d/echo"; chmod 755 "$d/echo"; '
+            'if "$d/echo" FAIL 2>/dev/null; then exit 1; else test "$?" = 126; fi; done; '
+            'cp /tmp/echo /other/echo; chmod 755 /other/echo; /other/echo HOST_OK',
+        ]
+        ps = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        assert ps.returncode == 0 and ps.stdout == 'HOST_OK\n', ps
+        assert Path(tmp, 'out').read_text() == 'OK\n'
+    check_counters(before, f'tmpfs-dir-{distro_kind}-{cpus}')
+    print(f'[PASS] tmpfs+memfd ({distro_kind:5s}, {cpus}vCPU, host + guest + directory)')
 
 
 def test_nested_3layer(cli, dll, kernel, glibc_rootfs: Path, musl_rootfs: Path, cpus, nest_bin: Path, inner='glibc'):

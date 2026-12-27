@@ -53,8 +53,11 @@
 #endif
 
 typedef int tool_main(int argc, char **argv);
-#ifdef KWBOX_NATIVE_ONLY
-tool_main kwinit_main, kwtty_main, kw9p_main, kwnetns_main;
+tool_main kwtty_main, kw9p_main, kwnetns_main, kwboot_main;
+tool_main kwinit_main;
+#ifndef KWBOX_EMBEDDED
+tool_main kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
+#endif
 
 static int umount_main(int argc, char **argv)
 {
@@ -71,8 +74,17 @@ static int umount_main(int argc, char **argv)
 
 static int shutdown_main(int argc, char **argv)
 {
-	(void)argc;
-	(void)argv;
+	if (argc == 1) {
+		/* Preserve the distro shutdown hooks when it owns PID 1. */
+		if (!access("/usr/local/sbin/poweroff", X_OK))
+			execl("/usr/local/sbin/poweroff", "poweroff", (char *)NULL);
+		else
+			execlp("poweroff", "poweroff", (char *)NULL);
+		perror("poweroff");
+		return 1;
+	}
+	if (argc != 2 || strcmp(argv[1], "managed"))
+		return 2;
 	/* Signal PID 1 gracefully; if still alive after brief grace, power off. */
 	(void)kill(1, SIGTERM);
 	usleep(100000);
@@ -82,28 +94,21 @@ static int shutdown_main(int argc, char **argv)
 }
 
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
-	{ "init", "kwinit", kwinit_main },
+	{ "configure", "kwboot", kwboot_main },
 	{ "tty", "kwtty", kwtty_main },
 	{ "9p", "kw9p", kw9p_main },
 	{ "syscall-mount", "kwfilefs", kw9p_main },
 	{ "syscall-netns", "kwnetns", kwnetns_main },
 	{ "umount", "umount", umount_main },
 	{ "shutdown", "shutdown", shutdown_main },
-};
-#else
-tool_main kwtty_main, kw9p_main, kwnetns_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
-
-/* kwbox's name for each, and the program's own (argv[0], comm). */
-static const struct { const char *name, *prog; tool_main *main; } tools[] = {
-	{ "tty", "kwtty", kwtty_main }, { "9p", "kw9p", kw9p_main },
+	{ "init", "kwinit", kwinit_main },
+#ifndef KWBOX_EMBEDDED
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
 	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
 	{ "hotplug", "kwhotplug", kwhotplug_main },
-	{ "syscall-mount", "kwfilefs", kw9p_main },
-	{ "syscall-netns", "kwnetns", kwnetns_main },
 	{ "vtest", "vtest-bridge", vtest_bridge_main },
-};
 #endif
+};
 
 static uint32_t le32(const unsigned char *p)
 {
@@ -169,7 +174,7 @@ int main(int argc, char **argv)
 	const char *base = argc ? strrchr(argv[0], '/') : NULL;
 
 	base = base ? base + 1 : argc ? argv[0] : "kwbox";
-#ifdef KWBOX_NATIVE_ONLY
+#ifdef KWBOX_EMBEDDED
 	if (!strcmp(base, "kwinit"))
 		return kwinit_main(argc, argv);
 	if (argc <= 1 && getpid() == 1)

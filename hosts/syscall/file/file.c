@@ -249,7 +249,8 @@ int64_t uk_host_file_ring(void *opaque, uk_syscall_req_t *req)
 
 /* Return only the suffix of the current directory under the same pinned
  * export. An external move must never turn a stale name into authority. */
-static int relative_name(const struct file_export *root, host_file_t dir, char *path)
+static int relative_name(struct file_queue *q, const struct file_export *root,
+                         host_file_t dir, char *path)
 {
     char prefix[UK_FILE_MAX_INLINE];
     int rc = file_getcwd(root->fd, prefix);
@@ -264,7 +265,9 @@ static int relative_name(const struct file_export *root, host_file_t dir, char *
         return -116;
     n += path[n] == '/';
     memmove(path, path + n, strlen(path + n) + 1);
-    return 0;
+    /* Detached tmpfs paths in /proc/self/fd are relative to the mount.
+     * Check identity from the pinned export, never the host's /. */
+    return file_verify_directory(q, root->fd, path, dir);
 }
 
 /* A stable object, including the eventual CLOSE, is allocated before
@@ -298,8 +301,7 @@ static int open_object(struct file_queue *q, struct file_job *job, host_file_t b
             bool at_root = !file_same(o->fd, o->root->fd);
             if (parent && !at_root) {
                 char path[UK_FILE_MAX_INLINE];
-                if (relative_name(o->root, o->fd, path) ||
-                    file_verify_directory(q, o->root->fd, path, o->fd)) {
+                if (relative_name(q, o->root, o->fd, path)) {
                     file_close_object(q, o);
                     free(o);
                     return -116;
@@ -421,9 +423,9 @@ int file_close_object(struct file_queue *q, struct file_object *o)
     return rc ? rc : closed;
 }
 
-static int getcwd_object(struct file_job *job, host_file_t fd)
+static int getcwd_object(struct file_queue *q, struct file_job *job, host_file_t fd)
 {
-    int rc = relative_name(job->root, fd, job->data);
+    int rc = relative_name(q, job->root, fd, job->data);
     if (rc)
         return rc;
     size_t len = strlen(job->data) + 1;
@@ -442,7 +444,7 @@ static int execute_at(struct file_queue *q, struct file_job *job, host_file_t ba
     case UK_HOST_FILE_OP_CHDIR:
         return open_object(q, job, base);
     case UK_HOST_FILE_OP_GETCWD:
-        return getcwd_object(job, base);
+        return getcwd_object(q, job, base);
     case UK_HOST_FILE_OP_ACCESS:
         return file_access(q, base, job->path, job->flags, job->mode);
     case UK_HOST_FILE_OP_CHMOD:
