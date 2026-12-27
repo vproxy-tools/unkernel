@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 unkernel contributors
-"""Verify shared-table clone and multi-threaded exec rejections."""
+"""Verify shared-table clone restrictions and multithreaded exec rollback."""
 import argparse
 import os
 from pathlib import Path
@@ -62,7 +62,8 @@ def check(cpus):
                '--cpus', str(cpus), '--distro', 'none', '--user', 'root',
                '--syscall-mount', f'{rx}:/rx:rx', '--syscall-mount', f'{plain}:/plain:r',
                '--timeout', '45s', '--no-net', '--exec', script]
-        result = subprocess.run(cmd, capture_output=True, timeout=60)
+        with (rx / 'busy').open('r+b'):
+            result = subprocess.run(cmd, capture_output=True, timeout=60)
         (out / f'exec-shared-{cpus}.log').write_bytes(result.stdout + result.stderr)
         stats = b'tasks 0\nslots 0\nbuffers 0\npending 0\nruntime_objects 0\n'
         if result.returncode or result.stdout != expected + stats:
@@ -74,7 +75,7 @@ def check(cpus):
     assert delta['reexec_failures'] == 2, delta
     assert delta['thread_creates'] == delta['thread_reports'] == 1, delta
     assert delta['runtime_opens'] == delta['runtime_closes'] > 0, delta
-    print('PASS', kernel, 'shared-table clone and multithreaded exec rejections', delta)
+    print('PASS', kernel, 'shared-table clone and multithreaded exec rollback', delta)
 
 
 if __name__ == '__main__':

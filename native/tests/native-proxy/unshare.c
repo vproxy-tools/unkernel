@@ -147,7 +147,7 @@ static void pending(int guest)
     FAILS(fcntl(5, F_GETFD), EBADF);
     unsigned flags = CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC;
     if (guest) {
-        FAILS(execl("/rx/unshare", "unshare", "unexpected", NULL), EOPNOTSUPP);
+        FAILS(execl("/rx/unshare", "unshare", "unexpected", NULL), EAGAIN);
         FAILS(execl("/bin/sh", "sh", "-c", "exit 97", NULL), EOPNOTSUPP);
         FAILS(RANGE(UINT_MAX, UINT_MAX, flags), EOPNOTSUPP);
         FAILS(RANGE(3, 5, flags), EOPNOTSUPP);

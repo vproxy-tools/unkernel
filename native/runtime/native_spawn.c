@@ -1697,7 +1697,7 @@ int vm_native_mount(uk_vm_t *vm)
     return open_session(vm);
 }
 
-int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only, int native_only)
+int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only)
 {
     struct uk_native *n = vm->native;
     if (!n)
@@ -1707,8 +1707,7 @@ int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only, int nat
         return fd;
     struct ukn_rootfs r = {
         .dir_fd = fd,
-        .flags = (native_only ? UKN_ROOTFS_F_NATIVE_ONLY : 0U) |
-                 (read_only ? UKN_ROOTFS_F_RDONLY : 0U),
+        .flags = read_only ? UKN_ROOTFS_F_RDONLY : 0U,
     };
     int rc;
     do {

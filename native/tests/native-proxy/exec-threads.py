@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 unkernel contributors
-"""Exercise multithreaded/non-leader exec rejections and post-join leader exec."""
+"""Exercise native group exec, cross-mode rejection and post-join handoffs."""
 import argparse
 import itertools
 from pathlib import Path
@@ -10,14 +10,24 @@ import tempfile
 
 from limits import counters, idle, out, task_env
 
-cases = list(itertools.product(('native', 'emu'), ('initial', 'child'),
-                               ('leader', 'nonleader')))
+cases = (list(itertools.product(('native',), ('initial', 'child'),
+                                ('leader', 'worker', 'nonleader', 'joined'))) +
+         list(itertools.product(('emu',), ('initial', 'child'), ('nonleader', 'joined'))))
+
+
+def output(target, mode):
+    if target == 'emu' and mode == 'nonleader':
+        return b'NONLEADER-REJECTED\n'
+    return f'{target.upper()}-THREAD\n'.encode()
 
 
 def prepare(folder):
     root = Path(folder)
     for name in ('start', 'busy'):
         shutil.copy(out / 'exec-threads', root / name)
+    script = root / 'handoff'
+    script.write_text('#!/bin/sh\nexit 99\n')
+    script.chmod(0o755)
     return root
 
 
@@ -30,7 +40,7 @@ def direct():
                 cmd = [root / 'start', root / 'busy', mode, target, origin]
                 result = subprocess.run(cmd, cwd=root, capture_output=True, timeout=10)
                 assert result.returncode == (53 if origin == 'initial' else 0), result
-                want = b'NONLEADER-REJECTED\n' if mode == 'nonleader' else f'{target.upper()}-THREAD\n'.encode()
+                want = output(target, mode)
                 assert result.stdout == want, result
     print('PASS direct Linux exec-threads harness')
 
@@ -45,11 +55,11 @@ def check(cpus, limit):
     for target, origin, mode in cases:
         script += f'status=0\n/rx/start /rx/busy {mode} {target} {origin} || status=$?\n'
         script += f'test "$status" = {53 if origin == "initial" else 0}\n'
-        expected += b'NONLEADER-REJECTED\n' if mode == 'nonleader' else f'{target.upper()}-THREAD\n'.encode()
+        expected += output(target, mode)
     # Run more handoffs than there are slots in a single guest process.
     rounds = limit + 4
     script += f"""
-        REMAIN={rounds - 1} /rx/start /rx/busy leader emu child
+        REMAIN={rounds - 1} /rx/start /rx/busy joined emu child
         for i in 1 2 3 4 5 6 7 8 9 10; do
             if ! grep -q '[1-9]' /proc/kw_native_stats; then break; fi
             sleep 0.1
@@ -74,10 +84,10 @@ def check(cpus, limit):
     idle()
     after = counters(before)
     delta = {name: after[name] - before[name] for name in before}
-    assert delta['reexecs'] == 2 and delta['emu_waits'] + delta['reexec_emu'] == 2 + rounds, delta
+    assert delta['reexecs'] == 8 and delta['emu_waits'] + delta['reexec_emu'] == 2 + rounds, delta
     assert delta['reexec_failures'] >= 20, delta
     assert delta['runtime_opens'] == delta['runtime_closes'] > 0, delta
-    print('PASS', kernel, 'multithreaded exec rejections and post-join exec', delta)
+    print('PASS', kernel, 'native group exec, cross-mode rejection and post-join exec', delta)
 
 
 if __name__ == '__main__':

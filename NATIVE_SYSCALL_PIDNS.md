@@ -58,7 +58,7 @@
    - `include/uk_native.h` 中 `struct ukn_response` 已包含 `__s64 result`，当前在 clone 场景的 `UKN_CONTINUE_REPORT` 中恒为 0，可直接用于回传 `target_tid`。
 3. **退出事件与内核符号机制已成熟**：
    - `native/module/unkernel.c` 已挂接 `sched_process_fork`、`sched_process_exec`、`sched_process_exit`（兼容 Linux 6.6 WSL2 与 6.12+ OrbStack 两套签名）。
-   - `find_entry()` + `DEFINE_STATIC_CALL_NULL` 已在 x86_64（含 IBT 校验）与 arm64 上稳定用于 `kernel_execve` 与 `kill_pid_info`。
+   - `find_entry()` + `DEFINE_STATIC_CALL_NULL` 已在 x86_64（含 IBT 校验）与 arm64 上稳定用于 `kill_pid_info`。
    - `guest_exec.h` 已验证 `shmem_file_setup` + `dentry_open(O_RDONLY)` + `ukn_check_image()` 机制。
    - `arch/wasm/configs/kw_defconfig` 已启用 `CONFIG_NAMESPACES=y`（默认连带开启 `CONFIG_PID_NS=y`，实施时需核对 `$KOUT/.config`）。
 4. **整棵嵌套树已共享根对象**：

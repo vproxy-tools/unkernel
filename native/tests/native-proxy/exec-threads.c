@@ -38,19 +38,43 @@ static void receive_byte(int fd)
     CHECK(read(fd, &c, 1) == 1 && c == '!');
 }
 
-static void *worker_reject(void *unused)
+static void reject_cross_mode(void)
 {
-    (void)unused;
+    if (guest) {
+        FAILS(execl("/bin/sh", "sh", "-c", "exit 99", NULL), EOPNOTSUPP);
+        /* A script on :rx still hands off to its Guest interpreter. */
+        FAILS(execl("/rx/handoff", "handoff", NULL), EOPNOTSUPP);
+    }
+}
+
+static void replace(int by_fd)
+{
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", getpid());
+    if (by_fd) {
+        int fd = open(program, O_RDONLY | O_CLOEXEC);
+        char *args[] = {program, "after", pid, NULL};
+        CHECK(fd >= 0);
+        execveat(fd, "", args, environ, AT_EMPTY_PATH);
+    } else {
+        execl(program, program, "after", pid, NULL);
+    }
+    CHECK(0);
+}
+
+static void *worker_main(void *arg)
+{
+    const char *mode = arg;
     send_byte(from_peer[1]);
     receive_byte(to_peer[0]);
-    /* Multi-threaded worker execve must return EOPNOTSUPP. */
-    if (guest) {
-        FAILS(execl(program, program, "after", "0", NULL), EOPNOTSUPP);
-        FAILS(execl("/bin/sh", "sh", "-c", "exit 99", NULL), EOPNOTSUPP);
-    }
+    reject_cross_mode();
     CHECK(!fcntl(8, F_SETFD, FD_CLOEXEC));
     CHECK(!fcntl(9, F_SETFD, FD_CLOEXEC));
     send_byte(from_peer[1]);
+    if (!strcmp(mode, "worker"))
+        replace(1);
+    if (!strcmp(mode, "leader"))
+        receive_byte(to_peer[0]);
     return NULL;
 }
 
@@ -59,11 +83,9 @@ static void *non_leader_only(void *unused)
     (void)unused;
     CHECK(!pthread_join(main_thread, NULL));
     CHECK(gettid() != getpid());
-    /* Non-leader thread cannot exec even after leader has exited. */
-    if (guest) {
-        FAILS(execl(program, program, "after", "0", NULL), EOPNOTSUPP);
-        FAILS(execl("/bin/sh", "sh", "-c", "exit 99", NULL), EOPNOTSUPP);
-    }
+    reject_cross_mode();
+    if (!emu)
+        replace(0);
     puts("NONLEADER-REJECTED");
     fflush(stdout);
     _exit(53);
@@ -80,25 +102,30 @@ static void run(const char *mode)
     if (!strcmp(mode, "nonleader")) {
         pthread_t worker;
         main_thread = pthread_self();
-        CHECK(!close(data) && !close(8) && !close(9));
+        CHECK(!fcntl(8, F_SETFD, FD_CLOEXEC) && !fcntl(9, F_SETFD, FD_CLOEXEC));
+        CHECK(dup2(data, 0) == 0 && !close(data));
         CHECK(!pthread_create(&worker, NULL, non_leader_only, NULL));
         pthread_exit(NULL);
     }
 
     pthread_t worker;
-    CHECK(!pthread_create(&worker, NULL, worker_reject, NULL));
+    CHECK(dup2(data, 0) == 0 && !close(data));
+    CHECK(!pthread_create(&worker, NULL, worker_main, (void *)mode));
     receive_byte(from_peer[0]);
-    if (guest) {
-        /* Leader cannot exec while a sibling thread is alive. */
-        FAILS(execl(program, program, "after", "0", NULL), EOPNOTSUPP);
-        FAILS(execl("/bin/sh", "sh", "-c", "exit 99", NULL), EOPNOTSUPP);
-    }
+    reject_cross_mode();
+    /* Host staging failure must leave the other thread and FDs usable. */
+    FAILS(execl(busy, busy, "unexpected", NULL), ETXTBSY);
     send_byte(to_peer[1]);
     receive_byte(from_peer[0]);
-    CHECK(!pthread_join(worker, NULL));
+    if (!strcmp(mode, "worker")) {
+        /* The worker replaces the process while the leader is blocked. */
+        pthread_join(worker, NULL);
+        CHECK(0);
+    }
     CHECK(fcntl(8, F_GETFD) == FD_CLOEXEC && fcntl(9, F_GETFD) == FD_CLOEXEC);
-    CHECK(execl(busy, busy, "unexpected", NULL) == -1 && errno == ETXTBSY);
-    CHECK(dup2(data, 0) == 0 && !close(data));
+    if (!strcmp(mode, "leader"))
+        replace(0);
+    CHECK(!pthread_join(worker, NULL));
     if (emu) {
         execl("/bin/sh", "sh", "-ec",
               "IFS= read -r line\n"
@@ -108,14 +135,11 @@ static void run(const char *mode)
               "echo EMU-THREAD\n"
               "if test \"${REMAIN:-0}\" -gt 0\nthen\n"
               "  export REMAIN=$((REMAIN-1))\n"
-              "  exec \"$1\" \"$2\" leader emu initial\n"
+              "  exec \"$1\" \"$2\" joined emu initial\n"
               "fi\nexit 53", "sh", program, busy, NULL);
-    } else {
-        char pid[32];
-        snprintf(pid, sizeof(pid), "%d", getpid());
-        execl(program, program, "after", pid, NULL);
+        CHECK(0);
     }
-    CHECK(0);
+    replace(0);
 }
 
 static int after(pid_t pid)

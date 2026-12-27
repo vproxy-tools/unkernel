@@ -90,3 +90,4 @@ wasm-launch-native-kwbox-and-return-PID-1-status.patch
 wasm-select-the-syscall-table-and-UAPI-per-image.patch
 kwfilefs-enforce-guest-ownership-and-share-inode-ide.patch
 wasm-honor-guest-credentials-and-native-file-semanti.patch
+wasm-coordinate-native-thread-groups-across-exec.patch

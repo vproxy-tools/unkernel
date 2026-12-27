@@ -725,7 +725,7 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 
 **Native → EMU（2026-12-22）**　两端 UP/SMP 的[跨模式测试](native/tests/native-proxy/exec-emu.py)每组验证 9 次返回 EMU。覆盖双向跨挂载链接、脚本和 Guest shell、按 FD 执行、连续三轮往返、信号屏蔽集与忽略设置、共享偏移、CLOEXEC、工作目录、参数及环境。旧 Host 绑定退出时，EMU 父进程调用 `waitpid(WNOHANG)` 返回 0。最终只回收一次，取得原 Guest PID 和新程序的退出码或终止信号。
 
-返回 EMU 要求全部 Host 运行库 FD 均设置 CLOEXEC。模块在 exec 请求中记录 Host 线程组是否有子进程，多线程切换在提交前还要检查 Guest 侧并发创建的子进程。多线程进程和 Native 派生子进程需要 Host 允许执行已封印的 memfd。
+返回 EMU 要求调用者是独占 FD 表的单线程组长。Guest 和 Host 在交接前分别核实子进程、FD 和信号状态。需要保留 Host 等待程序时，Host 必须允许执行已封印的 memfd。
 
 跨模式测试分别在 Native 子进程阻塞时和 `waitid(WNOWAIT)` 确认其退出后尝试切换，两次均返回 `EOPNOTSUPP`。父进程的信号状态、文件偏移和 CLOEXEC 保持不变，`waitpid` 只回收一次，随后立即重试同一 exec 成功。Guest 清理文件表与 Host 回收子进程的顺序不固定，不能用表的引用计数推断父子关系。
 
@@ -753,11 +753,11 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 
 两端 UP/SMP 的[重执行测试](native/tests/native-proxy/reexec.py)每组验证 9 次成功和 12 次失败，覆盖其余 15 个槽均被占用时连续执行两次、相对链接、目录 FD、空路径、脚本、错误指针、解释器拒绝、`vfork` 和 `posix_spawn`。[并发测试](native/tests/native-proxy/exec-lifetime.py)每组启动 8 个进程，验证 24 次成功和 32 次失败。持有写句柄的程序返回 `ETXTBSY`，原映射仍能首次缺页，原 FD 及其标志保留。已打开的目标被改名替换后，按名称执行新文件返回 `EACCES`，按原 FD 执行仍运行原文件。
 
-**共享文件表与 exec（2026-12-22）**　两端 UP/SMP 均通过[共享表测试](native/tests/native-proxy/exec-shared.py)。调用者设置 `CLONE_FILES` 后，`ENOENT` 和 `ETXTBSY` 均保留原有共享关系。成功执行 Native 或 EMU 程序后，父子各自管理 FD 和 CLOEXEC，仍共享文件偏移。两侧在最终提交前复制文件表和运行库登记，Host 只在私有表中安装临时执行 FD。有未完成的 FD 发布时，执行可返回 `EBUSY`。[并发测试](native/tests/native-proxy/process-races.py)在父进程交替用运行库和普通文件替换同一 FD 时，每组完成 24 次子进程重执行，逐次核对继承内容、关闭和号码复用。父进程在每次回收后再查询该号码的标志 1,024 次。模块在同一把锁下检查文件归属和 CLOEXEC，避免并发替换时误报 `EBADF`。
+**共享文件表与 exec**　[共享表测试](native/tests/native-proxy/exec-shared.py)验证 Native 独立进程不能通过 `CLONE_FILES` 共享文件表。线程组内共享 FD 表，执行失败后原线程和 FD 仍可使用。有未完成的 FD 预留时，Native 替换返回 `EAGAIN`。[并发测试](native/tests/native-proxy/process-races.py)核对重执行时的 FD 继承、关闭和号码复用。
 
-**多线程 exec（2026-12-22）**　Host 模块按线程的 `task_struct` 查找绑定，向线程组发信号时使用稳定的 TGID 引用。工作线程接替主线程的 PID 后，原绑定仍跟随执行者。切到 EMU 时，先由 Host 加载静态等待程序并终止其他线程。直接从 Guest 启动的进程在交接完成时释放临时等待程序，Native 父进程需要的等待程序一直保留到 Guest 线程组退出。
+**多线程 exec**　Hybrid 和 Native-Only 共用 Native → Native 的执行路径。Host 用 `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` 加载已固定的文件，由 Linux 结束其余线程。Guest 收齐同组退出通知后再完成自身的 `de_thread()` 和 CLOEXEC 清理。工作线程接替原组长的 PID，绑定跟随执行者。跨模式切换仍要求单线程组长和独占 FD 表。
 
-两端 UP/SMP 的[多线程测试](native/tests/native-proxy/exec-threads.py)覆盖主线程、工作线程和主线程退出后仍在运行的工作线程，分别由 Guest 和 Native 父进程等待。每组完成 6 次 Native 替换、26 次切到 EMU 和 32 次 `ETXTBSY` 回滚。其中一个子进程连续切到 EMU 20 次，超过该测试配置的 16 个绑定，父进程只回收一次。测试结束后任务、槽位、请求、缓冲区和运行库 FD 计数均归零。
+[多线程测试](native/tests/native-proxy/exec-threads.py)覆盖组长、工作线程、组长退出后仍在运行的工作线程，以及 `pthread_join` 后的替换。每种情况分别由 Guest 和 Native 父进程等待。测试还检查 `ETXTBSY` 回滚、跨模式拒绝、连续交接和最终资源回收。
 
 **独立文件表（2026-12-22）**　[拆表测试](native/tests/native-proxy/unshare.py)在四种配置下各核对 9 次任务创建与 53 次运行库 FD 登记和释放。`CLOSE_RANGE_UNSHARE` 支持与 `CLOSE_RANGE_CLOEXEC` 组合使用，范围内没有打开的文件时仍会拆表。拆表时检查整张表。只要存在未完成的 FD 预留，返回 `EBUSY` 并保留共享状态。另一线程在 `accept` 中预留了号码时，执行 Native 和 EMU 程序均返回 `EBUSY`，随后仍能建立连接并读写。测试还核对了原表与新表独立复用同一号码、共享文件偏移及拆表后再次 `fork` 的继承行为。
 
@@ -935,7 +935,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 | 边界 | Native 验收范围 |
 | --- | --- |
 | 启动入口 | 依第 15.10 节仅保留 `--syscall-mount`（`rx`/`x`/`rwx`）挂载启动。删除单程序显式启动接口 `uk_native_spawn` 及阶段策略位，所有 Native 进程统一启用完整代理能力 |
-| 进程与继承 | 依第 15.5 节保留双向 fork + exec、pthread 和标准流重定向。涉及 Native 的 exec 要求单线程组长和独占 FD 表，跨模式仅继承 Guest 标准流 |
+| 进程与继承 | 依第 15.5 节保留双向 fork + exec、pthread 和标准流重定向。Native → Native 支持多线程 exec。跨模式要求单线程组长和独占 FD 表，仅继承 Guest 标准流 |
 | Unix 域套接字 | 保留普通数据、地址、单条及批量收发。Native 不收发 FD，接收 Unix 消息时不交付辅助数据，含凭据。拒绝和截断规则见第 15.5 节 |
 | 套接字选项 | 第 15.19 节将单个选项限制在 64 KiB 数据区内，超限设置失败，查询只使用上限内的容量 |
 
@@ -979,7 +979,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 
 ### 15.5 简化涉及 Native 的 exec 和进程创建，保留双向 fork + exec（已实施）
 
-**进程模型（2026-12-22）。** Native 线程共享 FD 表，创建独立进程时复制 FD 表，运行期间禁止主动拆分共享表。涉及 Native 的 exec 统一要求调用者是独占 FD 表的单线程组长。多线程父进程仍可创建子进程，由子进程执行双向跨模式 exec。跨模式再限制额外 FD、子进程和待处理信号。Native 不再通过 UDS 传递 FD。
+**进程模型** Native 线程共享 FD 表，创建独立进程时复制 FD 表，运行期间禁止主动拆分共享表。Native → Native 允许任意线程替换映像。跨模式 exec 要求调用者是独占 FD 表的单线程组长。多线程父进程仍可创建子进程，由子进程执行双向跨模式 exec。跨模式再限制额外 FD、子进程和待处理信号。Native 不再通过 UDS 传递 FD。
 
 #### 准入与回滚
 
@@ -990,9 +990,9 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 | EMU → EMU | 沿用 Guest Linux | 沿用 Guest Linux |
 | EMU → Native | 单线程组长、独占 FD 表 | 仅继承 Guest 标准流，无待回收或存活的子进程，无需迁移待处理信号 |
 | Native → EMU | 两侧均为单线程组长、独占 FD 表 | 同上。保留调用者被 Native 父进程等待的身份 |
-| Native → Native | 两侧均为单线程组长、独占 FD 表 | 保留普通 FD 继承、`FD_CLOEXEC`、子进程与 wait 关系、待处理信号和 `execveat` |
+| Native → Native | 任意线程，同组可共享 FD 表 | 保留普通 FD 继承、`FD_CLOEXEC`、子进程与 wait 关系、待处理信号和 `execveat` |
 
-**所有涉及 Native 的 exec。** 检查执行 exec 的任务。即使只剩一个非组长线程，也拒绝直接 exec。多线程父进程的任意线程都可以 fork，由子进程独立接受检查。不得用父进程线程数或 `mm_users` 判断，Host 上的 `vfork` 和常见的 `posix_spawn` 路径会临时共享地址空间。检查实际 FD 表和对应的运行库登记，排除与其他任务共享表、存在未完成的预留或并发改写的情况。
+**跨模式 exec** 检查执行 exec 的任务。即使只剩一个非组长线程，也拒绝直接 exec。多线程父进程的任意线程都可以 fork，由子进程独立接受检查。不得用父进程线程数或 `mm_users` 判断，Host 上的 `vfork` 和常见的 `posix_spawn` 路径会临时共享地址空间。检查实际 FD 表和对应的运行库登记，排除与其他任务共享表、存在未完成的预留或并发改写的情况。
 
 **仅跨模式额外检查以下三项。**
 
@@ -1054,10 +1054,9 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 | --- | --- | --- |
 | 可直接删，无需收紧行为 | 在 `native_stage_exec()` 中，删除[为 stage.exec.policy 计算标准流](kernel/patches/linux/wasm-replace-a-running-native-image-on-exec.patch#L52)的局部变量与赋值，以及[成功后重算 n->streams](kernel/patches/linux/wasm-split-shared-native-file-tables-on-exec.patch#L43)的赋值 | [Runtime](native/runtime/native_spawn.c) 的 `stage_exec()` 不读取标准流掩码。第 15.10 节删除显式启动后，连同 `n->streams` 及其检查一并删除，仅保留首次启动的 `exec.launch.streams` 与 `native_streams()` |
 | 额外 FD 准入生效后 | 将 [Guest 的 native_inherit()](kernel/patches/linux/wasm-mirror-native-application-file-descriptors.patch) 换成是否存在额外继承项的检查。删除 [Runtime](native/runtime/native_spawn.c) 的 `launch_job.fds`、`submit_exec()` 中 FD 数组分配、复制和排序校验、`inherit_guest()` 与冲突搬移，删除[模块](native/module/unkernel.c)中仅由该路径使用的 `UKN_NEW_PLACEHOLDER` 分支 | 保留 `above_stdio()`、`close_inherited()`、会话和执行 FD 的保护、`install_streams()`、普通打开和复制使用的占位 FD。不能删除通用 `new_placeholder()` |
-| 涉及 Native 的 exec 均已验证独占 FD 表后 | Guest 删除 EMU → Native 的 `dup_fd`、换表和换回，以及 `native_exec_files()` 中的 `native_split_*` 调用和 `split.runtime` 交接。[Host](native/module/guest_exec.h) 删除 `init_exec_files()`、`shared_exec_available`、`dup_fd` 和 `put_files_struct` 的符号查找与调用封装，以及 `replace_image()` 中为共享表复制登记、换表和换回的分支 | 第 15.16 节将 `exec_private_image()` 并入 `replace_image()`，保留映像固定与校验、`kernel_execve`、`prune_exec_files()`、两侧 CLOEXEC 清理及提交前失败回滚 |
+| 跨模式已验证独占 FD 表且 Native 独立进程不共享表后 | Guest 删除 EMU → Native 的 `dup_fd`、换表和换回，以及 `native_exec_files()` 中的 `native_split_*` 调用和 `split.runtime` 交接。[Host](native/module/guest_exec.h) 删除 `init_exec_files()`、`shared_exec_available`、`dup_fd` 和 `put_files_struct` 的符号查找与调用封装，以及 `replace_image()` 中为共享表复制登记、换表和换回的分支 | 第 15.16 节将 `exec_private_image()` 并入 `replace_image()`，保留映像固定与校验、`execveat`、`prune_exec_files()`、两侧 CLOEXEC 清理及提交前失败回滚 |
 | exec 和 `close_range` 都不再拆表后 | Guest 删除[拆表逻辑](kernel/patches/linux/wasm-split-shared-native-file-tables-on-exec.patch)中的 `struct native_split`、`native_split_*` 和 `native_swap_files()`。[Host](native/module/guest_fds.h) 删除 `unshare_fd_range()`、构造 `UINT_MAX` 空区间的调用及[模块](native/module/unkernel.c)对 `sys_close_range` 的动态查找 | 保留两侧普通区间操作、Host fork 所需的 `copy_runtime()`、`finish_fd_copy()` 及 FD 发布同步。Guest 复制登记和 `uk_native_restore_fds()` 在第 15.6 节完成占位文件替换后删除 |
-| 涉及 Native 的 exec 均已验证单线程组长，且进程和启动树编号均有效后 | [多线程切换](kernel/patches/linux/wasm-let-native-threads-replace-their-group.patch)中，用 `process_id == family_id` 判断本次绑定是否属于启动树根，仅非根进程安装等待程序。删除 `n->initial` 及其初始化和传播、`native_resume_emulation()` 的 `temporary` 和立即完成逻辑，以及 Native → Native 非组长接替路径 | 根身份不能代替父子等待标记。核实所有 Host exec 入口和失败路径均不会清退兄弟线程后，才删 `on_exit()` 里 `exec_sibling`、`group_exec_task` 的判断。按第 15.15 节由 Host 最终确认单线程组长身份，保留组长先退出后的信号路由 |
-| 单线程准入覆盖所有涉及 Native 的 exec，且已排除同组创建中的任务后 | Host 在 `snapshot_exec()` 统一检查组长和线程数。Guest 确定最终 ELF 后集中判断跨模式资格，去掉重复的 `native_can_emulate()` 预判和 `allow_emu` 缓存。删除 `native_claim()` 和 `native_signal_pause()` 中仅为同组 clone 与 exec 互斥的扫描 | 保留提交前复核、在途信号排空、`SIGKILL` 检查及失败后的路由恢复 |
+| Guest 确定最终 ELF 后 | 仅对跨模式交接检查单线程组长资格，Host 在切换时复核 | Native → Native 保留同组 clone 与 exec 互斥、非组长接替和退出通知排空，保留失败后的信号路由恢复 |
 | Guest 的 Native 子进程均已使用独立地址空间后 | 按 Guest 实际共享方式分配参数缓冲区，删除仅为保护 vfork 父进程而在成功 exec 前手动解除子进程临时映射的逻辑 | 保留线程退出、创建失败、exec 回滚时的映射清理。按第 15.15 节先统一旧映射失效处理，避免在新地址空间按旧地址解除映射 |
 | Host 能保证等待程序是该 TGID 唯一活跃绑定后 | 模块处理第 15.15 节的统一切换请求时，在安装等待程序前也验证该条件。可将 [native_family_member()](native/module/guest_process.h) 和 [signal_task()](native/module/unkernel.c) 中的 `group_waiter()` 二次遍历改成检查已命中的绑定，删除该辅助函数 | 仅检查存活线程计数不足以证明旧绑定已撤销。保留 `emu_waiter`、交接与发信号的互斥、失败撤销及启动树校验。验证 vfork 父进程一恢复就发信号的情况 |
 
@@ -1089,7 +1088,7 @@ Guest 的 `native_waiter` 只保存 TGID 引用、原 Host 启动树的 `family`
 1. **先固定边界。** 2026-12-22 在 Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 用临时探针复现两处差异。EMU 父进程经 `waitid(WNOWAIT)` 观察子进程退出后切到 Native，`waitpid(-1)` 得到 `ECHILD`。已阻塞且待处理的 `SIGUSR1` 在两种切换方向都变得不可见，EMU → Native → EMU 后又出现。将两项转为永久回归，分别检查存活子进程、僵尸、线程定向及进程定向信号。跨模式拒绝后能回收一次或消费原信号一次，清除限制后可重试。同模式保留成功对照。
 2. **双向正例先行。** 覆盖单线程父进程和多线程父进程中的非组长线程，让子进程执行 EMU → Native、Native → EMU。覆盖 `fork`、`vfork`、`posix_spawn`、脚本、链接、标准流重定向及关闭。用管道握手确认 vfork 父进程在新程序退出前已恢复。检查 `WNOHANG`、`WNOWAIT`、信号终止、父进程先退出、跨模式往返后仅回收一次。保留 [waiter-lifetime](native/tests/native-proxy/waiter-lifetime.c) 的容量、失败回滚和强停测试。
 3. **验证跨模式 FD 限制。** 每项拒绝用例只违反一条条件。将 [mount-app](native/tests/native-proxy/mount-app.c)、[exec-emu](native/tests/native-proxy/exec-emu.c)、[child-emu](native/tests/native-proxy/child-emu.c) 中的额外 FD 成功场景改为拒绝和清理后重试，保留仅用标准流的正例。把信号、组信号和 pidfd 测试的高号握手 FD 改为标准流或启动后重新打开。
-4. **收紧创建和直接 exec，再按依赖删代码。** [process](native/tests/native-proxy/process.c) 和 [exec-shared](native/tests/native-proxy/exec-shared.c) 在 Native 创建独立进程时验证拒绝共享表。另用 EMU 共享表且无额外 FD 的调用者验证 EMU → Native 拒绝。[exec-threads](native/tests/native-proxy/exec-threads.c) 覆盖三条涉及 Native 的路径，验证多线程或仅剩非组长时拒绝，失败后原线程仍可工作。验证单线程 Native → Native 仍可继承高号 FD、等待子进程并消费原待处理信号。保留 EMU → EMU 对照、并发信号和错误回滚。
+4. **收紧创建和直接 exec，再按依赖删代码。** [process](native/tests/native-proxy/process.c) 和 [exec-shared](native/tests/native-proxy/exec-shared.c) 在 Native 创建独立进程时验证拒绝共享表。另用 EMU 共享表且无额外 FD 的调用者验证 EMU → Native 拒绝。[exec-threads](native/tests/native-proxy/exec-threads.c) 验证多线程或仅剩非组长时可完成 Native → Native 替换，跨模式请求被拒绝后原线程仍可工作。验证单线程 Native → Native 仍可继承高号 FD、等待子进程并消费原待处理信号。保留 EMU → EMU 对照、并发信号和错误回滚。
 5. **验证 FD 表和地址空间。** 更新 [unshare](native/tests/native-proxy/unshare.c) 的 exec 预期。共享表上验证 `CLOSE_RANGE_UNSHARE` 拒绝且两线程仍看到相同 FD 和标志，覆盖空区间、组合标志及阻塞中的 `accept`。独占表和 fork 后的子进程验证成功，父进程的 FD 与标志不变。保留普通区间操作的预留冲突回归。对比 Guest 使用独立地址空间前后的 vfork 和 spawn 延迟、内存峰值，检查并发创建、失败重试、映射缺页和回收。验证等待程序存活期间旧树的最后一个 Native 任务退出后可释放资源，槽位复用不会导致跨树误投。
 6. **单独验收 UDS。** [rights-exec](native/tests/native-proxy/rights-exec.py) 在 exec 后重连，双向验证普通通信。[rights](native/tests/native-proxy/rights.py) 和 [pressure](native/tests/native-proxy/pressure.py) 覆盖 Native → Native 和 Native → EMU 发送拒绝、EMU → Native 截断、混合控制消息、窥读后再收、批量部分成功、写回故障及引用释放。用管道 EOF 与两侧 FD 数核对无泄漏。另测纯 EMU 传 FD 成功，保留 [Runtime 崩溃测试](native/tests/native-proxy/run.c) 传递 Host 会话 FD 的路径。
 7. **验证创建分类与进程身份。** 用 [threads](native/tests/native-proxy/threads.c) 和 [process-races](native/tests/native-proxy/process-races.c) 核对原始标志编码、两侧分类、`CLONE_SYSVSEM`、非法组合、创建失败及子任务先于父线程返回。另测未知标志和原有错误码。用 [emu-signals](native/tests/native-proxy/emu-signals.c)、[emu-groups](native/tests/native-proxy/emu-groups.c)、[emu-pidfd](native/tests/native-proxy/emu-pidfd.c) 和 [signal-exec](native/tests/native-proxy/signal-exec.c) 验证组长先退出、父进程先退出与收养、跨模式往返、交接回滚和槽位复用。核对新树根与外层等待程序的身份，验证旧 generation 不会完成新等待，最后一个线程退出只通知一次。检查信号不丢失、不重复、不跨树误投，树外发送者仍为 `si_pid = 0`，父进程只回收一次。
@@ -1275,7 +1274,7 @@ Runtime 将请求中的 `slot`、`generation` 一并传给模块。`ukn_stage_ex
 
 #### 单线程组长直接检查子进程
 
-第 15.5 节的 Host 准入生效后，`snapshot_exec()` 先确认调用者是唯一线程且为组长，排除正在创建或尚未完成子进程移交的兄弟线程。按第 15.15 节将 Host 对 `current->children` 的检查放在处理切换请求时，在相应同步保护下直接检查组长，删除 `for_each_thread()` 遍历。保留跨模式提交前的两侧复核，覆盖存活子进程、僵尸和 `waitid(WNOWAIT)` 已观察的退出。Native → Native 仍允许保留子进程。多线程父进程 fork 后按子进程自身状态检查。
+Host 在 `switch_to_emu()` 中确认调用者是唯一线程且为组长，再检查 `current->children`。跨模式提交前两侧均需复核，覆盖存活子进程、僵尸和 `waitid(WNOWAIT)` 已观察的退出。Native → Native 仍允许保留子进程。多线程父进程 fork 后按子进程自身状态检查。
 
 #### 实施与验收
 
@@ -1590,10 +1589,10 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 #### 在 Guest 提交前由 Host 确认切换
 
-根进程若等到 Guest 安装新映像后才通知 Host 退役，Host 已无法在第 15.5 节要求的时机拒绝切换。将 `UKN_EXEC_EMU` 和 `UKN_EXEC_WAITER` 合并为一个 `UKN_SWITCH_EMU` 动作。根进程多一次确认往返，非根进程仍由原 Host 子进程执行模块内置只读 `shmem` [等待程序](native/module/guest_exec.h)。Native → Native 继续走映像准备和 `UKN_CONTINUE_REPORT`。
+Native → Native 继续走映像准备和 `UKN_CONTINUE_REPORT`。Native → EMU 分两步完成，先确认线程组条件，再在提交前确认交接。非根进程仍由原 Host 子进程执行模块内置只读 shmem [等待程序](native/module/guest_exec.h)。
 
-1. Guest 确定最终 ELF，在 [begin_new_exec()](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) 越过不可回退点前暂停本组信号路由，排空在途投递，完成本侧准入和复核。非根进程先固定本次等待所需的 Guest TGID 和原启动树身份，使 vfork 父线程恢复后能立即发信号。不得覆盖外层等待程序。
-2. Guest 用最后一块输入的请求 ID 回复 `UKN_SWITCH_EMU`。[Host](native/module/unkernel.c) 仅在本轮 exec 输入完整且没有已准备的 Native 映像时接受，拒绝错序、重复和携带额外数据的响应。由 [Host 执行 exec 的线程](native/module/guest_exec.h) 复核组长与线程数、FD 表独占、预留及继承限制、子进程、线程和共享 pending 集合。按本会话的 `process_id == family_id` 判断启动树根，Guest 不指定 Host 的处置方式。
+1. Guest 解析脚本并确定最终 ELF 后，只对 EMU 目标发送 `UKN_CHECK_EMU`。Host 拒绝有活跃同组线程的请求，等待正在退出的同组线程完成，并将已排队的 EXIT 排在确认之前。Guest 等待相应代理线程退出，在 [begin_new_exec()](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) 越过不可回退点前暂停本组信号路由，排空在途投递，完成本侧准入和复核。非根进程先固定本次等待所需的 Guest TGID 和原启动树身份，使 vfork 父线程恢复后能立即发信号。不得覆盖外层等待程序。
+2. Guest 用成功预检的请求 ID 回复 `UKN_SWITCH_EMU`。[Host](native/module/unkernel.c) 仅在本轮 exec 输入完整且没有已准备的 Native 映像时接受，拒绝错序、重复和携带额外数据的响应。由 [Host 执行 exec 的线程](native/module/guest_exec.h) 复核组长与线程数、FD 表独占、预留及继承限制、子进程、线程和共享 pending 集合。按本会话的 `process_id == family_id` 判断启动树根，Guest 不指定 Host 的处置方式。
 3. 按下表交接。Guest 核对绑定、代次、调用和本轮请求 ID，按本侧启动树身份验证结果。任何旧绑定的 EXIT 均不能影响新映像。
 
 | Host 结果 | Guest 和 Host 后续动作 |
@@ -1608,7 +1607,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 #### 删除 exec 输入中的任务状态快照
 
-先验证统一交接及 Host 最终复核，再删除 [ukn_exec_input](include/uk_native.h) 的 `task_state`、`UKN_EXEC_SINGLE`、`UKN_EXEC_CHILDREN` 和 Guest 执行上下文中的副本及判断。保留 `snapshot_exec()` 对所有 Native 来源 exec 的单线程组长检查和路径、参数、信号屏蔽字、显式忽略集合的捕获。仅在跨模式时检查子进程，Guest 仍独立检查本侧状态。输入头从 48 字节缩为 40 字节，同步更新 [Runtime 尺寸断言](native/runtime/native_spawn.c)、分块偏移和边界测试。
+先验证统一交接及 Host 最终复核，再删除 [ukn_exec_input](include/uk_native.h) 的 `task_state`、`UKN_EXEC_SINGLE`、`UKN_EXEC_CHILDREN` 和 Guest 执行上下文中的副本及判断。保留 `snapshot_exec()` 对路径、参数、信号屏蔽字、显式忽略集合的捕获。仅在跨模式时检查子进程，Guest 仍独立检查本侧状态。输入头从 48 字节缩为 40 字节，同步更新 [Runtime 尺寸断言](native/runtime/native_spawn.c)、分块偏移和边界测试。
 
 #### 等待程序按槽位转发信号
 
@@ -1648,7 +1647,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 在 [proxy()](native/module/unkernel.c) 分配私有页前分派由 [Host](native/module/guest_process.h) 独立完成的 `getppid`、`getpgid` 和 `getsid` 查询。保留启动树隔离、稳定 PID 引用和 STOP 退出处理。纯查询不占用 68 KiB 缓冲区，不消耗下一次请求分配的故障注入。将查询与 `kill` 分开，后者可能向等待程序转发，仍须在群发产生副作用前备好传输空间。
 
-`group_query()` 在 `rcu_read_lock()` 内通过 `find_get_pid()` 和 `native_family_member()` 确认目标属于同一启动树（同享已降权凭证）后，直接返回 `pid_vnr(task_pgrp(target))` 或 `pid_vnr(task_session(target))`（`number < 0` 或目标已退出返回 `-ESRCH`），与同文件的 `getppid` 保持一致。删除 `host_getpgid`、`host_getsid`、`init_group_queries()` 的未导出符号探测及 `guest_process.h` 中 `pt_regs` 复制与 `invoke_native()` 调用，使全模块未导出符号探测进一步缩至仅剩 `sys_clone`、`kernel_execve` 和 `kill_pid_info` 三处。
+`group_query()` 在 `rcu_read_lock()` 内通过 `find_get_pid()` 和 `native_family_member()` 确认目标属于同一启动树（同享已降权凭证）后，直接返回 `pid_vnr(task_pgrp(target))` 或 `pid_vnr(task_session(target))`（`number < 0` 或目标已退出返回 `-ESRCH`），与同文件的 `getppid` 保持一致。删除 `host_getpgid`、`host_getsid`、`init_group_queries()` 的未导出符号探测及 `guest_process.h` 中 `pt_regs` 复制与 `invoke_native()` 调用。
 
 #### 预备 I/O 长度只在本次调用内保存
 
@@ -1658,7 +1657,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 #### 合并 Host 映像替换路径
 
-第 15.5 节删除共享表复制和换表后，将 [exec_private_image()](native/module/guest_exec.h) 并入 `replace_image()`，Native 映像和等待程序共用临时 CLOEXEC FD 的安装、映像固定、`verify_exec_path()`、`kernel_execve` 和失败清理。保留执行前的独占检查、`no_new_privs`、[写入限制和 ELF 校验](native/module/image.h)及等待程序注册时的密封文件校验。
+[replace_image()](native/module/guest_exec.h) 为 Native 映像和等待程序安装临时 CLOEXEC FD，固定并校验映像，再通过 `execveat` 按 FD 执行。失败时关闭临时 FD 并撤销参数映射。保留跨模式独占检查、`no_new_privs`、[写入限制和 ELF 校验](native/module/image.h)及等待程序注册时的密封文件校验。
 
 失败时只撤销本次仍持有的临时 FD 和映像引用。成功时临时 FD 已由 CLOEXEC 关闭，保留关闭计数、`prune_exec_files()` 和 `sched_process_exec` 的映像身份核对。已安装映像与预期不符时终止执行，不能回到旧映像。首次启动仍按第 15.10 节单独激活。
 
@@ -2025,10 +2024,10 @@ struct ukn_quota {
 3. **$L_k$ 关闭 `s_k` 并调用 `execveat(exe_fd, "", argv, envp, AT_EMPTY_PATH)`**：
    - 因 `lookup(current)` 仍为 `outer_b`，本次 `execveat` 被 $L_0$ 拦截并发往父会话 $S_{k-1}$（即 $U_{k-1}$）。
    - **$L_0$ 防替换校验**：进入 `execveat` 时，若 `outer_b->pending_handoff != NULL`，必须验证传入的 `exe_fd` 对应的当前打开文件与 `new_b->handoff_placeholder` 为同一 `struct file *`（且 `AT_EMPTY_PATH`、空路径）；不匹配直接返回 `-EACCES`，彻底封堵 `UKN_BIND_SLOT` 与 `execveat` 之间的 FD 替换攻击。
-   - $U_{k-1}$ 校验 `exe_fd` 位于其 `--syscall-mount :rx` 导出上，调用 `UKN_STAGE_EXEC`（若 $k > 1$ 则通过下文第 4 点的 `UKN_RESOLVE_EXEC` 沿父链逐层校验 `:rx` 直到 $U_0$ 交出真实 Host `struct file *`），由 $L_0$ 对 $L_k$ 执行唯一一次真实 `kernel_execve()`。
+   - $U_{k-1}$ 校验 `exe_fd` 位于其 `--syscall-mount :rx` 导出上，调用 `UKN_STAGE_EXEC`（若 $k > 1$ 则通过下文第 4 点的 `UKN_RESOLVE_EXEC` 沿父链逐层校验 `:rx` 直到 $U_0$ 交出真实 Host `struct file *`），由 $L_0$ 对 $L_k$ 执行唯一一次真实 `execveat()`。
    - 若沿途任一层拒绝执行，$L_k$ 收到错误并向 `p[1]` 写回 `errno` 后 `_exit(127)`；`on_exit()` 见未激活的 `outer_b->pending_handoff`，释放 `new_b`（归还 $S_k$ 槽位与配额，不发 `UKN_EXEC`）并正常向 $S_{k-1}$ 投递 `outer_b` 的 `UKN_EXIT`。
-4. **`kernel_execve()` 成功提交瞬间的原子交接（`on_exec` + `exec` 后处理）**：
-   - Linux `kernel_execve()` 先关闭全部 `O_CLOEXEC` Host FD（`p[1]`、`exe_fd`），此时 Host FD 表已干净为空（非 CLOEXEC FD 早已在 `close_inherited()` 中关闭）。
+4. **`execveat()` 成功提交瞬间的原子交接（`on_exec` + `exec` 后处理）**：
+   - Linux `execveat()` 先关闭全部 `O_CLOEXEC` Host FD（`p[1]`、`exe_fd`），此时 Host FD 表已干净为空（非 CLOEXEC FD 早已在 `close_inherited()` 中关闭）。
    - 在 `bind_lock` 下执行原子交接（按严格顺序，避免任意竞态）：
      1. 将 `bindings` 哈希表中 `current` 的条目从 `outer_b` 原子替换为 `new_b`（`new_b->thread = current`、`new_b->tgid = get_pid(task_tgid(current))`、`new_b->family = new_b->task` 全新隔离家族、`new_b->state = BIND_ACTIVE`）；
      2. 释放 `new_b->handoff_placeholder`；安装 `new_b->runtime` 的标准流占位 FD 0..2（按 `new_b->handoff_streams`）；

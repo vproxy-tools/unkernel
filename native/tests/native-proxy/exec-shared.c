@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         FAILS(syscall(SYS_clone, CLONE_SIGHAND | CLONE_VM | SIGCHLD, NULL, NULL, NULL, NULL),
               EOPNOTSUPP);
 
-        /* Multi-threaded execve (Native or EMU) is rejected without killing siblings. */
+        /* Failed native exec and rejected EMU handoff must preserve siblings. */
         CHECK(!pthread_barrier_init(&barrier, NULL, 2));
         pthread_t thread;
         CHECK(!pthread_create(&thread, NULL, sleeper, NULL));
@@ -72,8 +72,8 @@ int main(int argc, char **argv)
         char target[PATH_MAX];
         char *args[] = {"shared", NULL};
         char *env[] = {NULL};
-        CHECK(snprintf(target, sizeof(target), "%s/target", argv[1]) < (int)sizeof(target));
-        FAILS(execve(target, args, env), EOPNOTSUPP);
+        CHECK(snprintf(target, sizeof(target), "%s/busy", argv[1]) < (int)sizeof(target));
+        FAILS(execve(target, args, env), ETXTBSY);
         CHECK(snprintf(target, sizeof(target), "%s/target", argv[2]) < (int)sizeof(target));
         FAILS(execve(target, args, env), EOPNOTSUPP);
         /* Shared FD table remains completely intact. */

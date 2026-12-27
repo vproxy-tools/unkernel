@@ -264,6 +264,14 @@ static bool peek_event(struct session *s)
 		/* Activation must precede the task's first syscall. */
 		if (!list_empty(&b->start.link))
 			regular = false;
+		/* Deliver already queued EXIT events before confirming that
+		 * the Host thread group is private. Later events need not wait.
+		 */
+		if (event->req.type == UKN_HOST_RESULT && exec_call(event->req.nr) &&
+		    !event->req.result && b->exec_total &&
+		    !list_empty(&s->control) &&
+		    list_first_entry(&s->control, struct native_event, link)->req.id < event->req.id)
+			regular = false;
 	}
 	if (!regular && list_empty(&s->control))
 		return false;

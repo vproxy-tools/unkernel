@@ -49,6 +49,10 @@ for cpus in 1 2; do
         native/build/unkernel-go --kernel "$hybrid.elf" --cpus "$cpus" --no-net \
             --no-tty-daemon --stdio pipes --syscall-mount "$tmp:/:rx" -- /abi </dev/null
     fi
+    for caller in leader worker; do
+        timeout -k 5 20 "${run[@]}" "$caller" </dev/null
+        echo "PASS native multithreaded exec caller=$caller cpus=$cpus"
+    done
     for expected in 0 0 0 0 0 0 0 0 42 125; do
         status=0
         "${run[@]}" "$expected" </dev/null || status=$?

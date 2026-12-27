@@ -315,7 +315,7 @@ int vm_attach_syscalls(uk_vm_t *vm, const uk_syscall_table_t *table, struct uk_b
             }
             int native_only = !!(vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY) || rootfs_id != 0;
             if (rootfs_id) {
-                rc = vm_native_set_rootfs(vm, rootfs_id, rootfs_ro, native_only);
+                rc = vm_native_set_rootfs(vm, rootfs_id, rootfs_ro);
                 if (rc) {
                     uk_set_err(err, cap, "cannot register native rootfs (%d)", (int)rc);
                     return -1;

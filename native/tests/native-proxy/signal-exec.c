@@ -33,7 +33,7 @@ static void marker(int fd, char want)
 
 static void *change_rejected(void *emu)
 {
-    /* Multi-threaded execve is rejected with EOPNOTSUPP without killing siblings. */
+    /* A multi-threaded Native -> EMU handoff must leave siblings alive. */
     CHECK(execl(emu, "emu", "final", NULL) == -1 && errno == EOPNOTSUPP);
     CHECK(write(EVENTS, "R", 1) == 1);
     return NULL;

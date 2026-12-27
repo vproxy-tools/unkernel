@@ -8,20 +8,16 @@
  * site. Never modify the target or call a sealed entry indirectly.
  */
 #ifdef CONFIG_HAVE_STATIC_CALL_INLINE
-DEFINE_STATIC_CALL_NULL(ukn_exec, kernel_execve);
 DEFINE_STATIC_CALL_NULL(ukn_set_fs_root, set_fs_root);
 DEFINE_STATIC_CALL_NULL(ukn_set_fs_pwd, set_fs_pwd);
-#define run_exec static_call(ukn_exec)
 #define run_set_fs_root static_call(ukn_set_fs_root)
 #define run_set_fs_pwd static_call(ukn_set_fs_pwd)
 #else
-static typeof(&kernel_execve) run_exec __ro_after_init;
 static typeof(&set_fs_root) run_set_fs_root __ro_after_init;
 static typeof(&set_fs_pwd) run_set_fs_pwd __ro_after_init;
 #endif
 
 static native_wrapper host_execveat __ro_after_init;
-static bool exec_available __ro_after_init;
 static bool rootfs_available __ro_after_init;
 static struct file *builtin_waiter;
 
@@ -127,23 +123,14 @@ static void exit_builtin_waiter(void)
 
 static int __init init_host_exec(void)
 {
-	unsigned long addr, root_addr, pwd_addr;
-	int err = find_entry("kernel_execve", &addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE));
+	unsigned long root_addr, pwd_addr;
+	int err = find_wrapper(WRAPPER "sys_execveat", &host_execveat);
 
 	if (err)
 		return err;
-#ifdef CONFIG_HAVE_STATIC_CALL_INLINE
-	static_call_update(ukn_exec, (typeof(&kernel_execve))addr);
-#else
-	run_exec = (typeof(&kernel_execve))addr;
-#endif
-	err = init_builtin_waiter();
-	if (err)
-		return err;
-	exec_available = true;
+	/* Hybrid re-exec does not require a private root. */
 	if (!find_entry("set_fs_root", &root_addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE)) &&
-	    !find_entry("set_fs_pwd", &pwd_addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE)) &&
-	    !find_wrapper(WRAPPER "sys_execveat", &host_execveat)) {
+	    !find_entry("set_fs_pwd", &pwd_addr, IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE))) {
 #ifdef CONFIG_HAVE_STATIC_CALL_INLINE
 		static_call_update(ukn_set_fs_root, (typeof(&set_fs_root))root_addr);
 		static_call_update(ukn_set_fs_pwd, (typeof(&set_fs_pwd))pwd_addr);
@@ -153,6 +140,9 @@ static int __init init_host_exec(void)
 #endif
 		rootfs_available = true;
 	}
+	err = init_builtin_waiter();
+	if (err)
+		pr_warn("cannot initialize emulation waiter (%d)\n", err);
 	return 0;
 }
 
@@ -321,7 +311,7 @@ static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *u
 		return -EOPNOTSUPP;
 	if (copy_from_user(&r, uarg, sizeof(r)))
 		return -EFAULT;
-	if (r.dir_fd < 0 || (r.flags & ~(UKN_ROOTFS_F_NATIVE_ONLY | UKN_ROOTFS_F_RDONLY)))
+	if (r.dir_fd < 0 || (r.flags & ~UKN_ROOTFS_F_RDONLY))
 		return -EINVAL;
 	err = resolve_exec_file(r.dir_fd, &dir);
 	if (err)
@@ -339,7 +329,6 @@ static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *u
 		s->rootfs_path = dir->f_path;
 		path_get(&s->rootfs_path);
 		s->has_rootfs = true;
-		s->native_only = !!(r.flags & UKN_ROOTFS_F_NATIVE_ONLY);
 		s->rootfs_ro = !!(r.flags & UKN_ROOTFS_F_RDONLY);
 		err = 0;
 	}
@@ -430,7 +419,8 @@ static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg
 		if (!b || b->state != BIND_ACTIVE || b->req_state != UKN_REQ_AWAITING ||
 		    b->transferring || b->generation != input.generation ||
 		    b->task != input.task || b->request.req.id != input.id ||
-		    !((exec_call(b->request.req.nr) && b->exec_total &&
+		    !((exec_call(b->request.req.nr) && b->request.req.result > 0 &&
+		       b->exec_total &&
 		       b->exec_sent == b->exec_total) ||
 		      (b->emu_waiter && b->request.req.type == UKN_EMU_WAIT))) {
 			err = -ENOENT;
@@ -531,35 +521,31 @@ static bool single_private_leader(struct binding *b)
 	       atomic_read(&current->files->count) == 1;
 }
 
-/* pthread_join() returns as soon as clear_child_tid fires in mm_release(),
- * before the exiting sibling finishes exit_files(), on_exit() and release_task().
- * Wait briefly only when every sibling is already PF_EXITING; live siblings
- * fail immediately with EOPNOTSUPP.
+/* clear_child_tid can wake pthread_join before the task publishes EXIT.
+ * Drain only after binfmt selects a handoff. A live peer rejects it.
  */
-static bool wait_exiting_siblings(struct binding *b)
+static int check_emu_leader(struct binding *b)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(200);
 
 	if (!thread_group_leader(current))
-		return false;
-	for (;;) {
+		return -EOPNOTSUPP;
+	while (!single_private_leader(b)) {
 		struct task_struct *t;
-		bool all_exiting = true;
 
-		if (single_private_leader(b))
-			return true;
 		rcu_read_lock();
 		for_each_thread(current, t) {
 			if (t != current && !(READ_ONCE(t->flags) & PF_EXITING)) {
-				all_exiting = false;
-				break;
+				rcu_read_unlock();
+				return -EOPNOTSUPP;
 			}
 		}
 		rcu_read_unlock();
-		if (!all_exiting || time_after(jiffies, deadline) || fatal_signal_pending(current))
-			return false;
+		if (time_after(jiffies, deadline) || fatal_signal_pending(current))
+			return -EOPNOTSUPP;
 		usleep_range(50, 200);
 	}
+	return 0;
 }
 
 static int snapshot_exec(struct binding *b, struct ukn_exec_input **inp,
@@ -571,7 +557,7 @@ static int snapshot_exec(struct binding *b, struct ukn_exec_input **inp,
 	unsigned long flags;
 	int err, len, sig;
 
-	if (!exec_available || !task_no_new_privs(current) || !wait_exiting_siblings(b))
+	if (!host_execveat || !task_no_new_privs(current))
 		return -EOPNOTSUPP;
 	*in = (struct ukn_exec_input) {
 		.dirfd = at ? (int)args[0] : AT_FDCWD,
@@ -613,38 +599,13 @@ static int snapshot_exec(struct binding *b, struct ukn_exec_input **inp,
 	return sizeof(*in) + in->path_bytes + in->bytes;
 }
 
-/* kernel_execve takes a kernel pathname. Require both an actual procfs FD
- * link and the exact mounted path of our pinned descriptor. The single
- * caller owns this FD table throughout the lookup and the exec.
- */
-static int verify_exec_path(const char *name, struct file *image)
-{
-	struct path path;
-	int err = kern_path(name, 0, &path);
-
-	if (err)
-		return err;
-	if (path.dentry->d_sb->s_magic != PROC_SUPER_MAGIC || !d_is_symlink(path.dentry))
-		err = -EACCES;
-	path_put(&path);
-	if (err)
-		return err;
-	err = kern_path(name, LOOKUP_FOLLOW, &path);
-	if (!err) {
-		if (!path_equal(&path, &image->f_path))
-			err = -EACCES;
-		path_put(&path);
-	}
-	return err;
-}
-
 static unsigned int guest_cloexec_count(struct binding *b)
 {
 	struct files_struct *files = current->files;
 	struct fdtable *fdt;
 	unsigned int fd, count = 0;
 
-	/* The task owns a private table. No other task can mutate it. */
+	/* Guest serializes FD publication through the exec result. */
 	rcu_read_lock();
 	fdt = files_fdtable(files);
 	for_each_set_bit(fd, fdt->close_on_exec, fdt->max_fds) {
@@ -674,10 +635,8 @@ static void prune_exec_files(struct runtime_files *rt)
 	}
 }
 
-/* Execute an open FD directly via sys_execveat(AT_EMPTY_PATH) without relying
- * on Host /proc (which is invisible once current->fs->root is confined to the
- * session's Native-Only rootfs). Stages argv/envp in a temporary anonymous VMA
- * inside the outgoing mm; Linux frees it automatically on exec success.
+/* Execute the pinned file in either mode. The syscall wrapper expects
+ * userspace argv/envp, so stage them in the outgoing address space.
  */
 static int replace_image_execveat(struct binding *b, int fd,
 				  const char *const *argv, const char *const *envp)
@@ -686,6 +645,8 @@ static int replace_image_execveat(struct binding *b, int fd,
 	unsigned long uaddr, u_empty, u_argv, u_envp;
 	unsigned long *vecs;
 	struct pt_regs regs;
+	struct mm_struct *old_mm = current->mm;
+	bool vfork = READ_ONCE(current->vfork_done) != NULL;
 	char *kbuf;
 	long ret;
 
@@ -759,11 +720,19 @@ static int replace_image_execveat(struct binding *b, int fd,
 	regs.regs[3] = u_envp;
 	regs.regs[4] = AT_EMPTY_PATH;
 #endif
+	/* Publish before execveat wakes the vfork parent in mm_release(). */
+	if (vfork) {
+		b->vfork_exec_addr = uaddr;
+		b->vfork_exec_len = map_len;
+	}
 	WRITE_ONCE(b->in_host_exec, true);
 	ret = host_execveat(&regs);
 	WRITE_ONCE(b->in_host_exec, false);
-	if (ret < 0)
+	if (ret < 0 && current->mm == old_mm) {
+		if (vfork)
+			b->vfork_exec_len = 0;
 		vm_munmap(uaddr, map_len);
+	}
 	return (int)ret;
 }
 
@@ -771,35 +740,39 @@ static int replace_image(struct binding *b, struct file *file,
 			 const char *const *argv, const char *const *envp,
 			 bool allow_interp)
 {
-	char name[48];
 	unsigned int closed;
 	int fd, err;
-	bool use_execveat = b->session->has_rootfs && rootfs_available;
 
-	if (!file || (!exec_available && !use_execveat) || !task_no_new_privs(current) ||
-	    !single_private_leader(b))
+	if (!file || !host_execveat || !task_no_new_privs(current))
 		return -EOPNOTSUPP;
+	/* Both directions of a waiter handoff require a private leader.
+	 * Native -> Native lets execveat perform de_thread() instead.
+	 */
+	if (b->emu_waiter && !single_private_leader(b))
+		return -EOPNOTSUPP;
+	/* Never hold fd_lock across de_thread(): a sibling may need it to
+	 * finish a syscall before it can exit.
+	 */
+	mutex_lock(&b->runtime->fd_lock);
+	if (fd_copy_in_progress(b->runtime) || !xa_empty(&b->runtime->replacing)) {
+		mutex_unlock(&b->runtime->fd_lock);
+		return -EAGAIN;
+	}
 	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd >= 0) {
+		fd_install(fd, get_file(file));
+		closed = guest_cloexec_count(b);
+	}
+	mutex_unlock(&b->runtime->fd_lock);
 	if (fd < 0)
 		return fd;
-	fd_install(fd, get_file(file));
 	err = ukn_pin_image_ex(&b->image, fd, allow_interp, b->session->has_rootfs);
 	if (err)
 		goto close;
-	closed = guest_cloexec_count(b);
 	b->image_matched = false;
-	if (use_execveat) {
-		err = replace_image_execveat(b, fd, argv, envp);
-	} else {
-		snprintf(name, sizeof(name), "/proc/thread-self/fd/%d", fd);
-		err = verify_exec_path(name, b->image);
-		if (err)
-			goto unpin;
-		err = run_exec(name, argv, envp);
-	}
+	err = replace_image_execveat(b, fd, argv, envp);
 	if (!err)
 		atomic_add(closed, &nr_guest_closes);
-unpin:
 	ukn_unpin_image(&b->image);
 close:
 	if (err) {
@@ -918,6 +891,7 @@ static long switch_to_emu(struct binding *b, u32 nr)
 	unsigned long flags;
 	int err, result = 0;
 
+	/* Only now has the guest selected emulation, including for scripts. */
 	mutex_lock(&s->signal_lock);
 	if (!single_private_leader(b)) {
 		result = -EOPNOTSUPP;
@@ -940,7 +914,7 @@ static long switch_to_emu(struct binding *b, u32 nr)
 		result = -EOPNOTSUPP;
 		goto unlock_sig;
 	}
-	if (!root && (!builtin_waiter || !exec_available || !task_no_new_privs(current))) {
+	if (!root && (!builtin_waiter || !task_no_new_privs(current))) {
 		result = -EOPNOTSUPP;
 		goto unlock_sig;
 	}
@@ -1025,6 +999,8 @@ static long guest_exec(struct binding *b, struct ukn_slot *slot, u32 nr,
 		type = UKN_HOST_RESULT;
 	}
 	kvfree(in);
+	if (!err && resp.action == UKN_CHECK_EMU)
+		err = exchange_scalar(b, UKN_HOST_RESULT, nr, check_emu_leader(b), &resp);
 	spin_lock(&b->session->lock);
 	stage = b->stage;
 	b->stage = NULL;

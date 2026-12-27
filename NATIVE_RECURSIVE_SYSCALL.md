@@ -98,7 +98,7 @@ Host Linux (L0)
         ├─ Host S0 拦截为普通 execveat -> 发给 U0
         ├─ U0 见 L1 在 S1 为 BIND_RESERVED（尚未激活），不转发给 S1，而是由 U0 自身执行 native_reexec_call()！
         ├─ U0 识别 exe_fd 在 U0 的 --syscall-mount :rx 上，校验与 BIND_RESERVED 预钉映像一致
-        ├─ U0 发起标准 Re-exec：UKN_STAGE_EXEC(host_exe_fd) -> Host S0 执行一次真正的 kernel_execve()
+        ├─ U0 发起标准 Re-exec：UKN_STAGE_EXEC(host_exe_fd) -> Host S0 执行一次真正的 execveat()
         └─ 提交成功后，U0 将 L1 在 S1 从 BIND_RESERVED 翻转为 BIND_ACTIVE，并向 S1 投递 UKN_EXEC！
 
 场景 2：U2 启动 U3（一般归纳步 k -> k+1）
@@ -107,7 +107,7 @@ Host Linux (L0)
         ├─ U1 向 S1 发起 ioctl(s1, UKN_STAGE_EXEC, {fd=exe_fd_in_U0, strings})
         ├─ U0 收到 S1 的 UKN_STAGE_EXEC，见 exe_fd_in_U0 在 U0 的 --syscall-mount :rx 上
         ├─ U0 向 Host S0 发起 UKN_STAGE_EXEC({fd=host_exe_fd, strings})
-        ├─ Host S0 对物理进程 L2 执行**唯一一次**真正的 Linux kernel_execve()！
+        ├─ Host S0 对物理进程 L2 执行**唯一一次**真正的 Linux execveat()！
         └─ 提交回报沿 Host S0 ─▶ U0(释放 S1 stage) ─▶ U1(翻转 L2 为 S2 的 BIND_ACTIVE 并投递 UKN_EXEC 给 S2)！
 ```
 
@@ -344,7 +344,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
 | **`UKN_INSTALL_FD`（占位 FD 安装）** | $U_k$ $\to$ $U_{k-1}$ $\to$ 下层 | 将 `UKN_INSTALL_FD`（单 FD 或成对 FD 预留）原样向下透传给下层，把下层回报的已安装 Host FD 号通过 `UKN_HOST_RESULT` 回传给 $U_k$；若 $U_k$ 最终返回错误，下层照常自动回滚预留 |
 | **`UKN_CONTINUE_REPORT`（运行库文件授权）** | $U_k$ $\to$ $U_{k-1}$ $\to$ 下层 | 当 `arg == 0`（文件生命周期/运行库授权）时，原样向下透传 `UKN_CONTINUE_REPORT`；Host `unkernel.ko` 仍在最底层独立校验 `ukn_runtime_path()` 与固定路径打开，结果经 `UKN_HOST_RESULT` 逐层回传 |
 | **`clone` / `fork` / `vfork` / `clone3`（双层槽位链式预留）** | 下层 $\to$ $U_{k-1}$ $\to$ $U_k$ | 1. 下层先将 `clone` 请求上报至 $U_{k-1}$，再中继给 $U_k$。<br>2. $U_k$ 为子任务分配其会话内的 `(child_slot_k, child_gen_k)`，返回 `UKN_CONTINUE_REPORT(slot=child_slot_k, gen=child_gen_k)`。<br>3. $U_{k-1}$ 在自身内核中为该子进程创建一个配对的 Guest `task_struct`（通过本层标准 native `clone` 路径向下一层申请 `(child_slot_{k-1}, child_gen_{k-1})`），并预先挂载处于 `RELAY_ACTIVE` 态的子 `relay_binding`（绑定 `child_slot_k, child_gen_k`）。<br>4. 向下一层发送 `UKN_CONTINUE_REPORT(slot=child_slot_{k-1}, gen=child_gen_{k-1})`；下层完成真实 Linux `clone` 后同时上报 `UKN_CREATE_TASK`（子槽位）与 `UKN_HOST_RESULT`（父槽位），$U_{k-1}$ 分别翻译为内层槽位上报给 $U_k$ |
-| **`execve` / `execveat` + `UKN_STAGE_EXEC`（链式重执行）** | $U_k$ 内的 Native 进程执行新程序 | 1. 原始 `execve`/`execveat` 请求经中继到达 $U_k$。<br>2. $U_k$ 检查目标路径：若命中 $U_k$ 的 `--syscall-mount :rx`，则 $U_k$ 对其持有的下层会话 FD $s_k$ 调用 `ioctl(s_k, UKN_STAGE_EXEC, {task, id, slot, gen, fd_in_Uk_1, strings, bytes})`。<br>3. $U_{k-1}$ 的中继驱动收到 `UKN_STAGE_EXEC`：验证 `task/id` 匹配 `rb` 当前在途的 `execve` 请求；检查 `fd_in_Uk_1` 对应的 `struct file *` 是否位于 $U_{k-1}$ 自己的 `--syscall-mount :rx` 上！<br>4. **命中**：$U_{k-1}$ 提取底层 `host_fd`（在 $U_{k-2}$ 中的 FD），向 $U_{k-2}$ 发起 `UKN_STAGE_EXEC`（若 `bytes > 64 KiB` 则经 `UKN_EXEC_MORE` 流式接力），直至 Host $S_0$ 完成一次 `kernel_execve()`。<br>5. **未命中**（例如目标只在 $U_{k-1}$ 内部、未挂载自下层）：`UKN_STAGE_EXEC` 返回 `-EXDEV`（或 `UKN_STAGED` 返回负错误码），$U_k$ 收到后自动触发标准 `UKN_SWITCH_EMU` 回落至 $U_k$ 的 EMU 执行！ |
+| **`execve` / `execveat` + `UKN_STAGE_EXEC`（链式重执行）** | $U_k$ 内的 Native 进程执行新程序 | 1. 原始 `execve`/`execveat` 请求经中继到达 $U_k$。<br>2. $U_k$ 检查目标路径：若命中 $U_k$ 的 `--syscall-mount :rx`，则 $U_k$ 对其持有的下层会话 FD $s_k$ 调用 `ioctl(s_k, UKN_STAGE_EXEC, {task, id, slot, gen, fd_in_Uk_1, strings, bytes})`。<br>3. $U_{k-1}$ 的中继驱动收到 `UKN_STAGE_EXEC`：验证 `task/id` 匹配 `rb` 当前在途的 `execve` 请求；检查 `fd_in_Uk_1` 对应的 `struct file *` 是否位于 $U_{k-1}$ 自己的 `--syscall-mount :rx` 上！<br>4. **命中**：$U_{k-1}$ 提取底层 `host_fd`（在 $U_{k-2}$ 中的 FD），向 $U_{k-2}$ 发起 `UKN_STAGE_EXEC`（若 `bytes > 64 KiB` 则经 `UKN_EXEC_MORE` 流式接力），直至 Host $S_0$ 完成一次 `execveat()`。<br>5. **未命中**（例如目标只在 $U_{k-1}$ 内部、未挂载自下层）：`UKN_STAGE_EXEC` 返回 `-EXDEV`（或 `UKN_STAGED` 返回负错误码），$U_k$ 收到后自动触发标准 `UKN_SWITCH_EMU` 回落至 $U_k$ 的 EMU 执行！ |
 | **`UKN_SWITCH_EMU` 与 `UKN_EMU_WAIT`（跨层 Native $\to$ EMU 回落）** | $U_k$ $\to$ $U_{k-1}$ $\to$ 下层 | $U_k$ 发送 `UKN_SWITCH_EMU` $\to$ $U_{k-1}$ 向下透传 `UKN_SWITCH_EMU` $\to$ Host $S_0$ 替换为 waiter 并上报 `UKN_EMU_WAIT` $\to$ $U_{k-1}$ 将 `rb->state` 置为 `RELAY_EMU_WAIT` 并向上透传 `UKN_EMU_WAIT` 给 $U_k$；当 $U_k$ 内 EMU 进程退出后通过 `UKN_RETURN(wait_status)` 回复 `UKN_EMU_WAIT` 时，$U_{k-1}$ 向下透传退出码，Host waiter 正常退出 |
 | **针对 EMU Waiter 的 `kill` 槽位翻译** | 下层 $\to$ $U_{k-1}$ $\to$ $U_k$ | 当 Host $S_0$ 将某进程对 `emu_waiter` 的 `kill()` 编码为 `UKN_SYSCALL(kill)`（`result = target_task`, `args[0] = target_slot`, `args[2] = target_gen`）并送达 $U_{k-1}$ 时，$U_{k-1}$ 按 `target_slot` 查出对应 `relay_binding`，将 `(result, args[0], args[2])` 翻译为本中继会话的 `(rb_target->task_id, rb_target->slot, rb_target->generation)` 后转发给 $U_k$ |
 | **文件 `mmap`、`UKN_FAULT` 与 `UKN_DROP_MAP`** | 双向令牌映射 | 1. 文件 `mmap` 返回正令牌 `inner_token` 时，$U_{k-1}$ 向上下层映射表 `session->maps` 分配唯一 `outer_token` 记录 `(rb, inner_token)` 并返回 `outer_token` 给下层（保留 `arg = 1` noexec 标志）。<br>2. 下层触发 `UKN_FAULT(map_id=outer_token, result=offset)` 时，$U_{k-1}$ 查表翻译为 `inner_token` 上报给 $U_k$；$U_k$ 通过 `UKN_TRANSFER(UKN_PUSH, offset=UKN_PAGE_SIZE, len=4096)` 填入单页并返回 `UKN_RETURN(0)` 后，$U_{k-1}$ 推送回下层。<br>3. 下层异步发出 `UKN_DROP_MAP(outer_token)` 时，$U_{k-1}$ 移除映射表项并异步向 $U_k$ 入队 `UKN_DROP_MAP(inner_token)` |
@@ -375,7 +375,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
 - **归纳步 $P(k) \implies P(k+1)$**：假设 $P(k)$ 成立，则 $U_{k+1}$ 是由 $U_k$ 通过 $U_{k-1}$ 的 `/proc/unkernel`（$k=0$ 时为 Host）拉起的 Native 进程。
   1. $U_{k+1}$ 获得的 `/proc/unkernel` 由 $U_k$ 静态内置的中继驱动提供，ABI 与 Host `unkernel.ko` 100% 相同；
   2. $U_{k+1}$ 执行 `UKN_CREATE`、`UKN_TRANSFER`、`UKN_BIND_SLOT`、`UKN_STAGE_EXEC` 等全部由第 3.3 节和第 4.3 节逐层无损中继，且每跳报文严格满足 `meta <= 2280 B`、`data <= 65536 B`；
-  3. $U_{k+1}$ 派生的 launcher $L_{k+1}$ 的 `setsid`、`NO_NEW_PRIVS`、`SECCOMP` 均按第 3.4 节幂等通过；`UKN_BIND_SLOT` 成功后由 Host $S_0$ 同步流并隔离 `family`；`execveat` 经 `UKN_STAGE_EXEC` 链最终在 Host $S_0$ 执行唯一一次 `kernel_execve()`；
+  3. $U_{k+1}$ 派生的 launcher $L_{k+1}$ 的 `setsid`、`NO_NEW_PRIVS`、`SECCOMP` 均按第 3.4 节幂等通过；`UKN_BIND_SLOT` 成功后由 Host $S_0$ 同步流并隔离 `family`；`execveat` 经 `UKN_STAGE_EXEC` 链最终在 Host $S_0$ 执行唯一一次 `execveat()`；
   4. $U_{k+1}$ 及其子进程均作为 Host $S_0$ 的 `BIND_ACTIVE` 进程运行在真实 Host CPU 上，纯计算 syscall 由 Host 本地放行。
   故 $P(k+1)$ 成立。由数学归纳法，$\forall k \in \mathbb{N}$，$P(k)$ 恒成立。$\blacksquare$
 
@@ -407,7 +407,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
 必须明确记录一个源于 Linux `load_elf_binary()` 内核机制的客观边界：
 
 - **静态 ELF（无 `PT_INTERP`）**：100% 跨层自包含。无论 Host、$U_0$、$U_1$、$U_2$ 使用何种发行版（Alpine / Debian / 空 initramfs），只要二进制经 `--syscall-mount :rx` 逐层挂载，均可在任意深度以 Native 模式原生运行。
-- **动态 ELF（含 `PT_INTERP`）**：Host Linux 的 `kernel_execve()` 在加载 `PT_INTERP`（如 `/lib/ld-musl-x86_64.so.1` 或 `/lib64/ld-linux-x86-64.so.2`）时由 Host 内核直接从 **Host 根文件系统**打开动态链接器；后续 `openat` 经 `UKN_CONTINUE_REPORT` 运行库授权机制打开的 `.so` 同样受限于 Host 侧的 [ukn_runtime_path()](include/uk_native.h)。
+- **动态 ELF（含 `PT_INTERP`）**：Host Linux 的 `execveat()` 在加载 `PT_INTERP`（如 `/lib/ld-musl-x86_64.so.1` 或 `/lib64/ld-linux-x86-64.so.2`）时由 Host 内核直接从 **Host 根文件系统**打开动态链接器；后续 `openat` 经 `UKN_CONTINUE_REPORT` 运行库授权机制打开的 `.so` 同样受限于 Host 侧的 [ukn_runtime_path()](include/uk_native.h)。
   - 这与单层 Native 的动态库边界完全一致（见 [NATIVE_SYSCALL.md 第 11.3 节](NATIVE_SYSCALL.md#113-动态链接库加载)）：只要 Host 上安装了对应的 `ld.so` 与基础运行库，多层嵌套中的动态二进制照常工作；若追求跨异构发行版零依赖的嵌套，则对 `unkernel` 本体及核心工具采用静态链接即可。
 
 ### 5.5 性能模型
@@ -420,7 +420,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
 | 匿名 `mmap`/`mprotect`/`munmap`/`brk`、`futex`、`clock_gettime`、`getrandom`、信号掩码、同家族 `wait4`/`getpid`/`kill` | **$O(1)$** | 由 Host `unkernel.ko` 本地直接放行，完全不经过中继链 |
 | 普通 Guest I/O（`open`/`read`/`write`/`stat`/Socket） | $O(N \cdot t_{\text{hop}})$ | 逐层经过每一层 Unkernel 的 VFS/协议栈与策略检查 |
 | 大块连续 I/O（64 KiB 块传输） | $O(N)$ 次直接单拷贝 | ABI v8 消除每层 68 KiB 共享窗口二次拷贝，带宽损耗减半 |
-| 进程创建（`fork` + `execve`） | $O(N)$ 控制往返 + **1 次** Host `kernel_execve` | 无论深度多大，物理进程加载只发生一次 |
+| 进程创建（`fork` + `execve`） | $O(N)$ 控制往返 + **1 次** Host `execveat` | 无论深度多大，物理进程加载只发生一次 |
 
 ---
 

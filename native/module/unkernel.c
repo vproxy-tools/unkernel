@@ -163,6 +163,7 @@ struct binding {
 	u32 exec_total, exec_sent;
 	bool image_matched, emu_waiter, retiring, stopping, activated, is_takeover;
 	bool in_host_exec;
+	unsigned long vfork_exec_addr, vfork_exec_len;
 	s8 ring_slot;
 	u32 poll_ns;
 	pid_t reap_outer_pid;
@@ -345,7 +346,7 @@ struct session {
 	struct list_head root_link;
 	bool is_root;
 	struct path rootfs_path;
-	bool has_rootfs, native_only, rootfs_ro;
+	bool has_rootfs, rootfs_ro;
 	u32 task_limit, queue_limit;
 	atomic64_t private_bytes, peak_private_bytes;
 	union private_frame *cache[8];
@@ -807,6 +808,20 @@ static void unbind(struct binding *b, int status, bool group_exit)
 	w = xchg(&b->spawn_work, NULL);
 	reap_pid = b->reap_outer_pid;
 	b->reap_outer_pid = 0;
+	/* A non-leader exec retires the original leader but keeps its TGID.
+	 * Do not ask the spawner to wait on a still-running process.
+	 */
+	if (reap_pid > 0 && !group_exit) {
+		struct binding *peer;
+
+		list_for_each_entry(peer, &s->members, member) {
+			if (peer != b && peer->tgid == b->tgid && peer->state == BIND_ACTIVE) {
+				peer->reap_outer_pid = reap_pid;
+				reap_pid = 0;
+				break;
+			}
+		}
+	}
 	if (b->state == BIND_ACTIVE && !s->stopped) {
 		/* Keep the embedded notifications and index through EXIT read. */
 		WRITE_ONCE(b->state, BIND_EXIT_PENDING);
@@ -1403,7 +1418,7 @@ static bool valid_exec_reply(const struct binding *b, const struct ukn_response 
 		return b->exec_sent < b->exec_total && resp->result == b->exec_sent;
 	if (resp->result || b->exec_sent != b->exec_total)
 		return false;
-	if (resp->action == UKN_SWITCH_EMU)
+	if (resp->action == UKN_CHECK_EMU)
 		return !b->stage;
 	return resp->action == UKN_CONTINUE_REPORT && b->stage;
 }
@@ -1460,6 +1475,14 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 	if (b->retiring && req->type == UKN_HOST_RESULT && exec_call(req->nr))
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
 		       resp->result <= 0;
+	/* The input chunks are positive. While exec_total is live, only
+	 * CHECK_EMU produces a nonpositive result. No stage may follow it.
+	 */
+	if (exec_call(req->nr) && b->exec_total &&
+	    req->type == UKN_HOST_RESULT && req->result <= 0)
+		return !resp->len && !resp->arg && !b->stage &&
+		       ((resp->action == UKN_RETURN && resp->result < 0) ||
+			(!req->result && resp->action == UKN_SWITCH_EMU && !resp->result));
 	if (exec_call(req->nr) &&
 	    (req->type == UKN_SYSCALL || (req->type == UKN_HOST_RESULT && req->result > 0)))
 		return valid_exec_reply(b, resp);
@@ -1478,7 +1501,8 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
 		       resp->result <= 0 && resp->result >= -MAX_ERRNO;
 	}
-	if (resp->action == UKN_EXEC_MORE || resp->action == UKN_SWITCH_EMU)
+	if (resp->action == UKN_EXEC_MORE || resp->action == UKN_CHECK_EMU ||
+	    resp->action == UKN_SWITCH_EMU)
 		return false;
 	if (req->type == UKN_SYSCALL && req->nr == __NR_kill && req->result > 0)
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
@@ -1582,7 +1606,8 @@ static bool valid_response_format(const struct session *s, const struct ukn_resp
 	       (resp->action == UKN_RETURN || resp->action == UKN_COPY_IN ||
 		resp->action == UKN_CHECK_OUT || resp->action == UKN_CONTINUE_REPORT ||
 		resp->action == UKN_INSTALL_FD || resp->action == UKN_COPY_ADDR ||
-		resp->action == UKN_EXEC_MORE || resp->action == UKN_SWITCH_EMU ||
+		resp->action == UKN_EXEC_MORE || resp->action == UKN_CHECK_EMU ||
+		resp->action == UKN_SWITCH_EMU ||
 		resp->action == UKN_DELEGATE_SESSION || resp->action == UKN_READ_MORE ||
 		message_action(resp->action));
 }
@@ -2167,7 +2192,7 @@ static const struct proc_ops control_ops = {
 	.proc_ioctl = create_session,
 };
 
-/* Resolve unexported kernel entries (kernel_clone, sys_setns, kernel_execve,
+/* Resolve unexported kernel entries (kernel_clone, sys_setns, sys_execveat,
  * kill_pid_info) via disabled temporary kprobes.
  */
 typedef long (*native_wrapper)(const struct pt_regs *);
@@ -2390,6 +2415,25 @@ out:
 	return err;
 }
 
+/* execveat drops the child's old mm, but a vfork parent still owns it.
+ * Keep the child's record until the parent resumes, even if EXIT was
+ * consumed already. An interrupted vfork can return before mm_release().
+ */
+static long clone_bound(struct binding *child, struct kernel_clone_args *kargs)
+{
+	const u64 shared = CLONE_VM | CLONE_VFORK;
+	long pid;
+
+	if ((kargs->flags & shared) != shared)
+		return run_clone(kargs);
+	refcount_inc(&child->refs);
+	pid = run_clone(kargs);
+	if (pid > 0 && !fatal_signal_pending(current) && child->vfork_exec_len)
+		vm_munmap(child->vfork_exec_addr, child->vfork_exec_len);
+	release_binding(child);
+	return pid;
+}
+
 static long create_task(struct binding *b, struct kernel_clone_args *kargs, u32 slot,
 			u32 generation, u64 flags, pid_t target_tid)
 {
@@ -2454,7 +2498,7 @@ static long create_task(struct binding *b, struct kernel_clone_args *kargs, u32 
 			b->clone_orig_cred = orig;
 
 			old = override_creds(elevated);
-			result = run_clone(kargs);
+			result = clone_bound(child, kargs);
 			revert_creds(old);
 			put_cred(elevated);
 
@@ -2474,7 +2518,7 @@ static long create_task(struct binding *b, struct kernel_clone_args *kargs, u32 
 			atomic_inc(&nr_set_tid_collisions);
 	} else {
 		b->child = child;
-		result = run_clone(kargs);
+		result = clone_bound(child, kargs);
 		/* A successful clone consumed the reservation in on_fork. The child
 		 * may already have exited and its slot may have been reused.
 		 */
@@ -3847,7 +3891,7 @@ static int __init ukn_init(void)
 	}
 	err = init_host_exec();
 	if (err)
-		pr_warn("cannot verify kernel_execve (%d), native re-exec disabled\n", err);
+		pr_warn("cannot verify sys_execveat (%d), native re-exec disabled\n", err);
 	err = init_guest_map_fs();
 	if (err)
 		return err;

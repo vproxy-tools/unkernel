@@ -274,7 +274,7 @@ struct uk_vm {
 #ifdef __linux__
 int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req);
 int vm_native_mount(uk_vm_t *vm);
-int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only, int native_only);
+int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only);
 int vm_native_exec_fd(uk_vm_t *vm, uint64_t token);
 int vm_native_resolve_fd(uk_vm_t *vm, uint64_t token);
 int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec, int shared_write);

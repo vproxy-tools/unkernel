@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -48,8 +49,45 @@ static int exit_with_readers(int status)
     _exit(status);
 }
 
+static void *replace(void *unused)
+{
+    (void)unused;
+    execl("/abi", "abi", "replaced", NULL);
+    perror("thread exec");
+    _exit(97);
+}
+
+static int exec_with_readers(int worker)
+{
+    pthread_t thread;
+    char byte;
+    CHECK(!pipe(blocked) && !pipe(ready));
+    CHECK(dup2(ready[0], 80) == 80 && dup3(ready[1], 81, O_CLOEXEC) == 81);
+    CHECK(!pthread_create(&thread, NULL, reader, NULL));
+    CHECK(read(80, &byte, 1) == 1);
+    CHECK(execl("/missing", "missing", NULL) == -1 && errno == ENOENT);
+    CHECK(write(81, "x", 1) == 1);
+    CHECK(!pthread_create(&thread, NULL, reader, NULL));
+    if (!worker)
+        replace(NULL);
+    CHECK(!pthread_create(&thread, NULL, replace, NULL));
+    for (;;)
+        pause();
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "replaced")) {
+        char byte;
+        CHECK(getpid() == 1 && syscall(SYS_gettid) == 1);
+        CHECK(fcntl(81, F_GETFD) == -1 && errno == EBADF);
+        CHECK(read(80, &byte, 1) == 1 && byte == 'x');
+        return exit_with_readers(0);
+    }
+    if (argc == 2 && !strcmp(argv[1], "leader"))
+        return exec_with_readers(0);
+    if (argc == 2 && !strcmp(argv[1], "worker"))
+        return exec_with_readers(1);
     if (argc == 2)
         return exit_with_readers(atoi(argv[1]));
     struct stat st;

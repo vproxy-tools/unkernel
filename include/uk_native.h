@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 16U
+#define UKN_VERSION 17U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -369,6 +369,7 @@ enum ukn_action {
      * or -EFAULT if the preceding copy itself failed. RETURN ends the read
      * with the final slice, and the host adds the completed prefix. */
     UKN_READ_MORE,
+    UKN_CHECK_EMU, /* Drain exiting Host peers. HOST_RESULT returns 0 or -errno. */
 };
 
 /* COPY_IN reads len bytes from args[arg] into slot.data. CHECK_OUT faults
@@ -526,7 +527,6 @@ struct ukn_spawn_done {
 };
 
 /* Native-Only rootfs isolation & zero-fault kwfilefs mmap backing (ABI v14). */
-#define UKN_ROOTFS_F_NATIVE_ONLY (1U << 0)
 #define UKN_ROOTFS_F_RDONLY      (1U << 1)
 #define UKN_TOKEN_KWBOX          (~0ULL)
 #define UKN_LAUNCH_KWBOX         (-2)
