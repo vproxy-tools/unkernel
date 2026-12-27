@@ -200,7 +200,7 @@ static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __use
 	if (err)
 		return err;
 	if (!S_ISREG(file_inode(file)->i_mode) || !(file->f_mode & FMODE_READ) ||
-	    (file->f_mode & FMODE_WRITE)) {
+	    !!(file->f_mode & FMODE_WRITE) != !!(sm.flags & UKN_MMAP_F_SHARED_WRITE)) {
 		fput(file);
 		return -EACCES;
 	}
@@ -258,10 +258,17 @@ static long guest_mmap(struct binding *b, const unsigned long *args)
 	}
 	noexec = !!(resp.arg & UKN_MMAP_F_NOEXEC);
 	if (resp.arg & UKN_MMAP_F_HOST_BACKED) {
+		bool shared = (flags & MAP_TYPE) == MAP_SHARED;
+
 		kfree(map);
 		if (!staged)
 			return -EPROTO;
-		if ((flags & MAP_TYPE) != MAP_PRIVATE || (flags & MAP_HUGETLB)) {
+		/* Check the original application's request independently. A
+		 * shared read-only map must not gain write access via mprotect.
+		 */
+		if ((!shared && (flags & MAP_TYPE) != MAP_PRIVATE) ||
+		    (flags & MAP_HUGETLB) || (shared && (args[2] & PROT_EXEC)) ||
+		    !!(staged->f_mode & FMODE_WRITE) != (shared && (args[2] & PROT_WRITE))) {
 			fput(staged);
 			return -ENODEV;
 		}

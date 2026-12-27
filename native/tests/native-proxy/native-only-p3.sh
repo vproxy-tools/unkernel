@@ -49,4 +49,13 @@ for cpus in 1 2; do
         native/build/unkernel-go --kernel "$hybrid.elf" --cpus "$cpus" --no-net \
             --no-tty-daemon --stdio pipes --syscall-mount "$tmp:/:rx" -- /abi </dev/null
     fi
+    for expected in 0 0 0 0 0 0 0 0 42 125; do
+        status=0
+        "${run[@]}" "$expected" </dev/null || status=$?
+        if [[ $status != "$expected" ]]; then
+            echo "exit_group($expected) returned $status with $cpus CPUs" >&2
+            exit 1
+        fi
+    done
+    echo "PASS native exit_group with blocked threads cpus=$cpus"
 done

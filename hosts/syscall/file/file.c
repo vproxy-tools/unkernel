@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 #include "internal.h"
+#include "../native.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,7 +50,8 @@ static int validate_target(const struct uk_file_target *t, uint32_t op)
     if (t->target_kind != UK_HOST_FILE_TARGET_PATH || t->token ||
         op == UK_HOST_FILE_OP_CLOSE || op == UK_HOST_FILE_OP_READ ||
         op == UK_HOST_FILE_OP_WRITE || op == UK_HOST_FILE_OP_FSYNC ||
-        op == UK_HOST_FILE_OP_READDIR || op == UK_HOST_FILE_OP_STATFS)
+        op == UK_HOST_FILE_OP_READDIR || op == UK_HOST_FILE_OP_STATFS ||
+        op == UK_HOST_FILE_OP_FALLOCATE)
         return -22;
     if (op == UK_HOST_FILE_OP_GETCWD)
         return -22;
@@ -138,6 +140,16 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
         if (flags && flags != UK_FILE_NOREPLACE && flags != UK_FILE_EXCHANGE)
             return -22;
         allowed.args.file.flags = flags;
+    } else if (op == UK_HOST_FILE_OP_FALLOCATE) {
+        if (req->args.file.offset > INT64_MAX || !req->args.file.input_len ||
+            req->args.file.input_len > INT64_MAX - req->args.file.offset ||
+            (flags && flags != UK_FILE_PUNCH_HOLE && flags != UK_FILE_LIMIT))
+            return -22;
+        allowed.args.file.offset = req->args.file.offset;
+        allowed.args.file.input_len = req->args.file.input_len;
+        allowed.args.file.flags = flags;
+        if (flags & UK_FILE_LIMIT)
+            allowed.args.file.limit = req->args.file.limit;
     } else if (op == UK_HOST_FILE_OP_FSYNC) {
         allowed.args.file.flags = flags & UK_FILE_DSYNC;
     } else if (op == UK_HOST_FILE_OP_READ || op == UK_HOST_FILE_OP_READDIR ||
@@ -201,6 +213,9 @@ FILE_CALL(close, CLOSE)
 FILE_CALL(read, READ)
 FILE_CALL(write, WRITE)
 FILE_CALL(truncate, TRUNCATE)
+#ifdef __linux__
+FILE_CALL(fallocate, FALLOCATE)
+#endif
 FILE_CALL(fsync, FSYNC)
 FILE_CALL(readdir, READDIR)
 FILE_CALL(stat, STAT)
@@ -470,6 +485,10 @@ static int execute_at(struct file_queue *q, struct file_job *job, host_file_t ba
     }
     case UK_HOST_FILE_OP_TRUNCATE:
         return file_truncate(q, job, base, job->path, job->offset);
+#ifdef __linux__
+    case UK_HOST_FILE_OP_FALLOCATE:
+        return file_fallocate(job, base);
+#endif
     case UK_HOST_FILE_OP_FSYNC:
         return file_fsync(q, job->ref, (job->flags & UK_FILE_DSYNC) != 0);
     case UK_HOST_FILE_OP_READDIR: {

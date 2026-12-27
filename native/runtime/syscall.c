@@ -143,7 +143,7 @@ int vm_native_resolve_fd(uk_vm_t *vm, uint64_t token)
     return fd;
 }
 
-int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec)
+int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec, int shared_write)
 {
     struct uk_syscalls *s = vm->syscalls;
     if (!s)
@@ -155,7 +155,7 @@ int vm_native_mmap_fd(uk_vm_t *vm, uint64_t token, int require_exec)
     }
     ++s->active;
     uk_mutex_unlock(&s->lock);
-    int fd = uk_host_native_mmap_fd(&s->table, s->ctx, token, require_exec);
+    int fd = uk_host_native_mmap_fd(&s->table, s->ctx, token, require_exec, shared_write);
     leave_callback(s);
     return fd;
 }
@@ -595,13 +595,14 @@ static int file_target(uk_vm_t *vm, uint64_t request, uint64_t outer,
     return 0;
 }
 
-static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_syscall_fn *fn)
+static int file_slot(const uk_syscall_table_t *table, uk_syscall_req_t *call, uk_syscall_fn *fn)
 {
+    const uk_file_syscalls_t *ops = table->file;
     const struct uk_file_target *t = &call->args.file.target[0];
     uint32_t flags = call->args.file.flags;
     int path = t->target_kind == UK_HOST_FILE_TARGET_PATH;
     if ((flags & UK_FILE_LIMIT) && call->op != UK_HOST_FILE_OP_WRITE &&
-        call->op != UK_HOST_FILE_OP_TRUNCATE)
+        call->op != UK_HOST_FILE_OP_TRUNCATE && call->op != UK_HOST_FILE_OP_FALLOCATE)
         return -22;
     if (t->target_kind == UK_HOST_FILE_TARGET_EXPORT) {
         if (call->op != UK_HOST_FILE_OP_OPEN || flags != UK_FILE_DIRECTORY || call->len)
@@ -615,7 +616,8 @@ static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_s
     uint64_t offset = call->args.file.offset;
     if (offset > INT64_MAX ||
         (offset && call->op != UK_HOST_FILE_OP_READ && call->op != UK_HOST_FILE_OP_WRITE &&
-         call->op != UK_HOST_FILE_OP_READDIR && call->op != UK_HOST_FILE_OP_TRUNCATE))
+         call->op != UK_HOST_FILE_OP_READDIR && call->op != UK_HOST_FILE_OP_TRUNCATE &&
+         call->op != UK_HOST_FILE_OP_FALLOCATE))
         return -22;
     if ((call->args.file.uid || call->args.file.gid) &&
         call->op != UK_HOST_FILE_OP_CREATE && call->op != UK_HOST_FILE_OP_MKDIR &&
@@ -705,6 +707,20 @@ static int file_slot(const uk_file_syscalls_t *ops, uk_syscall_req_t *call, uk_s
             return -22;
         *fn = ops->truncate;
         break;
+#ifdef __linux__
+    case UK_HOST_FILE_OP_FALLOCATE:
+        /* A custom provider has no allocation callback. Do not bypass
+         * its policy or interpret its opaque context as a built-in one. */
+        if (!uk_host_native_provider(table))
+            return -95;
+        if (t->target_kind != UK_HOST_FILE_TARGET_TOKEN || call->len ||
+            !call->args.file.input_len || call->args.file.input_len > INT64_MAX - offset ||
+            (flags && flags != UK_FILE_PUNCH_HOLE && flags != UK_FILE_LIMIT) ||
+            (!(flags & UK_FILE_LIMIT) && call->args.file.limit))
+            return -22;
+        *fn = uk_host_file_fallocate;
+        break;
+#endif
     case UK_HOST_FILE_OP_FSYNC:
         if (path || call->len || (flags & ~UK_FILE_DSYNC))
             return -22;
@@ -790,7 +806,7 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
         if (!wire.request_id || wire.len > (io ? UK_FILE_MAX_IO : UK_FILE_MAX_INLINE))
             return -22;
         if (!wire.op || wire.op == UK_HOST_FILE_OP_RING || wire.op == UK_HOST_FILE_OP_CANCEL ||
-            wire.op > UK_HOST_FILE_OP_UTIMENS)
+            wire.op > UK_HOST_FILE_OP_FALLOCATE)
             return -95;
         bool pair = wire.op == UK_HOST_FILE_OP_RENAME || wire.op == UK_HOST_FILE_OP_SYMLINK ||
                     wire.op == UK_HOST_FILE_OP_LINK;
@@ -824,7 +840,7 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
         if (count == 2 && overlap(wire.target[0].path_gpa, wire.target[0].path_len,
                                   wire.target[1].path_gpa, wire.target[1].path_len))
             return -14;
-        int rc = file_slot(&s->file, &call, &fn);
+        int rc = file_slot(&s->table, &call, &fn);
         if (rc)
             return rc;
         if (io) {

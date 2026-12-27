@@ -38,12 +38,12 @@ fi
 # Installed modules cover most imports. Ask Kbuild for the remaining
 # probe, trace and user-access CRCs and cross-check overlapping entries.
 "${build[@]}" kernel/module/version.o kernel/trace/ftrace.o kernel/tracepoint.o \
-    kernel/kprobes.o kernel/signal.o mm/gup.o mm/maccess.o mm/shmem.o fs/read_write.o \
+    kernel/kprobes.o kernel/signal.o mm/gup.o mm/maccess.o mm/shmem.o fs/open.o fs/read_write.o fs/seq_file.o \
     lib/strncpy_from_user.o
 find "/lib/modules/$release/kernel" -name '*.ko*' -print0 |
     xargs -0 -r -n1 modprobe --show-modversions | sort -u >"$work/installed.crcs"
 grep -qw module_layout "$work/installed.crcs"
-grep -h '^#SYMVER ' "$work"/{kernel/{module/.version,trace/.ftrace,.tracepoint,.kprobes,.signal},mm/{.gup,.maccess,.shmem},fs/.read_write,lib/.strncpy_from_user}.o.cmd |
+grep -h '^#SYMVER ' "$work"/{kernel/{module/.version,trace/.ftrace,.tracepoint,.kprobes,.signal},mm/{.gup,.maccess,.shmem},fs/{.open,.read_write,.seq_file},lib/.strncpy_from_user}.o.cmd |
     awk '{ print $3, $2 }' >"$work/generated.crcs"
 grep -qw module_layout "$work/generated.crcs"
 # Include only built-in symbols. Imported CRCs have no license information,

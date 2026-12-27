@@ -396,7 +396,7 @@ static void stop_session(struct session *s)
 
 static bool input_consumed(const struct ukn_request *req)
 {
-	if (req->type == UKN_FAULT)
+	if (req->type == UKN_FAULT || (req->flags & UKN_REQ_MORE_INPUT))
 		return false;
 	return (req->type == UKN_COPIED && (write_call(req->nr) || req->nr == __NR_sendto)) ||
 	       (req->prepared && (write_call(req->nr) || req->nr == __NR_sendto));

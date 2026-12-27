@@ -5,6 +5,7 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/binfmts.h>
+#include <linux/capability.h>
 #include <linux/completion.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
@@ -1442,6 +1443,12 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 	/* A short PUSH cannot authorize stale bytes from an earlier round. */
 	if (resp->action == UKN_RETURN && resp->len > b->pushed_len)
 		return false;
+	if (resp->action == UKN_READ_MORE)
+		return req->type == UKN_COPIED && req->result == UKN_DATA_SIZE &&
+		       (req->nr == __NR_read || req->nr == __NR_pread64) &&
+		       pushed && b->pushed_len == UKN_DATA_SIZE &&
+		       resp->len == UKN_DATA_SIZE && resp->arg == 1 &&
+		       !resp->generation && !resp->result;
 	if (resp->action == UKN_MSG_OUT &&
 	    (!pushed || !b->data || b->data->msg.copied > b->pushed_len))
 		return false;
@@ -1576,7 +1583,8 @@ static bool valid_response_format(const struct session *s, const struct ukn_resp
 		resp->action == UKN_CHECK_OUT || resp->action == UKN_CONTINUE_REPORT ||
 		resp->action == UKN_INSTALL_FD || resp->action == UKN_COPY_ADDR ||
 		resp->action == UKN_EXEC_MORE || resp->action == UKN_SWITCH_EMU ||
-		resp->action == UKN_DELEGATE_SESSION || message_action(resp->action));
+		resp->action == UKN_DELEGATE_SESSION || resp->action == UKN_READ_MORE ||
+		message_action(resp->action));
 }
 
 static ssize_t respond(struct file *file, const char __user *buf, size_t len,
@@ -2562,6 +2570,7 @@ static long prepare_stream(struct stream_io *io, unsigned int nr, const unsigned
 		switch ((u32)args[1]) {
 		case F_SETFD:
 		case F_GETFL:
+		case F_SETOWN:
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:
 			return 0;
@@ -2622,6 +2631,8 @@ static unsigned int ioctl_input_size(u32 cmd)
 		return sizeof(struct termios2);
 	case TIOCSWINSZ:
 		return sizeof(struct winsize);
+	case FIOASYNC:
+	case FIONBIO:
 	case TIOCSPTLCK:
 	case TIOCSPGRP:
 		return sizeof(int);
@@ -2889,6 +2900,112 @@ static long guest_sethostname(struct binding *b, struct ukn_slot *slot,
 	return resp.result;
 }
 
+/* Marshal the LP64 Linux lock layout. Locks belong to guest tasks
+ * and inodes, never to the runtime's shared host file table.
+ */
+static long guest_fcntl_lock(struct binding *b, struct ukn_slot *slot,
+			     const unsigned long *args)
+{
+	struct ukn_response resp;
+	void __user *ptr = (void __user *)args[2];
+	bool query = (u32)args[1] == F_GETLK;
+	int err;
+
+	BUILD_BUG_ON(sizeof(struct flock) != 32);
+	if (copy_from_user(slot->data, ptr, sizeof(struct flock)))
+		return -EFAULT;
+	err = exchange_pull(b, UKN_SYSCALL, __NR_fcntl, 0, sizeof(struct flock), &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.result > 0 ||
+	    resp.len != (query && !resp.result ? sizeof(struct flock) : 0))
+		return -EPROTO;
+	if (resp.len) {
+		if (resp.arg != 2)
+			return -EPROTO;
+		if (copy_to_user(ptr, slot->data, resp.len))
+			return -EFAULT;
+	}
+	return resp.result;
+}
+
+/* Only translate the Linux user ABI here. The guest owns the capability
+ * sets, checks target PIDs and authorizes all changes to credentials.
+ */
+static long guest_caps(struct binding *b, struct ukn_slot *slot, unsigned int nr,
+		       const unsigned long *args)
+{
+	struct __user_cap_header_struct __user *hdr = (void __user *)args[0];
+	void __user *data = (void __user *)args[1];
+	const u32 bytes = 2 * sizeof(struct __user_cap_data_struct);
+	bool set = nr == __NR_capset;
+	struct ukn_response resp;
+	u32 version, len;
+	pid_t pid;
+	int err;
+
+	if (get_user(version, &hdr->version))
+		return -EFAULT;
+	switch (version) {
+	case _LINUX_CAPABILITY_VERSION_1:
+		len = sizeof(struct __user_cap_data_struct);
+		break;
+	case _LINUX_CAPABILITY_VERSION_2:
+	case _LINUX_CAPABILITY_VERSION_3:
+		len = bytes;
+		break;
+	default:
+		if (put_user((u32)_LINUX_CAPABILITY_VERSION_3, &hdr->version))
+			return -EFAULT;
+		return !set && !data ? 0 : -EINVAL;
+	}
+	if (!set && !data)
+		return 0;
+	if (get_user(pid, &hdr->pid))
+		return -EFAULT;
+	memcpy(slot->data, &pid, sizeof(pid));
+	if (set) {
+		if (copy_from_user(slot->data + sizeof(pid), data, len))
+			return -EFAULT;
+		memset(slot->data + sizeof(pid) + len, 0, bytes - len);
+	}
+	err = exchange_pull(b, UKN_SYSCALL, nr, 0, sizeof(pid) + (set ? bytes : 0), &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.result > 0 ||
+	    resp.len != (!set && !resp.result ? bytes : 0))
+		return -EPROTO;
+	if (resp.len) {
+		if (resp.arg != 1)
+			return -EPROTO;
+		if (copy_to_user(data, slot->data, len))
+			return -EFAULT;
+	}
+	return resp.result;
+}
+
+static long guest_res_ids(struct binding *b, struct ukn_slot *slot, unsigned int nr,
+			  const unsigned long *args)
+{
+	struct ukn_response resp;
+	u32 ids[3];
+	int err;
+
+	err = exchange_pull(b, UKN_SYSCALL, nr, 0, 0, &resp);
+	if (err)
+		return err;
+	if (resp.action != UKN_RETURN || resp.result > 0 || resp.arg ||
+	    resp.len != (resp.result ? 0 : sizeof(ids)))
+		return -EPROTO;
+	if (resp.result)
+		return resp.result;
+	memcpy(ids, slot->data, sizeof(ids));
+	for (int i = 0; i < ARRAY_SIZE(ids); i++)
+		if (put_user(ids[i], (u32 __user *)args[i]))
+			return -EFAULT;
+	return 0;
+}
+
 static long guest_groups(struct binding *b, struct ukn_slot *slot,
 			 unsigned int nr, const unsigned long *args)
 {
@@ -2988,7 +3105,7 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 	struct kernel_clone_args kargs;
 	struct ukn_slot *slot = b->data;
 	struct ukn_response resp;
-	size_t copied, request_len;
+	size_t copied, request_len, io_done = 0;
 	long result;
 	u32 type = UKN_SYSCALL, prepared = 0, in_len = 0;
 	u8 req_flags = UKN_REQ_PULL;
@@ -3043,6 +3160,13 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 	}
 	if (nr == __NR_sethostname)
 		return guest_sethostname(b, slot, args);
+	if (nr == __NR_fcntl && ((u32)args[1] == F_GETLK ||
+	    (u32)args[1] == F_SETLK || (u32)args[1] == F_SETLKW))
+		return guest_fcntl_lock(b, slot, args);
+	if (nr == __NR_capget || nr == __NR_capset)
+		return guest_caps(b, slot, nr, args);
+	if (nr == __NR_getresuid || nr == __NR_getresgid)
+		return guest_res_ids(b, slot, nr, args);
 	if (nr == __NR_setgroups || nr == __NR_getgroups)
 		return guest_groups(b, slot, nr, args);
 	if (nr == __NR_setsid)
@@ -3092,8 +3216,11 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		int err = exchange_req(b, type, nr, result, req_flags,
 				       type == UKN_SYSCALL ? prepared : 0, in_len, 0, &resp);
 
-		if (err)
+		if (err) {
+			if (io_done && (err == -EINTR || err == -ERESTARTSYS))
+				return io_done;
 			return err;
+		}
 		if (type == UKN_HOST_RESULT) {
 			atomic_inc(&nr_thread_reports);
 			return result;
@@ -3113,8 +3240,36 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 			in_len = 0;
 			continue;
 		}
+		if (resp.action == UKN_READ_MORE) {
+			size_t len;
+
+			/* valid_transition checked the read, the previous probe
+			 * and the full push. Never continue past the caller's
+			 * original buffer or the Linux single-read limit.
+			 */
+			if (iov_iter_count(&io->iter) <= UKN_DATA_SIZE ||
+			    io_done >= MAX_RW_COUNT - UKN_DATA_SIZE)
+				return -EPROTO;
+			copied = copy_to_iter(slot->data, UKN_DATA_SIZE, &io->iter);
+			if (copied != UKN_DATA_SIZE) {
+				result = -EFAULT;
+				continue;
+			}
+			io_done += copied;
+			len = min_t(size_t, UKN_DATA_SIZE, iov_iter_count(&io->iter));
+			len = min_t(size_t, len, MAX_RW_COUNT - io_done);
+			result = len - fault_in_iov_iter_writeable(&io->iter, len);
+			continue;
+		}
 		if (resp.action == UKN_COPY_IN || resp.action == UKN_CHECK_OUT) {
-			if (type != UKN_SYSCALL || result < 0 || !resp.len || resp.arg != 1 ||
+			if (type == UKN_COPIED && (req_flags & UKN_REQ_MORE_INPUT)) {
+				if (resp.action != UKN_COPY_IN || result != UKN_DATA_SIZE)
+					return -EPROTO;
+				io_done += UKN_DATA_SIZE;
+			} else if (type != UKN_SYSCALL) {
+				return -EPROTO;
+			}
+			if (result < 0 || !resp.len || resp.len > UKN_DATA_SIZE || resp.arg != 1 ||
 			    !(resp.action == UKN_COPY_IN ? write_call(nr) : read_call(nr)) ||
 			    resp.len > iov_iter_count(&io->iter))
 				return -EPROTO;
@@ -3122,6 +3277,10 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 				copied = copy_from_iter(slot->data, resp.len, &io->iter);
 				result = copied ? (long)copied : -EFAULT;
 				req_flags = copied ? UKN_REQ_PULL : 0;
+				if ((nr == __NR_write || nr == __NR_pwrite64) &&
+				    copied == UKN_DATA_SIZE && iov_iter_count(&io->iter) &&
+				    io_done + copied < MAX_RW_COUNT)
+					req_flags |= UKN_REQ_MORE_INPUT;
 				in_len = copied;
 			} else {
 				copied = resp.len - fault_in_iov_iter_writeable(&io->iter, resp.len);
@@ -3136,19 +3295,22 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		if (type == UKN_SYSCALL && result < 0 && resp.result >= 0)
 			return -EPROTO;
 		if (read_call(nr)) {
-			if (resp.result <= 0)
-				return resp.len ? -EPROTO : resp.result;
+			if (resp.action != UKN_RETURN)
+				return -EPROTO;
+			if (resp.result <= 0) {
+				if (resp.len)
+					return -EPROTO;
+				return io_done ? (long)io_done : resp.result;
+			}
 			if (resp.arg != 1 || resp.result > request_len || resp.len > resp.result ||
 			    (nr != __NR_getdents64 && resp.len != resp.result) ||
 			    (prepared ? resp.len > prepared :
 			     type != UKN_COPIED || result < resp.len))
 				return -EPROTO;
 			copied = copy_to_iter(slot->data, resp.len, &io->iter);
-			if (!vector_call(nr) && copied != resp.len)
-				return -EFAULT;
-			if (!copied)
-				return -EFAULT;
-			return nr == __NR_getdents64 ? resp.result : (long)copied;
+			if ((!vector_call(nr) && copied != resp.len) || !copied)
+				return io_done ? (long)io_done : -EFAULT;
+			return nr == __NR_getdents64 ? resp.result : (long)(io_done + copied);
 		}
 		if (resp.result >= 0) {
 			unsigned int out_arg = 0;
@@ -3162,6 +3324,11 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 			if (resp.result > 0 && (prepared ? resp.result > request_len :
 						type != UKN_COPIED || resp.result > request_len))
 				return -EPROTO;
+			if (io_done) {
+				if (resp.result > 0 && resp.result > result)
+					return -EPROTO;
+				return io_done + max_t(long, resp.result, 0);
+			}
 			/* Guest Linux supports RWF_NOSIGNAL (bit 8), including
 			 * on hosts whose UAPI predates that flag.
 			 */
@@ -3437,6 +3604,8 @@ static bool notrace libc_call(unsigned int nr, struct pt_regs *regs)
 	case __NR_sigaltstack:
 	case __NR_rt_sigpending:
 	case __NR_rt_sigsuspend:
+	case __NR_rt_sigtimedwait:
+	case __NR_times:
 	case __NR_getpid:
 	case __NR_getrandom:
 	case __NR_nanosleep:

@@ -39,9 +39,12 @@
 /* Windows export requests a resolved target type for SYMLINK. */
 #define UK_FILE_TYPED_LINK  0x40000U
 #define UK_FILE_NATIVE_EXEC 0x80000U /* OPEN completion, export permits native exec */
-#define UK_FILE_LIMIT      0x100000U /* WRITE/TRUNCATE carries limit */
+#define UK_FILE_LIMIT      0x100000U /* WRITE/TRUNCATE/FALLOCATE carries limit */
 #define UK_FILE_LIMIT_EXCEEDED 0x200000U /* completion: Guest RLIMIT_FSIZE failed */
 #define UK_FILE_RETRY_INPUT 0x400000U /* append: no write; prepare up to end_offset */
+
+/* FALLOCATE uses offset and input_len for the byte range, with no payload. */
+#define UK_FILE_PUNCH_HOLE 0x800000U /* deallocate while keeping file size */
 
 enum uk_host_file_target_kind {
     UK_HOST_FILE_TARGET_PATH = 1,
@@ -58,7 +61,8 @@ enum uk_host_file_op {
     UK_HOST_FILE_OP_CHOWN, UK_HOST_FILE_OP_MKDIR, UK_HOST_FILE_OP_UNLINK,
     UK_HOST_FILE_OP_RENAME, UK_HOST_FILE_OP_CHDIR, UK_HOST_FILE_OP_GETCWD,
     UK_HOST_FILE_OP_SYMLINK, UK_HOST_FILE_OP_RING, UK_HOST_FILE_OP_CANCEL,
-    UK_HOST_FILE_OP_LINK, UK_HOST_FILE_OP_STATFS, UK_HOST_FILE_OP_UTIMENS
+    UK_HOST_FILE_OP_LINK, UK_HOST_FILE_OP_STATFS, UK_HOST_FILE_OP_UTIMENS,
+    UK_HOST_FILE_OP_FALLOCATE
 };
 
 #define UK_FILE_UTIME_NOW  0x3fffffffU

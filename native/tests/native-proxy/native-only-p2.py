@@ -355,6 +355,7 @@ def test_tmpfs_and_memfd_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, h
     script_scratch = (
         'set -e; '
         'grep -q " /tmp kwfilefs " /proc/mounts; '
+        'test "$(stat -c %a /tmp)" = 1777; '
         'src_echo=$([ -e /bin/echo ] && echo /bin/echo || echo /usr/bin/echo); '
         'cp -L "$src_echo" /tmp/echo; chmod 755 /tmp/echo; '
         'test "$(/tmp/echo SCRATCH_TMP_OK)" = "SCRATCH_TMP_OK"; '
@@ -379,8 +380,9 @@ def test_tmpfs_and_memfd_exec(cli, dll, kernel, rootfs_dir, distro_kind, cpus, h
     print(f'[PASS] tmpfs-exec+memfd ({distro_kind:5s}, {cpus}vCPU, shmem + scratch)')
 
 
-def test_nested_3layer(cli, dll, kernel, glibc_rootfs: Path, musl_rootfs: Path, cpus, nest_bin: Path):
-    """3-layer Nested Native-Only: Host -> U0 (glibc) -> U1 (glibc) -> U2 (musl)."""
+def test_nested_3layer(cli, dll, kernel, glibc_rootfs: Path, musl_rootfs: Path, cpus, nest_bin: Path, inner='glibc'):
+    """U1 runs the CLI linked against its own rootfs libc to start U2."""
+    inner_bin = '/nest/bin/musl' if inner == 'musl' else '/nest/bin'
     before = read_counters()
 
     u2_script = (
@@ -410,8 +412,8 @@ def test_nested_3layer(cli, dll, kernel, glibc_rootfs: Path, musl_rootfs: Path, 
         f'/nest/bin/unkernel-go --native-only --no-net --no-tty-daemon '
         f'--memory 384 --cpus {cpus} --stdio=pipes '
         f'--dll /nest/bin/libunkernel.so --kernel /nest/bin/{Path(kernel).name} '
-        f'--syscall-mount /nest/glibc:/:rx '
-        f'--syscall-mount /nest/bin:/nest/bin:rx '
+        f'--syscall-mount /nest/{inner}:/:rx '
+        f'--syscall-mount {inner_bin}:/nest/bin:rx '
         f'--syscall-mount /nest/musl:/nest/musl:rx '
         f'-- /bin/sh -c {shlex_quote(u1_script)}'
     )
@@ -445,7 +447,7 @@ def test_nested_3layer(cli, dll, kernel, glibc_rootfs: Path, musl_rootfs: Path, 
     assert 'U0_GOT_RC=42' in p.stdout, p.stdout
     d_hb = check_counters(before, f'nested-3layer-{cpus}',
                           allow_runtime_fd=True, expect_hb=True, allow_guest_faults=True)
-    print(f'[PASS] nested-3layer U0(glibc)->U1(glibc)->U2(musl) ({cpus}vCPU, hb_mmaps=+{d_hb})')
+    print(f'[PASS] nested-3layer U0(glibc)->U1({inner})->U2(musl) ({cpus}vCPU, hb_mmaps=+{d_hb})')
 
 
 def shlex_quote(s: str) -> str:
@@ -460,6 +462,7 @@ def main():
     ap.add_argument('--smp', required=True)
     ap.add_argument('--musl-rootfs', required=True)
     ap.add_argument('--glibc-rootfs', required=True)
+    ap.add_argument('--musl-host', type=Path, help='also test U1 on musl using this directory of musl-linked unkernel-go and libunkernel.so')
     args = ap.parse_args()
 
     musl_rootfs = Path(args.musl_rootfs).resolve()
@@ -479,11 +482,20 @@ def main():
         shutil.copy2(args.up, nest_bin / Path(args.up).name)
         shutil.copy2(args.smp, nest_bin / Path(args.smp).name)
 
+        if args.musl_host:
+            inner = nest_bin / 'musl'
+            inner.mkdir()
+            for name in ('unkernel-go', 'libunkernel.so'):
+                shutil.copy2(args.musl_host / name, inner / name)
+            for kernel in (args.up, args.smp):
+                shutil.copy2(kernel, inner / Path(kernel).name)
+
         for kernel, cpus in [(args.up, 1), (args.smp, 2)]:
             for kind, rfs in [('musl', musl_rootfs), ('glibc', glibc_rootfs)]:
                 test_rootless_creds(args.cli, args.dll, kernel, rfs, kind, cpus, work)
                 test_tmpfs_and_memfd_exec(args.cli, args.dll, kernel, rfs, kind, cpus, helpers)
-            test_nested_3layer(args.cli, args.dll, kernel, glibc_rootfs, musl_rootfs, cpus, nest_bin)
+            for inner in (('glibc', 'musl') if args.musl_host else ('glibc',)):
+                test_nested_3layer(args.cli, args.dll, kernel, glibc_rootfs, musl_rootfs, cpus, nest_bin, inner)
 
     print('=== ALL P2 NATIVE-ONLY TESTS PASSED ===')
 

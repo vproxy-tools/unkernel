@@ -86,7 +86,10 @@ def run_eventfd_term(cpus: int):
         buf = bytearray()
         try:
             time.sleep(1.0)
-            os.write(master, b'/u/eventfd-term --guest --tty && poweroff -f\r')
+            # A forced poweroff can outrun kwtty forwarding the last PTY
+            # write. Observe the command's success on the host first.
+            os.write(master, b'/u/eventfd-term --guest --tty && read -r ack && poweroff -f\r')
+            acknowledged = False
             deadline = time.monotonic() + 35
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -108,11 +111,14 @@ def run_eventfd_term(cpus: int):
                         chunk = os.read(master, 4096)
                         if chunk:
                             buf.extend(chunk)
+                            if not acknowledged and b'EVENTFD_UNAME_TERMIOS_OK' in buf:
+                                os.write(master, b'ok\r')
+                                acknowledged = True
                     except OSError:
                         pass
             rc = proc.wait(timeout=10)
             out_txt = buf.decode(errors='replace')
-            assert rc == 0 and 'EVENTFD_UNAME_TERMIOS_OK' in out_txt, (rc, out_txt[-1500:])
+            assert acknowledged and rc == 0 and 'EVENTFD_UNAME_TERMIOS_OK' in out_txt, (rc, out_txt[-1500:])
         finally:
             os.close(master)
             if proc.poll() is None:

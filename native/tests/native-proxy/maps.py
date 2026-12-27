@@ -40,9 +40,10 @@ for kind in local kwfile; do
     /rx/maps "$kind" <&3 3>&- >/tmp/status &
     job=$!
     marker held
-    # The original descriptor is closed, the name is reused, no page
-    # has been touched yet. The Guest must still hold file references.
-    test "$(cat /proc/kw_native_maps)" -gt 0
+    # Only Guest-local mappings require a proxy token.
+    if test "$kind" = local; then test "$(cat /proc/kw_native_maps)" -gt 0
+    else test "$(cat /proc/kw_native_maps)" = 0
+    fi
     printf A >&3
     marker clear
     released
@@ -95,7 +96,7 @@ def direct(app):
 def check(cpus):
     from limits import counters, idle
     idle()
-    names = ('guest_maps', 'guest_faults', 'guest_drops', 'active_maps')
+    names = ('guest_maps', 'guest_faults', 'guest_drops', 'host_backed_mmaps', 'active_maps')
     before = counters(names)
     assert not before['active_maps'], before
     kernel = 'vmlinux-smp.elf' if cpus > 1 else 'vmlinux.elf'
@@ -121,8 +122,9 @@ def check(cpus):
     delta = {key: after[key] - before[key] for key in names}
     # Each backend has four concurrent maps, a mapping left for normal
     # exit, and one left for fatal signal cleanup. Both I/O directions fault.
-    assert delta['guest_maps'] == delta['guest_drops'] >= 12, delta
-    assert delta['guest_faults'] >= 12, delta
+    assert delta['guest_maps'] == delta['guest_drops'] >= 6, delta
+    assert delta['guest_faults'] >= 6, delta
+    assert delta['host_backed_mmaps'] >= 7, delta
     assert not after['active_maps'], after
     print('PASS', kernel, 'Guest file mappings', delta)
 

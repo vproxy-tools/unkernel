@@ -16,6 +16,11 @@ rm -f /tmp/compat-seccomp-unexpected
 /plain/compat-emu --cross /rx/compat-native
 test ! -e /tmp/compat-seccomp-unexpected
 /rx/compat-native --native
+mkfifo /tmp/emu-ready /tmp/native-ready
+/plain/compat-emu reader &
+reader=$!
+/rx/compat-native writer
+wait "$reader"
 """
 
 
@@ -38,6 +43,8 @@ def check(cpus):
         (root / 'plain').mkdir()
         shutil.copy(out / 'compat-native', root / 'bin')
         shutil.copy(out / 'compat-emu', root / 'plain')
+        (root / 'data').write_bytes(b'A' + bytes(4095))
+        os.link(root / 'data', root / 'alias')
         cmd = [out / 'unkernel', '--dll', out / 'build/Release/libunkernel.so',
                '--kernel', out / kernel, '--initrd', out.parent / 'base.cpio',
                '--cpus', str(cpus), '--distro', 'none', '--user', 'root',
@@ -55,6 +62,8 @@ def check(cpus):
         (out / f'compat-{cpus}.log').write_bytes(result.stdout + result.stderr)
         if result.returncode or result.stdout != b'PASS-COMPAT\nPASS-COMPAT\n':
             raise AssertionError((result.returncode, result.stdout, result.stderr[-1600:]))
+        assert (root / 'moved').read_bytes() == b'C' + bytes(4095)
+        assert not (root / 'alias').exists()
     idle()
     after = counters(before)
     assert after['runtime_opens'] - before['runtime_opens'] == \

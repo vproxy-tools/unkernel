@@ -1866,7 +1866,22 @@ static void __attribute__((noreturn)) session(int s)
 	}
 	x.s = s;
 	x.pfd = syscall(SYS_pidfd_open, x.pid, 0);
-	if (x.pfd < 0) {
+#ifdef KWBOX_NATIVE_ONLY
+	/* Native children are autoreaped in the guest. A fast command may
+	 * already have lost its guest PID, but its host exit status is ours
+	 * until waitpid. UKN_EXIT can precede the host wakeup of waiters.
+	 */
+	if (x.pfd < 0 && errno == ESRCH) {
+		do
+			r = waitpid(x.pid, &x.status, 0);
+		while (r < 0 && errno == EINTR);
+		if (r < 0)
+			refuse(s, "waitpid: %s", strerror(errno));
+		x.reaped = 1;
+		x.quiet_at = now_ms();
+	}
+#endif
+	if (x.pfd < 0 && !x.reaped) {
 		e = errno;
 		kill(x.pid, SIGKILL);
 		waitpid(x.pid, NULL, 0);

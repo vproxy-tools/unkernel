@@ -64,6 +64,7 @@ struct file_job {
 static inline bool file_changes_size(const struct file_job *job)
 {
     return job->op == UK_HOST_FILE_OP_WRITE || job->op == UK_HOST_FILE_OP_TRUNCATE ||
+           job->op == UK_HOST_FILE_OP_FALLOCATE ||
            ((job->op == UK_HOST_FILE_OP_OPEN || job->op == UK_HOST_FILE_OP_CREATE) &&
             (job->flags & UK_FILE_TRUNCATE));
 }
@@ -143,6 +144,9 @@ int file_read(struct file_queue *q, struct file_job *job, host_file_t fd);
 int file_write(struct file_queue *q, struct file_job *job, host_file_t fd);
 int file_truncate(struct file_queue *q, struct file_job *job,
                   host_file_t base, const char *path, uint64_t size);
+#ifdef __linux__
+int file_fallocate(struct file_job *job, host_file_t fd);
+#endif
 int file_fsync(struct file_queue *q, struct file_object *o, bool data_only);
 int file_setattr(struct file_queue *q, host_file_t base, struct file_job *job);
 int file_symlink(struct file_queue *q, host_file_t base, struct file_job *job);

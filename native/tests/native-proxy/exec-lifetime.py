@@ -37,7 +37,7 @@ def check(cpus):
     if cpus:
         idle()
         before = counters(('runtime_opens', 'runtime_closes', 'guest_maps', 'guest_drops',
-                           'guest_faults', 'thread_creates', 'reexecs', 'reexec_failures'))
+                           'guest_faults', 'host_backed_mmaps', 'thread_creates', 'reexecs', 'reexec_failures'))
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         root.chmod(0o755)
@@ -74,7 +74,8 @@ def check(cpus):
     after = counters(before)
     delta = {key: after[key] - before[key] for key in before}
     assert delta['runtime_opens'] == delta['runtime_closes'] >= 32, delta
-    assert delta['guest_maps'] == delta['guest_drops'] == delta['guest_faults'] == 24, delta
+    assert delta['guest_maps'] == delta['guest_drops'] == delta['guest_faults'] == 0, delta
+    assert delta['host_backed_mmaps'] == 24, delta
     assert delta['reexecs'] == 24 and delta['reexec_failures'] == 32, delta
     assert not delta['thread_creates'], delta
     print('PASS', kernel, 'concurrent exec, rollback and mappings', delta)

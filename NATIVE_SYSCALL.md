@@ -665,9 +665,9 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 | OrbStack AArch64 | UP | 73.06 | 224.6 | 284.5 |
 | OrbStack AArch64 | SMP 双核 | 181.72 | 114.6 | 171.6 |
 
-**Guest 文件映射（2026-12-22）**　在两端 UP/SMP 中，[文件映射测试](native/tests/native-proxy/maps.py)每组建立并释放 12 个映射，触发 34 次缺页，含 8 次在系统调用复制数据时发生的嵌套缺页。普通文件与 `kwfilefs` 文件的 `MAP_PRIVATE` 映射独立持有 Guest 文件引用。关闭 FD、删除原名、复用同号 FD 后，未访问的页仍能从原文件读出。另验证偏移、末页补零、写时复制、跨线程访问、映射拆分、移动、权限变更及越过 EOF 的整页触发 `SIGBUS`。
+**Guest 文件映射**　[文件映射测试](native/tests/native-proxy/maps.py)覆盖 Guest 本地文件的按需缺页与 `kwfilefs` 的宿主文件映射。挂载允许执行且有有效 Host 句柄时，Native 任务可使用 `MAP_PRIVATE` 和非执行 `MAP_SHARED`。EMU 私有映射在重新映射时刷新干净页，保留已写入的私有页。同一挂载内，Native 与 EMU 按设备号及 inode 共享文件锁。关闭 FD、删除原名、复用同号 FD 后，未访问的页仍能从原文件读出。另验证偏移、末页补零、写时复制、跨线程访问、映射拆分、移动、权限变更及越过 EOF 的整页触发 `SIGBUS`。
 
-[映射生命周期测试](native/tests/native-proxy/map-lifetime.py)在两个 VM 中各建 129 个同路径、不同内容的映射。强制终止其中一个 Runtime 后，另一个仍能读出自己的数据，单次 `munmap` 后在进程退出前确认 Guest 映射数归零。只读 `noexec` 挂载拒绝可执行映射及事后加执行权限。已载入的私有页不会随 Guest 写入或截断自动失效，`MADV_DONTNEED` 丢弃后再访问会重新取页。Guest 文件的 `MAP_SHARED` 暂返回 `ENODEV`。
+[映射生命周期测试](native/tests/native-proxy/map-lifetime.py)在两个 VM 中各建 129 个同路径、不同内容的映射。强制终止其中一个 Runtime 后，另一个仍能读出自己的数据，单次 `munmap` 后在进程退出前确认 Guest 映射数归零。只读 `noexec` 挂载拒绝可执行映射及事后加执行权限。已载入的私有页不会随 Guest 写入或截断自动失效，`MADV_DONTNEED` 丢弃后再访问会重新取页。缺少宿主文件支持的 Guest 文件使用 `MAP_SHARED` 返回 `ENODEV`。
 
 **TCP 与 UDP（2026-12-22）**　Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP/SMP 均通过[网络命名空间测试](native/tests/native-proxy/sockets.py)。Guest 侧以 UID/GID 65534、无有效 capability 的身份运行，关闭直连时无法接触 Host 回环监听端口。启用后，切换命名空间仅影响调用线程以后创建的套接字，已有套接字保留原网络，新线程和子进程继承创建者的网络。IPv4 和 IPv6 分别验证了父进程先关闭套接字、子进程切回初始网络后，仍能用继承的 TCP 和 UDP 套接字访问 Host 回环。下表列出[套接字接口](include/uk_syscall.h)的调用路径，直连使用 `kwsock`，Guest 本地 TCP/UDP 不经过 Host 接口。
 
@@ -761,7 +761,7 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 
 **独立文件表（2026-12-22）**　[拆表测试](native/tests/native-proxy/unshare.py)在四种配置下各核对 9 次任务创建与 53 次运行库 FD 登记和释放。`CLOSE_RANGE_UNSHARE` 支持与 `CLOSE_RANGE_CLOEXEC` 组合使用，范围内没有打开的文件时仍会拆表。拆表时检查整张表。只要存在未完成的 FD 预留，返回 `EBUSY` 并保留共享状态。另一线程在 `accept` 中预留了号码时，执行 Native 和 EMU 程序均返回 `EBUSY`，随后仍能建立连接并读写。测试还核对了原表与新表独立复用同一号码、共享文件偏移及拆表后再次 `fork` 的继承行为。
 
-**管道与 TCP（2026-12-22）**　[传输测试](native/tests/native-proxy/splice.py)在两端 UP/SMP 分别通过 Guest 本地网络和直连网络验证了 `sendfile` 短写、`EAGAIN` 后恢复、EOF、双向 `splice`、偏移写回及错误地址。数据在 Guest 文件、管道和 TCP 套接字之间传输。文件端使用 Guest 本地普通文件，`kwfilefs` 文件仍返回 `EINVAL`，运行库 FD 返回 `EBADF`。
+**管道与 TCP（2026-12-22）**　[传输测试](native/tests/native-proxy/splice.py)在两端 UP/SMP 分别通过 Guest 本地网络和直连网络验证了 `sendfile` 短写、`EAGAIN` 后恢复、EOF、双向 `splice`、偏移写回及错误地址。数据在 Guest 文件、管道和 TCP 套接字之间传输。Guest 本地普通文件和 `kwfilefs` 均支持双向管道传输，运行库 FD 返回 `EBADF`。
 
 **文件等待、取消与强停（2026-12-22）**　[Native 探针](native/tests/native-proxy/file-hold.c)和原有 EMU 测试共用[文件阻塞用例](guest/src/test/kwfile_hold.h)。两端各通过 14 项 Native 检查。在 UP 和 SMP 下分别拦住工作线程及延迟结果交付。SMP 分别固定到 CPU 0、CPU 1，并读取 Guest 的 `/proc/thread-self/stat` 核对所在 CPU。在解除阻塞前，父进程必须完成 Guest 定时等待及直连 UDP 回环，同时确认子进程仍未退出。Host 看门狗超时会使测试失败。
 

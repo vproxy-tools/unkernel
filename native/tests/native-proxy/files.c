@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -156,6 +157,40 @@ static void exercise(const char *path, const char *name)
     CHECK(!close(dir));
 }
 
+/* A kwfilefs read can span multiple transfer slots without exposing the
+ * chunk boundaries. Cover EOF, an inaccessible suffix and file position. */
+static void large_reads(const char *path)
+{
+    enum { chunk = 65536, length = 3 * chunk + 177 };
+    static unsigned char src[length], dst[length + 1];
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0);
+    int fd = openat(dir, "large", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    for (size_t i = 0; i < length; ++i)
+        src[i] = (i / chunk) * 13 + i % 251;
+    for (size_t i = 0; i < length; i += chunk) {
+        size_t n = length - i < chunk ? length - i : chunk;
+        CHECK(write(fd, src + i, n) == (ssize_t)n);
+    }
+    CHECK(lseek(fd, 3, SEEK_SET) == 3);
+    memset(dst, 0x55, sizeof(dst));
+    CHECK(pread(fd, dst, length, 7) == length - 7);
+    CHECK(!memcmp(src + 7, dst, length - 7) && dst[length - 7] == 0x55);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 3);
+    CHECK(read(fd, dst, length - 3) == length - 3 && !memcmp(src + 3, dst, length - 3));
+    CHECK(lseek(fd, 0, SEEK_CUR) == length && read(fd, dst, 1) == 0);
+
+    unsigned char *area = mmap(NULL, 2 * chunk, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(area != MAP_FAILED && !mprotect(area + chunk, chunk, PROT_NONE));
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(read(fd, area, 2 * chunk) == chunk && !memcmp(area, src, chunk));
+    CHECK(lseek(fd, 0, SEEK_CUR) == chunk);
+    CHECK(!munmap(area, 2 * chunk));
+    CHECK(!close(fd) && !unlinkat(dir, "large", 0) && !close(dir));
+}
+
 static void reuse_stdio(void)
 {
     int saved[3];
@@ -254,6 +289,7 @@ int main(int argc, char **argv)
     CHECK(created >= 0 && write(created, "created", 7) == 7 && !close(created));
     exercise(".", "local");
     exercise(argv[3], "export");
+    large_reads(argv[3]);
     reuse_stdio();
     CHECK(!close(library));
     CHECK(open("made", O_RDONLY) == library); /* Reuse the retired Host FD. */

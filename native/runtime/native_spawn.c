@@ -1471,7 +1471,8 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
             !validate_rw_range(arena, gpa, sizeof(arg)))
             return -EFAULT;
         memcpy(&arg, arena->base + gpa, sizeof(arg));
-        int fd = vm_native_mmap_fd(vm, arg.token, !(arg.flags & UKN_MMAP_F_NOEXEC));
+        int fd = vm_native_mmap_fd(vm, arg.token, !(arg.flags & UKN_MMAP_F_NOEXEC),
+                                   !!(arg.flags & UKN_MMAP_F_SHARED_WRITE));
         if (fd < 0)
             return fd;
         struct ukn_stage_mmap sm = {

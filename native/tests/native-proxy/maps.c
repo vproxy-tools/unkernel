@@ -118,8 +118,12 @@ static void ordinary(int fd, int kwfile)
 {
     FAILS(syscall(SYS_mmap, NULL, 0, PROT_READ, MAP_PRIVATE, fd, 0L), EINVAL);
     FAILS(syscall(SYS_mmap, NULL, PAGE, PROT_READ, MAP_PRIVATE, fd, 1L), EINVAL);
-    if (kwfile)
-        FAILS(syscall(SYS_mmap, NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0L), ENODEV);
+    if (kwfile) {
+        byte *shared = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(shared != MAP_FAILED && shared[7] == pattern(7));
+        FAILS(mprotect(shared, PAGE, RW), EACCES);
+        CHECK(!munmap(shared, PAGE));
+    }
 
     byte *p = map(fd, PAGE, LENGTH, PROT_READ);
     byte *other = map(fd, PAGE, LENGTH, PROT_READ);

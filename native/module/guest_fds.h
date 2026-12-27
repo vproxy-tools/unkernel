@@ -11,7 +11,8 @@ static bool guest_fd_call(u32 nr)
 	return read_call(nr) || write_call(nr) || is_dup_call(nr) ||
 	       nr == __NR_close || nr == __NR_fstat ||
 	       nr == __NR_ioctl || nr == __NR_fcntl || nr == __NR_lseek ||
-	       nr == __NR_ftruncate || nr == __NR_fsync || nr == __NR_fdatasync;
+	       nr == __NR_ftruncate || nr == __NR_fallocate || nr == __NR_flock ||
+	       nr == __NR_fsync || nr == __NR_fdatasync;
 }
 
 /* The guest owns the real open description. Use a distinct placeholder for

@@ -61,7 +61,10 @@ static int read_payload(int fd)
 	map[0] ^= 0xff;
 	CHECK(!munmap(map, READ_BLOCK + 4096));
 	CHECK(!pipe(pipefd));
-	CHECK(splice(fd, NULL, pipefd[1], NULL, 1, 0) == -1 && errno == EINVAL);
+	off_t off = 0;
+	unsigned char first;
+	CHECK(splice(fd, &off, pipefd[1], NULL, 1, 0) == 1 && off == 1);
+	CHECK(read(pipefd[0], &first, 1) == 1 && !check_bytes(&first, 0, 1));
 	CHECK(!close(pipefd[0]) && !close(pipefd[1]) && !lseek(fd, 0, SEEK_CUR));
 
 	static unsigned char data[PAYLOAD + 1];

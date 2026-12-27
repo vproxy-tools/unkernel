@@ -127,17 +127,20 @@ static void boundaries(int src, int dst)
     int kw = open("/rw/export", O_RDWR), lib = open(LIBM, O_RDONLY), p[2];
     CHECK(kw >= 0 && lib >= 0 && !pipe2(p, O_NONBLOCK));
     off_t pos = 1;
-    FAILS(sendfile(dst, kw, &pos, 1), EINVAL);
-    FAILS(sendfile(kw, src, &pos, 1), EINVAL);
-    FAILS(splice(kw, &pos, p[1], NULL, 1, 0), EINVAL);
+    char c;
+    CHECK(sendfile(dst, kw, &pos, 1) == 1 && pos == 2);
+    CHECK(sendfile(kw, src, &pos, 1) == 1 && pos == 3);
+    CHECK(splice(kw, &pos, p[1], NULL, 1, 0) == 1 && pos == 4);
+    CHECK(read(p[0], &c, 1) == 1 && c == 'o');
     FAILS(splice(lib, &pos, p[1], NULL, 1, 0), EBADF);
     FAILS(sendfile(dst, lib, &pos, 1), EBADF);
     CHECK(write(p[1], "Y", 1) == 1);
-    FAILS(splice(p[0], NULL, kw, &pos, 1, 0), EINVAL);
     FAILS(splice(p[0], NULL, lib, &pos, 1, 0), EBADF);
-    char c;
-    CHECK(read(p[0], &c, 1) == 1 && c == 'Y');
-    CHECK(pos == 1 && !lseek(kw, 0, SEEK_CUR) && !lseek(lib, 0, SEEK_CUR));
+    CHECK(splice(p[0], NULL, kw, &pos, 1, 0) == 1 && pos == 5);
+    CHECK(pread(kw, &c, 1, 4) == 1 && c == 'Y');
+    CHECK(pread(kw, &c, 1, 0) == 1 && c == (char)data[2]);
+    CHECK(lseek(kw, 0, SEEK_CUR) == 1 && !lseek(lib, 0, SEEK_CUR));
+    CHECK(pwrite(kw, "u", 1, 0) == 1 && pwrite(kw, "u", 1, 4) == 1);
     CHECK(!close(kw) && !close(lib) && !close(p[0]) && !close(p[1]));
 }
 

@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 15U
+#define UKN_VERSION 16U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -211,6 +211,12 @@ struct ukn_stage_exec {
  * For splice, positive result bits 0 and 1 flag unreadable input and
  * output offsets respectively, so the Guest can check pipe offsets first.
  * For sendfile the first s64 is the optional input offset (argument 2).
+ * F_GETLK/F_SETLK/F_SETLKW carry the LP64 struct flock. A successful
+ * F_GETLK returns the same layout in argument 2.
+ * capget and capset input begins with the guest pid (s32). capset appends
+ * two Linux capability words (effective, permitted, inheritable as u32),
+ * zero-extended for v1. capget returns both words. getresuid and getresgid
+ * return three u32 IDs in real, effective and saved order.
  * For close, descriptor duplication and F_SETFD, 1 denotes a registered
  * runtime source descriptor. Zero denotes a Guest descriptor.
  * SYSCALL.result reports an invalid native address range before clamping.
@@ -219,6 +225,9 @@ struct ukn_stage_exec {
  * generation) predates task assignment. call_id spans continuations.
  * UKN_REQ_PULL is set iff Host populated slot metadata/data for this round. */
 #define UKN_REQ_PULL 1U
+/* A full scalar write frame with remaining input. Keep its storage for
+ * another COPY_IN if the guest completes the entire slice. */
+#define UKN_REQ_MORE_INPUT 2U
 struct ukn_request {
     __u64 id, task, call_id;
     __u32 slot, generation;
@@ -355,6 +364,11 @@ enum ukn_action {
     UKN_EXEC_MORE, /* result = byte offset. HOST_RESULT gives the next chunk length. */
     UKN_SWITCH_EMU, /* Request Host confirmation to switch from Native to EMU. */
     UKN_DELEGATE_SESSION, /* Approve UKN_CREATE and delegate real Host session FD */
+    /* Scalar read/pread64: copy one full slot to the caller and check the
+     * next slice. COPIED reports the next accessible length (possibly 0),
+     * or -EFAULT if the preceding copy itself failed. RETURN ends the read
+     * with the final slice, and the host adds the completed prefix. */
+    UKN_READ_MORE,
 };
 
 /* COPY_IN reads len bytes from args[arg] into slot.data. CHECK_OUT faults
@@ -534,6 +548,7 @@ struct ukn_rootfs {
 
 #define UKN_MMAP_F_NOEXEC      (1U << 0)
 #define UKN_MMAP_F_HOST_BACKED (1U << 1)
+#define UKN_MMAP_F_SHARED_WRITE (1U << 2) /* staging only, requires an existing O_RDWR handle */
 
 struct ukn_stage_mmap {
     __u64 task, id;

@@ -5,9 +5,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -17,8 +20,38 @@
     return 1; \
 } } while (0)
 
-int main(void)
+static int blocked[2], ready[2];
+
+static void *reader(void *unused)
 {
+    char byte;
+    (void)unused;
+    if (write(ready[1], "!", 1) != 1)
+        _exit(98);
+    if (read(blocked[0], &byte, 1) > 0)
+        _exit(99);
+    return NULL;
+}
+
+/* A cancelled worker may be the last guest thread to exit. The group
+ * status must survive even when the successful exit code is zero. */
+static int exit_with_readers(int status)
+{
+    pthread_t thread;
+    char byte;
+    CHECK(!pipe(blocked) && !pipe(ready));
+    for (int i = 0; i < 6; ++i) {
+        CHECK(!pthread_create(&thread, NULL, reader, NULL));
+        CHECK(read(ready[0], &byte, 1) == 1);
+    }
+    usleep(10000);
+    _exit(status);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2)
+        return exit_with_readers(atoi(argv[1]));
     struct stat st;
     struct epoll_event event = {.events = EPOLLIN, .data.u64 = UINT64_C(0x12345678deadbeef)};
     struct epoll_event got[2] = {};
@@ -59,6 +92,12 @@ int main(void)
     int ep = syscall(SYS_epoll_create1, 0);
 #endif
     CHECK(ep >= 0);
+    int on = 1;
+    CHECK(syscall(SYS_ioctl, p[0], FIONBIO, &on) == 0);
+    CHECK((syscall(SYS_fcntl, p[0], F_GETFL) & O_NONBLOCK) != 0);
+    on = 0;
+    CHECK(syscall(SYS_ioctl, p[0], FIONBIO, &on) == 0);
+    CHECK((syscall(SYS_fcntl, p[0], F_GETFL) & O_NONBLOCK) == 0);
     CHECK(syscall(SYS_fstat, p[0], &st) == 0 && S_ISFIFO(st.st_mode));
     CHECK(syscall(SYS_epoll_ctl, ep, EPOLL_CTL_ADD, p[0], &event) == 0);
     CHECK(syscall(SYS_write, p[1], "!", 1) == 1);

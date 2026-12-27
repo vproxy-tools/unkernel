@@ -252,6 +252,10 @@ static void boundaries(int local, int rw, int ro, int p9)
 static void proc_links(void)
 {
     char buf[PATH_MAX], cwd[PATH_MAX];
+    struct stat st;
+    CHECK(!lstat("/proc/self/exe", &st) && S_ISLNK(st.st_mode));
+    CHECK(!stat("/proc/self/exe", &st) && S_ISREG(st.st_mode));
+    CHECK(st.st_size > 0 && (st.st_mode & 0111));
     CHECK(getcwd(cwd, sizeof(cwd)) != NULL);
     int n = readlink("/proc/self/exe", buf, sizeof(buf));
     CHECK(n > 0 && n >= 6 && !memcmp(buf + n - 6, "/paths", 6));

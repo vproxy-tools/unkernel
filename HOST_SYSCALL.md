@@ -597,7 +597,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 - **父目录。** 常见的 `src/a` 一次提交整个后缀。遇到 `..` 时才分段，先用 `CHDIR` 解析前段并取得临时目录 token，回复标明是否到达导出根。内部的 `..` 由 host 在导出内解析，根上的 `..` 从固定的挂载根交还 guest 的父目录遍历，继续处理余下分量。例如 `/work/src/../../etc` 在确认 `src` 可搜索后到达 guest 的 `/etc`，`/work/missing/..` 应报 `ENOENT`。遵守 guest 的根限制和最终分量规则。禁止先折叠路径或让 host 查找导出根的父目录。目录被外部移走时，已有 fd 仍指向原对象。对 `..` 必须按目录身份验证父目录仍在导出内，无法确认时返回 `ESTALE`，不得用旧路径猜测。
 - **导出内解析。** [POSIX](hosts/syscall/file/posix.c) 和 [Windows](hosts/syscall/file/win32.c) 工作线程都从已固定的目录句柄逐级解析，修改操作相对固定的父目录执行。host 独立检查越界和两个目标的归属，不能依赖 guest 已过滤路径。host 逐级禁止跟随符号链接和 Windows 重解析点，遇到需要展开的链接时报告 `ELOOP`。Windows 把链接文本中的反斜杠转为斜杠，仍拒绝盘符、设备名和备用数据流。带 host 盘符的绝对链接或联接点不能作为 guest 路径使用。
 - **跟随已有符号链接。** 普通路径仍整段提交。仅在遇到 `ELOOP` 后，guest 从原始 dirfd 或路径起点重走一次，用 `READLINK` 分段查找链接。相对目标从链接所在目录解析，绝对目标从 guest 根解析。剩余路径继续遵循挂载和 `..` 规则，可以进入另一挂载。guest 与导出内的链接共用 Linux 的 40 次展开上限。保留 `lstat`、`readlink`、`O_NOFOLLOW`、删除和改名对末端链接本身的语义。最终操作仍禁止 host 跟随链接，被并发替换时可以返回 `ELOOP`。
-- **未覆盖的操作。** 导出内创建硬链接、文件锁、xattr、`statfs` 和 `/proc/self/fd` 重开仍不支持。缺少对应 host 操作或真实子项 inode 的入口须明确失败，不能对占位根或被遮住的 guest 文件操作。内核自用路径、挂载和卸载保留 VFS 控制流程。
+- **未覆盖的操作。** xattr、`statfs` 和 `/proc/self/fd` 重开仍不支持。缺少对应 host 操作或真实子项 inode 的入口须明确失败，不能对占位根或被遮住的 guest 文件操作。内核自用路径、挂载和卸载保留 VFS 控制流程。
 - **卸载与停机。** 打开的文件、目录、cwd 和在途路径操作固定挂载，正常卸载遇忙返回 `EBUSY`。延迟卸载后新路径按当前命名空间解析，旧 fd 仍指向原对象。最后引用消失后释放挂载根 token，禁止在 VFS 销毁锁内等待完成。VM 配置持有的导出目录在停机且最后一个相关任务退出后关闭。沿用现有取消、Arena 引用和停止流程。
 
 #### 挂载功能验收
@@ -657,7 +657,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 - **共享偏移。** 普通文件以 Linux 共享的 `f_pos` 为准，host 按显式偏移处理，`SEEK_END` 查真实大小。一个目录打开对象只有一个枚举游标，dup 共享，重新打开有独立游标。区分读取到批次与成功交付到用户空间，测试极小缓冲、失败重试以及 `rewinddir/seekdir`。
 - **追加和定位写。** 恢复 `f_flags` 后重新计算 `f_iocb_flags`。沿用 `fs/fcntl.c::setfl` 更新共享标志，每次写入从 `kiocb.ki_flags` 取得最终 `IOCB_APPEND`，包含 `F_SETFL`、`RWF_APPEND` 和 `RWF_NOAPPEND` 的影响。按 [Linux 的 pwrite 行为](https://man7.org/linux/man-pages/man2/pwrite.2.html)，启用追加时定位写也追加，但不改变共享偏移。在 `fs/read_write.c` 仍能区分普通写与定位写时保留是否更新共享位置的语义，覆盖 `pwritev2` 偏移为 `-1` 的情况。不能比较 `ki_pos` 和 `f_pos` 的数值来猜测调用类型。不能依赖匿名 inode 的大小或用查大小再写模拟追加。
 - **POSIX host。** 在工作线程按打开对象串行设置所需的 host `O_APPEND` 状态。追加用一次 `write` 或 `writev`，需推进共享偏移时在同一临界区用 `lseek(SEEK_CUR)` 取该打开对象的写后位置。非追加先确保清除 host 追加标志再用 `pwrite`，避免不同平台自行解释。Windows 获取写后位置的方法见下文。
-- 设备、FIFO、文件锁、`sendfile/splice` 的 host 文件端和 `/proc/self/fd` 重开仍未接入。未支持的操作不能作用于 guest 同名文件。
+- 普通文件在同一挂载内按设备号和 inode 共享 Guest 文件锁，支持 `sendfile` 和双向 `splice`。设备、FIFO 和 `/proc/self/fd` 重开仍未接入。未支持的操作不能作用于 guest 同名文件。
 
 #### 创建符号链接
 
@@ -672,7 +672,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 - **执行入口。** `do_open_execat` 与普通打开共用路径分流，覆盖按路径执行的 AArch64 Linux ELF 和解释器。检查挂载的 `noexec`、普通文件类型、执行位、host 句柄的执行访问权和 guest 权限。只导入普通权限位，忽略 host 的 setuid 和 setgid。只读挂载允许执行。ELF 头由 `kernel_read` 读取，guest Linux 负责加载与执行。
 - **iOS 权限。** 真机对应用数据目录中的可读 `0755` 文件执行原生 `faccessat(X_OK)` 返回 `EPERM`。kwemu 只读取文件内容。对应用自有的普通文件，[iOS 实现](hosts/syscall/file/posix.c)要求所有者执行位和实际读取权限，同时保留请求中的写权限检查。目录搜索和其他所有者的文件仍使用系统检查。
 - **库搜索。** 动态加载器可通过普通 `openat` 打开挂载中的库和版本链接。执行时按挂载位置、导出内目录和解析后的文件名生成 guest 路径，供 `/proc/self/exe` 和 `$ORIGIN` 使用。该路径记录打开时的位置，之后的 host 改名不会更新它。需要与程序 ABI 匹配的解释器和依赖库。
-- **私有映射。** 普通文件支持加载器所需的 `MAP_PRIVATE`。按打开对象获取文件大小，使用 Linux 文件缺页处理，通过已有 `READ` 按偏移读取缺失页，文件末页补零。映射持有 file 引用，关闭 fd 后仍可缺页。重定位和数据段写入使用 guest 写时复制。无需 host 映射或新增 ABI。未实现跨打开对象的缓存一致性、共享脏页及写回，`MAP_SHARED` 返回 `ENODEV`。运行期间应保持程序和库文件内容稳定。
+- **私有映射。** 普通文件支持加载器所需的 `MAP_PRIVATE`。按打开对象获取文件大小，使用 Linux 文件缺页处理，通过已有 `READ` 按偏移读取缺失页，文件末页补零。映射持有 file 引用，关闭 fd 后仍可缺页。重定位和数据段写入使用 guest 写时复制。EMU 在创建私有映射时刷新干净页，不提供共享脏页和写回，`MAP_SHARED` 返回 `ENODEV`。Native 进程可以通过具备相应权限的宿主文件句柄直接进行非执行共享映射。运行期间应保持程序和库文件内容稳定。
 
 ### 同步文件 fd 与 host 执行路径
 

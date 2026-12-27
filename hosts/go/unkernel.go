@@ -144,8 +144,16 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 			if err != nil {
 				return nil, fmt.Errorf("unkernel: create scratch /tmp dir: %w", err)
 			}
-			_ = os.Chmod(dir, 0o1777)
+			// Keep the world-writable guest tmp below a private host directory.
 			scratchTmpDir = dir
+			dir = filepath.Join(dir, "tmp")
+			if err = os.Mkdir(dir, 0700); err == nil {
+				err = os.Chmod(dir, os.ModeSticky|0777)
+			}
+			if err != nil {
+				cleanScratch()
+				return nil, fmt.Errorf("unkernel: prepare scratch /tmp: %w", err)
+			}
 			mountsCopy := make([]MountConfig, len(cfg.SyscallMounts), len(cfg.SyscallMounts)+1)
 			copy(mountsCopy, cfg.SyscallMounts)
 			mountsCopy = append(mountsCopy, MountConfig{

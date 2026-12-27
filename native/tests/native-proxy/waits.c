@@ -138,13 +138,21 @@ static void modes(int ep, struct endpoint *a, struct endpoint *b)
     FAILS(epoll_ctl(ep, EPOLL_CTL_ADD, ep, &ev), EINVAL);
     FAILS(epoll_ctl(ep, EPOLL_CTL_DEL, a->fd, NULL), ENOENT);
     FAILS(epoll_ctl(ep, EPOLL_CTL_ADD, a->fd, (void *)-1), EFAULT);
-    interest(ep, EPOLL_CTL_ADD, a->fd, EPOLLIN, first);
+    /* A successful MSG_PEEK can precede the socket's wakeup on SMP.
+     * Observe both notifications before testing the zero-time LT scan.
+     * ONESHOT keeps the first descriptor from starving the second. */
+    interest(ep, EPOLL_CTL_ADD, a->fd, EPOLLIN | EPOLLONESHOT, first);
     FAILS(epoll_ctl(ep, EPOLL_CTL_ADD, a->fd, &ev), EEXIST);
-    interest(ep, EPOLL_CTL_ADD, b->fd, EPOLLIN, second);
+    interest(ep, EPOLL_CTL_ADD, b->fd, EPOLLIN | EPOLLONESHOT, second);
     notify(a);
     notify(b);
+    CHECK(epoll_wait(ep, &ev, 1, 3000) == 1 && ev.events == EPOLLIN);
+    CHECK(ev.data.u64 == first || ev.data.u64 == second);
+    one(ep, ev.data.u64 == first ? second : first);
     receive(a->fd, MSG_PEEK);
     receive(b->fd, MSG_PEEK);
+    interest(ep, EPOLL_CTL_MOD, a->fd, EPOLLIN, first);
+    interest(ep, EPOLL_CTL_MOD, b->fd, EPOLLIN, second);
     /* LT repeats both ready events. The unused tail must be untouched,
      * even when the application's event stride is only twelve bytes. */
     for (int i = 0; i < 2; ++i) {

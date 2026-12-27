@@ -48,6 +48,13 @@ static int run(char **argv)
      * produce a file operation in the measured interval. */
     int image = open("hold", O_RDONLY | O_CLOEXEC);
     CHECK(image >= 0);
+    /* Exercise guest page faults explicitly. An executable export maps
+     * directly in the host and never enters the guest fault handler. */
+    if (!strcmp(argv[1], "fault")) {
+        CHECK(!mkdir("/mapped", 0755));
+        CHECK(!mount("kwfile:1", "/mapped", "kwfilefs", MS_RDONLY | MS_NOEXEC, NULL));
+        CHECK(!chdir("/mapped"));
+    }
     int ring = !strcmp(argv[1], "ring"), start[2];
     if (ring)
         CHECK(!pipe2(start, O_CLOEXEC));

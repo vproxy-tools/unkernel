@@ -88,3 +88,5 @@ wasm-align-native-task-IDs-with-the-guest-PID-namesp.patch
 kwfilefs-support-nested-mounts-and-exported-roots.patch
 wasm-launch-native-kwbox-and-return-PID-1-status.patch
 wasm-select-the-syscall-table-and-UAPI-per-image.patch
+kwfilefs-enforce-guest-ownership-and-share-inode-ide.patch
+wasm-honor-guest-credentials-and-native-file-semanti.patch

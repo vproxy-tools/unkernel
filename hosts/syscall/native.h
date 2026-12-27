@@ -9,5 +9,10 @@ int uk_host_native_provider(const uk_syscall_table_t *table);
 int uk_host_native_exec_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token);
 int uk_host_native_resolve_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token);
 int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *ctx, uint64_t token,
-                           int require_exec);
+                           int require_exec, int shared_write);
 int uk_host_native_export_dir_fd(const uk_syscall_table_t *table, void *ctx, uint64_t export_id);
+
+#ifdef __linux__
+/* Private extension for the built-in provider, submitted via its file queue. */
+int64_t uk_host_file_fallocate(void *ctx, uk_syscall_req_t *req);
+#endif

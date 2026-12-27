@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -1110,8 +1111,66 @@ static void seccomp_cross(const char *path)
     FAILS(execve(path, args, NULL), EOPNOTSUPP);
 }
 
+/* Exercise the same inode through different hard links and different CPUs'
+ * file ABIs. The two pipes order each observation without sleeps.
+ */
+static void mixed_files(bool writer)
+{
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    char c;
+    int a = open("/tmp/emu-ready", writer ? O_RDONLY : O_WRONLY);
+    int b = open("/tmp/native-ready", writer ? O_WRONLY : O_RDONLY);
+    CHECK(a >= 0 && b >= 0);
+    if (writer)
+        CHECK(read(a, &c, 1) == 1 && c == 'A');
+    int fd = open(writer ? "/rw/alias" : "/rw/data", O_RDWR);
+    CHECK(fd >= 0);
+    if (writer) {
+        int sock = socket(AF_INET, SOCK_DGRAM, 0), enable = 1;
+        CHECK(sock >= 0);
+        FAILS(fcntl(sock, F_SETOWN, INT_MAX - 1), ESRCH);
+        CHECK(!fcntl(sock, F_SETOWN, getpid()));
+        CHECK(!ioctl(sock, FIOASYNC, &enable));
+        enable = 0;
+        CHECK(!ioctl(sock, FIOASYNC, &enable) && !close(sock));
+        FAILS(flock(fd, LOCK_EX | LOCK_NB), EWOULDBLOCK);
+        CHECK(fcntl(fd, F_SETLK, &lock) == -1 && (errno == EAGAIN || errno == EACCES));
+        volatile char *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(m != MAP_FAILED && m[0] == 'A');
+        m[0] = 'B';
+        CHECK(write(b, "B", 1) == 1 && read(a, &c, 1) == 1 && c == 'C');
+        CHECK(m[0] == 'C' && !munmap((void *)m, 4096));
+        CHECK(!flock(fd, LOCK_EX | LOCK_NB) && !fcntl(fd, F_SETLK, &lock));
+        CHECK(write(b, "D", 1) == 1 && read(a, &c, 1) == 1 && c == 'E');
+    } else {
+        CHECK(!flock(fd, LOCK_EX | LOCK_NB) && !fcntl(fd, F_SETLK, &lock));
+        char *old = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        CHECK(old != MAP_FAILED && old[0] == 'A');
+        old[0] = 'X';
+        CHECK(write(a, "A", 1) == 1 && read(b, &c, 1) == 1 && c == 'B');
+        CHECK(pread(fd, &c, 1, 0) == 1 && c == 'B');
+        char *fresh = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(fresh != MAP_FAILED && fresh[0] == 'B' && old[0] == 'X');
+        CHECK(!munmap(old, 4096) && !munmap(fresh, 4096));
+        CHECK(!rename("/rw/data", "/rw/moved") && !unlink("/rw/alias"));
+        CHECK(pwrite(fd, "C", 1, 0) == 1);
+        lock.l_type = F_UNLCK;
+        CHECK(!fcntl(fd, F_SETLK, &lock) && !flock(fd, LOCK_UN));
+        CHECK(write(a, "C", 1) == 1 && read(b, &c, 1) == 1 && c == 'D');
+        FAILS(flock(fd, LOCK_EX | LOCK_NB), EWOULDBLOCK);
+        lock.l_type = F_WRLCK;
+        CHECK(fcntl(fd, F_SETLK, &lock) == -1 && (errno == EAGAIN || errno == EACCES));
+        CHECK(write(a, "E", 1) == 1);
+    }
+    CHECK(!close(fd) && !close(a) && !close(b));
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && (!strcmp(argv[1], "reader") || !strcmp(argv[1], "writer"))) {
+        mixed_files(!strcmp(argv[1], "writer"));
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "native-child")) {
         int fd = open("/tmp/compat-seccomp-unexpected", O_WRONLY | O_CREAT, 0600);
         CHECK(fd >= 0 && write(fd, "unexpected", 10) == 10);

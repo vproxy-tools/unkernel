@@ -3,6 +3,8 @@
 #ifndef UKN_RUNTIME_FILES_H
 #define UKN_RUNTIME_FILES_H
 
+#include <linux/seq_file.h>
+
 /* The loader may use only a read-only regular file under a system library
  * name, before and after following links. The final permission check and
  * open operate on the same pinned path. dentry_open does not perform the
@@ -47,24 +49,41 @@ out:
 	return file;
 }
 
-static long install_library(struct binding *b, u32 nr, const unsigned long *args,
+/* Read the calling task's actual COW accounting. Never resolve a
+ * guest-supplied name under the runtime owner's saved root.
+ */
+static struct file *open_self_smaps(struct session *session, const char *name, u32 flags)
+{
+	struct file *file;
+
+	if (strcmp(name, "/proc/self/smaps") || !session->root->has_owner_root ||
+	    flags & ~(O_CLOEXEC | O_LARGEFILE | O_NOFOLLOW | O_NONBLOCK))
+		return ERR_PTR(-EACCES);
+	file = file_open_root(&session->root->owner_root, "proc/self/smaps",
+			      O_RDONLY | O_NOFOLLOW | O_LARGEFILE, 0);
+	if (!IS_ERR(file) && (file_inode(file)->i_sb->s_magic != PROC_SUPER_MAGIC ||
+			      file->f_op->read != seq_read)) {
+		fput(file);
+		return ERR_PTR(-EACCES);
+	}
+	return file;
+}
+
+static long install_runtime_file(struct binding *b, u32 nr, const unsigned long *args,
 			    const char *name, const struct open_how *how)
 {
 	struct ukn_response resp;
 	struct file *file;
 	long ret;
 
-	/* Native-Only sessions never leak Host system libraries. */
-	if (b->session->native_only) {
-		int err = exchange_scalar(b, UKN_HOST_RESULT, nr, -EACCES, &resp);
-
-		return err ?: -EACCES;
-	}
-	/* Never truncate openat2 flags or weaken its resolution constraints
-	 * to make a path eligible for a host open.
-	 */
-	file = how->mode || how->resolve || how->flags > U32_MAX ?
-	       ERR_PTR(-EOPNOTSUPP) : open_library(name, how->flags);
+	if (how->mode || how->resolve || how->flags > U32_MAX)
+		file = ERR_PTR(-EOPNOTSUPP);
+	else if (!strcmp(name, "/proc/self/smaps"))
+		file = open_self_smaps(b->session, name, how->flags);
+	else if (b->session->has_rootfs)
+		file = ERR_PTR(-EACCES);
+	else
+		file = open_library(name, how->flags);
 	if (IS_ERR(file)) {
 		int err = exchange_scalar(b, UKN_HOST_RESULT, nr, PTR_ERR(file), &resp);
 
@@ -136,12 +155,33 @@ request:
 		result = install_descriptor(b, nr, args, NULL, NULL,
 					    !!(how.flags & O_CLOEXEC), NULL);
 	else if (resp.action == UKN_CONTINUE_REPORT)
-		result = install_library(b, nr, args, name, &how);
+		result = install_runtime_file(b, nr, args, name, &how);
 	else
 		result = resp.result;
 	if (directory)
 		fput(directory);
 	return result;
+}
+
+/* smaps exposes seq_read, not read_iter. Use the same iterator
+ * implementation as seq_read for both scalar and vectored calls.
+ */
+static ssize_t runtime_read_iter(struct file *file, struct iov_iter *iter,
+				 loff_t *pos, rwf_t flags)
+{
+	struct kiocb iocb;
+	ssize_t ret;
+
+	if (file->f_op->read != seq_read)
+		return vfs_iter_read(file, iter, pos, flags);
+	if (flags)
+		return -EOPNOTSUPP;
+	init_sync_kiocb(&iocb, file);
+	iocb.ki_pos = *pos;
+	ret = seq_read_iter(&iocb, iter);
+	if (ret >= 0)
+		*pos = iocb.ki_pos;
+	return ret;
 }
 
 /* Use the native VFS with the held file. A second lookup by FD would
@@ -170,10 +210,10 @@ static long runtime_read(struct file *file, u32 nr, const unsigned long *args,
 		return result;
 	iov_iter_truncate(&io->iter, MAX_RW_COUNT);
 	if (at_pos)
-		return vfs_iter_read(file, &io->iter, &pos, flags);
+		return runtime_read_iter(file, &io->iter, &pos, flags);
 	mutex_lock(&file->f_pos_lock);
 	pos = file->f_pos;
-	result = vfs_iter_read(file, &io->iter, &pos, flags);
+	result = runtime_read_iter(file, &io->iter, &pos, flags);
 	if (result >= 0)
 		file->f_pos = pos;
 	mutex_unlock(&file->f_pos_lock);

@@ -863,7 +863,7 @@ int uk_host_native_resolve_fd(const uk_syscall_table_t *table, void *opaque, uin
 }
 
 int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *opaque, uint64_t token,
-                           int require_exec)
+                           int require_exec, int shared_write)
 {
 #ifdef __linux__
     if (!uk_host_native_provider(table))
@@ -881,6 +881,13 @@ int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *opaque, uint64
         fd = -EBADF;
     } else if (o->directory || (require_exec && !o->root->native_exec)) {
         fd = -EACCES;
+    } else if (shared_write) {
+        /* Do not reopen a path with elevated access. Duplicate the same
+         * writable handle granted to the guest at open time. */
+        if (require_exec || o->root->read_only || !(o->flags & UK_FILE_RDWR))
+            fd = -EACCES;
+        else if ((fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3)) < 0)
+            fd = -errno;
     } else if (o->flags & (UK_FILE_WRITE | UK_FILE_RDWR)) {
         char link[64];
         snprintf(link, sizeof(link), "/proc/self/fd/%d", o->fd);
@@ -918,6 +925,7 @@ int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *opaque, uint64
     (void)opaque;
     (void)token;
     (void)require_exec;
+    (void)shared_write;
     return -95;
 #endif
 }
@@ -965,7 +973,7 @@ static bool mutating(const uk_syscall_req_t *req)
     case UK_HOST_FILE_OP_CREATE: case UK_HOST_FILE_OP_WRITE: case UK_HOST_FILE_OP_TRUNCATE:
     case UK_HOST_FILE_OP_CHMOD: case UK_HOST_FILE_OP_CHOWN: case UK_HOST_FILE_OP_MKDIR:
     case UK_HOST_FILE_OP_UNLINK: case UK_HOST_FILE_OP_RENAME: case UK_HOST_FILE_OP_SYMLINK:
-    case UK_HOST_FILE_OP_LINK: case UK_HOST_FILE_OP_UTIMENS:
+    case UK_HOST_FILE_OP_LINK: case UK_HOST_FILE_OP_UTIMENS: case UK_HOST_FILE_OP_FALLOCATE:
         return true;
     default:
         return false;
@@ -1007,7 +1015,8 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
                               req->op == UK_HOST_FILE_OP_CHDIR || req->op == UK_HOST_FILE_OP_GETCWD))
             return -20;
         if (by_token && o->directory && (req->op == UK_HOST_FILE_OP_READ ||
-            req->op == UK_HOST_FILE_OP_WRITE || req->op == UK_HOST_FILE_OP_TRUNCATE))
+            req->op == UK_HOST_FILE_OP_WRITE || req->op == UK_HOST_FILE_OP_TRUNCATE ||
+            req->op == UK_HOST_FILE_OP_FALLOCATE))
             return -21;
         if (o->directory && !o->enumerable &&
             (req->op == UK_HOST_FILE_OP_READDIR || req->op == UK_HOST_FILE_OP_FSYNC))
@@ -1015,7 +1024,7 @@ static int accept_job(struct file_queue *q, const uk_syscall_req_t *req)
         if (req->op == UK_HOST_FILE_OP_READ && (o->flags & UK_FILE_WRITE))
             return -9;
         if (by_token && !(o->flags & (UK_FILE_WRITE | UK_FILE_RDWR))) {
-            if (req->op == UK_HOST_FILE_OP_WRITE)
+            if (req->op == UK_HOST_FILE_OP_WRITE || req->op == UK_HOST_FILE_OP_FALLOCATE)
                 return -9;
             if (req->op == UK_HOST_FILE_OP_TRUNCATE)
                 return -22;

@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wkgcass <wkgcass@hotmail.com>
+Date: Sun, 27 Dec 2026 01:42:20 +0800
+Subject: [PATCH] kwfilefs: enforce guest ownership and share inode identity
+
+Check mapped credentials on lookup and mutation. Follow proc links
+to disconnected files and share inodes for record locks, splice
+and file allocation.
+---
+ fs/kwfile.c | 308 +++++++++++++++++++++++++++++++++++++++++++++++-----
+ fs/locks.c  |   3 +-
+ fs/namei.c  |   9 +-
+ 3 files changed, 289 insertions(+), 31 deletions(-)
+
+diff --git a/fs/kwfile.c b/fs/kwfile.c
+--- a/fs/kwfile.c
++++ b/fs/kwfile.c
+@@ -4,6 +4,7 @@
+ #include <linux/anon_inodes.h>
+ #include <linux/completion.h>
+ #include <linux/ctype.h>
++#include <linux/falloc.h>
+ #include <linux/file.h>
+ #include <linux/fs_struct.h>
+ #include <linux/fs_context.h>
+@@ -374,9 +375,8 @@ static void kwfile_discard_batch(struct kwfile *kf)
+ 	}
+ }
+ 
+-static int kwfile_release(struct inode *inode, struct file *file)
++static void kwfile_free(struct kwfile *kf)
+ {
+-	struct kwfile *kf = file->private_data;
+ 	struct uk_host_file_req req = {
+ 		.op = UK_HOST_FILE_OP_CLOSE,
+ 		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
+@@ -398,6 +398,11 @@ static int kwfile_release(struct inode *inode, struct file *file)
+ 	if (kf->root.mnt)
+ 		path_put(&kf->root);
+ 	kfree(kf);
++}
++
++static int kwfile_release(struct inode *inode, struct file *file)
++{
++	kwfile_free(file->private_data);
+ 	return 0;
+ }
+ 
+@@ -572,7 +577,8 @@ static int kwfile_fill_stat(struct kstat *stat, const struct uk_file_stat *s)
+ 	return kwfile_identity(s->dev, s->ino_lo, s->ino_hi, &stat->dev, &stat->ino);
+ }
+ 
+-int kwfile_stat(struct filename *name, struct file *file, int flags, struct kstat *stat)
++static int kwfile_do_stat(struct filename *name, struct file *file, u64 token,
++			  int flags, struct kstat *stat)
+ {
+ 	struct uk_file_stat attrs;
+ 	struct uk_host_file_req req = {
+@@ -580,10 +586,15 @@ int kwfile_stat(struct filename *name, struct file *file, int flags, struct ksta
+ 		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
+ 		.len = sizeof(attrs),
+ 	};
+-	kwfile_target(req.target, name, file);
+ 	struct kwfile_wait *w = kwfile_alloc(req.len);
+ 	long rc;
+ 
++	if (token) {
++		req.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN;
++		req.target[0].token = token;
++	} else {
++		kwfile_target(req.target, name, file);
++	}
+ 	if (!w)
+ 		return -ENOMEM;
+ 	rc = kwfile_submit(&req, w);
+@@ -602,6 +613,11 @@ int kwfile_stat(struct filename *name, struct file *file, int flags, struct ksta
+ 	return rc;
+ }
+ 
++int kwfile_stat(struct filename *name, struct file *file, int flags, struct kstat *stat)
++{
++	return kwfile_do_stat(name, file, 0, flags, stat);
++}
++
+ int kwfile_fionread(struct file *file, int *value)
+ {
+ 	struct kstat st;
+@@ -616,6 +632,53 @@ int kwfile_fionread(struct file *file, int *value)
+ 	return 0;
+ }
+ 
++/* Native images may store every file under a single host uid. Use the
++ * mapped guest attributes when checking a guest identity. The host still
++ * enforces its own access rules and the export's read-only flag.
++ */
++static int kwfile_permission(struct filename *name, struct file *file, int flags,
++			     int mask)
++{
++	struct kstat st;
++	umode_t bits;
++	int rc;
++
++	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
++		return 0;
++	rc = kwfile_stat(name, file, flags, &st);
++	if (rc)
++		return rc;
++	bits = st.mode;
++	if (uid_eq(current_fsuid(), st.uid))
++		bits >>= 6;
++	else if (in_group_p(st.gid))
++		bits >>= 3;
++	return (bits & mask) == mask ? 0 : -EACCES;
++}
++
++static int kwfile_parent_write(struct filename *name)
++{
++	const char *slash;
++	struct filename parent = { .kw_dir = name->kw_dir };
++	char *path __free(kfree) = NULL;
++
++	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
++		return 0;
++	/* A trailing slash still names the leaf being created. */
++	slash = name->kw_path + strlen(name->kw_path);
++	while (slash > name->kw_path && slash[-1] == '/')
++		slash--;
++	while (slash > name->kw_path && slash[-1] != '/')
++		slash--;
++	if (slash > name->kw_path) {
++		path = kstrndup(name->kw_path, slash - name->kw_path - 1, GFP_KERNEL);
++		if (!path)
++			return -ENOMEM;
++		parent.kw_path = path;
++	}
++	return kwfile_permission(&parent, NULL, 0, MAY_WRITE | MAY_EXEC);
++}
++
+ int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int flags)
+ {
+ 	struct uk_host_file_req req = {
+@@ -623,6 +686,16 @@ int kwfile_chmod(struct filename *name, struct file *file, umode_t mode, int fla
+ 		.flags = (flags & AT_SYMLINK_NOFOLLOW) ? UK_FILE_NOFOLLOW : 0,
+ 		.mode = mode & S_IALLUGO,
+ 	};
++	if (uk_native_only_enabled() && !capable(CAP_FOWNER)) {
++		struct kstat st;
++		int rc = kwfile_stat(name, file, flags, &st);
++
++		if (rc)
++			return rc;
++		if (!uid_eq(current_fsuid(), st.uid))
++			return -EPERM;
++	}
++
+ 	kwfile_target(req.target, name, file);
+ 
+ 	return kwfile_modify(&req, name, file);
+@@ -645,6 +718,17 @@ int kwfile_chown(struct filename *name, struct file *file, uid_t user, gid_t gro
+ 	if ((user != (uid_t)-1 && !uid_valid(uid)) ||
+ 	    (group != (gid_t)-1 && !gid_valid(gid)))
+ 		return -EINVAL;
++	if (uk_native_only_enabled() && !capable(CAP_CHOWN)) {
++		struct kstat st;
++		int rc = kwfile_stat(name, file, flags, &st);
++
++		if (rc)
++			return rc;
++		if (!uid_eq(current_fsuid(), st.uid) ||
++		    (uid_valid(uid) && !uid_eq(uid, st.uid)) ||
++		    (gid_valid(gid) && !in_group_p(gid)))
++			return -EPERM;
++	}
+ 	return kwfile_modify(&req, name, file);
+ }
+ 
+@@ -828,7 +912,8 @@ static ssize_t kwfile_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	size_t len = iov_iter_count(to);
+ 	ssize_t done = 0, rc = 0;
+ 
+-	if (!is_sync_kiocb(iocb) || (!user_backed_iter(to) && !iov_iter_is_kvec(to)) ||
++	if (!is_sync_kiocb(iocb) ||
++	    (!user_backed_iter(to) && !iov_iter_is_kvec(to) && !iov_iter_is_bvec(to)) ||
+ 	    (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT)))
+ 		return -EOPNOTSUPP;
+ 	if (!len)
+@@ -1035,6 +1120,38 @@ int kwfile_truncate(struct filename *name, struct file *file, loff_t length)
+ 	return rc;
+ }
+ 
++/* vfs_fallocate has checked FMODE_WRITE, the range and its sum, and
++ * already holds file_start_write(). Only submit a writable open token.
++ */
++static long kwfile_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
++{
++	struct uk_host_file_req req = {
++		.op = UK_HOST_FILE_OP_FALLOCATE,
++		.target[0].target_kind = UK_HOST_FILE_TARGET_TOKEN,
++		.target[0].token = kwfile_token(file),
++		.offset = offset,
++		.input_len = len,
++	};
++	struct uk_file_completion reply = {};
++	unsigned long limit = rlimit(RLIMIT_FSIZE);
++	long rc;
++
++	if (__mnt_is_readonly(kwfile_root(file)->mnt))
++		return -EROFS;
++	if (mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
++		req.flags = UK_FILE_PUNCH_HOLE;
++	} else if (mode) {
++		return -EOPNOTSUPP;
++	} else if (limit != RLIM_INFINITY) {
++		req.flags = UK_FILE_LIMIT;
++		req.limit = limit;
++	}
++	rc = kwfile_call(&req, &reply);
++	if (rc == -EFBIG && (reply.flags & UK_FILE_LIMIT_EXCEEDED))
++		kwfile_sigxfsz();
++	return rc;
++}
++
+ static loff_t kwfile_seek(struct file *file, loff_t off, int whence)
+ {
+ 	struct kwfile *kf = file->private_data;
+@@ -1254,12 +1371,26 @@ static int kwfile_mmap_prepare(struct vm_area_desc *desc)
+ 	return generic_file_mmap_prepare(desc);
+ }
+ 
++/* Only Native-Only exports support feeding a pipe from a host file.
++ * Keep Hybrid's existing rejection of cross-provider transfers.
++ */
++static ssize_t kwfile_splice_read(struct file *file, loff_t *pos,
++				   struct pipe_inode_info *pipe, size_t len,
++				   unsigned int flags)
++{
++	if (!uk_native_only_enabled())
++		return -EINVAL;
++	return copy_splice_read(file, pos, pipe, len, flags);
++}
++
+ static const struct file_operations kwfile_ops = {
+ 	.mmap_prepare = kwfile_mmap_prepare,
+ 	.release = kwfile_release,
+ 	.fsync = kwfile_fsync,
+ 	.read_iter = kwfile_read_iter,
++	.splice_read = kwfile_splice_read,
+ 	.write_iter = kwfile_write_iter,
++	.fallocate = kwfile_fallocate,
+ 	.llseek = kwfile_seek,
+ };
+ 
+@@ -1287,23 +1418,74 @@ static const struct dentry_operations kwfile_dops = {
+ 	.d_dname = kwfile_dname,
+ };
+ 
++/* POSIX record locks are keyed by inode, including when a process
++ * reopens the file through a hard link. Share that identity inside this
++ * mount only. Keep the token and file position per open description.
++ */
++static int kwfile_test_inode(struct inode *inode, void *opaque)
++{
++	struct kstat *st = opaque;
++
++	return inode->i_ino == st->ino && (unsigned long)inode->i_private == st->dev;
++}
++
++static int kwfile_set_inode(struct inode *inode, void *opaque)
++{
++	struct kstat *st = opaque;
++
++	inode->i_ino = st->ino;
++	inode->i_private = (void *)(unsigned long)st->dev;
++	return 0;
++}
++
++static struct inode *kwfile_reg_inode(struct super_block *sb, u64 token)
++{
++	struct inode *inode;
++	struct kstat st;
++	int rc = kwfile_do_stat(NULL, NULL, token, 0, &st);
++
++	if (rc)
++		return ERR_PTR(rc);
++	inode = iget5_locked(sb, st.ino, kwfile_test_inode, kwfile_set_inode, &st);
++	if (!inode)
++		return ERR_PTR(-ENOMEM);
++	if (inode_state_read_once(inode) & I_NEW) {
++		inode->i_mode = S_IFREG | (st.mode & 0777);
++		inode->i_uid = st.uid;
++		inode->i_gid = st.gid;
++		i_size_write(inode, st.size);
++		inode->i_flags |= S_NOATIME | S_PRIVATE;
++		inode->i_mapping->a_ops = &kwfile_aops;
++		simple_inode_init_ts(inode);
++		clear_nlink(inode);
++		unlock_new_inode(inode);
++	}
++	return inode;
++}
++
+ static struct file *kwfile_description(struct kwfile *kf, struct vfsmount *mnt,
+-				       int flags, const char *label)
++				       int flags, const char *label, u64 reg_token)
+ {
+ 	struct inode *inode;
+ 	struct file *file;
+ 
+ 	if (!mnt)
+ 		return anon_inode_create_getfile("[kwfile]", &kwfile_ops, kf, flags, NULL);
+-	inode = new_inode_pseudo(mnt->mnt_sb);
+-	if (!inode)
+-		return ERR_PTR(-ENOMEM);
+-	inode->i_ino = get_next_ino();
+-	inode->i_mode = S_IFREG | 0600;
+-	inode->i_flags |= S_NOATIME | S_PRIVATE;
+-	inode->i_mapping->a_ops = &kwfile_aops;
+-	simple_inode_init_ts(inode);
+-	clear_nlink(inode);
++	if (uk_native_only_enabled() && reg_token) {
++		inode = kwfile_reg_inode(mnt->mnt_sb, reg_token);
++		if (IS_ERR(inode))
++			return ERR_CAST(inode);
++	} else {
++		inode = new_inode_pseudo(mnt->mnt_sb);
++		if (!inode)
++			return ERR_PTR(-ENOMEM);
++		inode->i_ino = get_next_ino();
++		inode->i_mode = S_IFREG | 0600;
++		inode->i_flags |= S_NOATIME | S_PRIVATE;
++		inode->i_mapping->a_ops = &kwfile_aops;
++		simple_inode_init_ts(inode);
++		clear_nlink(inode);
++	}
+ 	file = alloc_file_pseudo(inode, mnt, label ?: "[kwfile]", flags, &kwfile_ops);
+ 	if (IS_ERR(file)) {
+ 		iput(inode);
+@@ -1314,7 +1496,7 @@ static struct file *kwfile_description(struct kwfile *kf, struct vfsmount *mnt,
+ 	return file;
+ }
+ 
+-/* Allocate the file and its final release before publishing a token. */
++/* Reserve the close request before acquiring a host token. */
+ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+ 				   struct vfsmount *mnt, const char *label)
+ {
+@@ -1333,12 +1515,6 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+ 	}
+ 	kf->close->async_close = req->op == UK_HOST_FILE_OP_CHDIR ||
+ 				 req->target[0].target_kind == UK_HOST_FILE_TARGET_EXPORT;
+-	file = kwfile_description(kf, mnt, flags, label);
+-	if (IS_ERR(file)) {
+-		kwfile_put(kf->close);
+-		kfree(kf);
+-		return file;
+-	}
+ 	rc = kwfile_call(req, &reply);
+ 	if (rc < 0)
+ 		goto fail;
+@@ -1352,6 +1528,15 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+ 		rc = -EIO;
+ 		goto fail;
+ 	}
++	/* Only a normal open of a regular file has a lock identity.
++	 * Exec descriptions remain private even when borrowing an fd.
++	 */
++	file = kwfile_description(kf, mnt, flags, label,
++				  label || (reply.flags & UK_FILE_DIRECTORY) ? 0 : kf->token);
++	if (IS_ERR(file)) {
++		rc = PTR_ERR(file);
++		goto fail;
++	}
+ 	if (reply.flags & UK_FILE_DIRECTORY)
+ 		replace_fops(file, &kwfile_dir_ops);
+ 	else
+@@ -1361,7 +1546,7 @@ static struct file *kwfile_acquire(struct uk_host_file_req *req, int flags,
+ 	file->f_iocb_flags = iocb_flags(file);
+ 	return file;
+ fail:
+-	fput(file);
++	kwfile_free(kf);
+ 	return ERR_PTR(rc);
+ }
+ 
+@@ -1417,9 +1602,28 @@ static int kwfile_expand(struct file *base, const char *p, const char *end,
+ 	return rc;
+ }
+ 
+-/* Keep the single-request fast path. A checked parent step can also
+- * encounter a link before the terminal operation sees the pathname.
++/* A single host uid can traverse directories which are private in
++ * the image. Check search permission on each guest directory before
++ * looking up the next component. The host never follows symlinks.
+  */
++static int kwfile_search(struct file *base, const char *p, const char *q)
++{
++	char *path __free(kfree) = NULL;
++	struct filename dir = { .kw_dir = base };
++
++	if (!uk_native_only_enabled() || capable(CAP_DAC_OVERRIDE))
++		return 0;
++	while (q > p && q[-1] == '/')
++		q--;
++	if (q > p) {
++		path = kstrndup(p, q - p, GFP_KERNEL);
++		if (!path)
++			return -ENOMEM;
++		dir.kw_path = path;
++	}
++	return kwfile_permission(&dir, NULL, 0, MAY_EXEC);
++}
++
+ int kwfile_resolve(struct filename *name, const struct path *root, const char **path,
+ 		   bool follow, char **expanded)
+ {
+@@ -1436,7 +1640,13 @@ int kwfile_resolve(struct filename *name, const struct path *root, const char **
+ scan:
+ 	for (q = p; *q;) {
+ 		const char *end = strchrnul(q, '/');
++		/* A mount root is addressed as "." even for a plain stat. */
++		int rc = q == p && !strcmp(p, ".") ? 0 : kwfile_search(base, p, q);
+ 
++		if (kwfile_retry(name, rc))
++			goto scan;
++		if (rc)
++			return rc;
+ 		if (end - q == 2 && q[0] == '.' && q[1] == '.') {
+ 			struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_CHDIR };
+ 			struct kwfile *kf = base->private_data;
+@@ -1478,7 +1688,7 @@ int kwfile_resolve(struct filename *name, const struct path *root, const char **
+ 		} else {
+ 			if (name->kw_links && (*end || follow) &&
+ 			    !(end - q == 1 && *q == '.')) {
+-				int rc = kwfile_expand(base, p, end, expanded);
++				rc = kwfile_expand(base, p, end, expanded);
+ 
+ 				if (rc || *expanded)
+ 					return rc;
+@@ -1597,6 +1807,10 @@ int kwfile_symlink(struct filename *name, const char *text)
+ 
+ 	if (__mnt_is_readonly(name->kw_root.mnt))
+ 		return -EROFS;
++	int err = kwfile_parent_write(name);
++
++	if (err)
++		return err;
+ 	kwfile_target(req.target, name, NULL);
+ 	req.target[1].target_kind = UK_HOST_FILE_TARGET_LINK_TEXT;
+ 	req.target[1].path_len = strlen(text);
+@@ -1609,6 +1823,10 @@ int kwfile_symlink(struct filename *name, const char *text)
+ int kwfile_mkdir(struct filename *name, umode_t mode)
+ {
+ 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_MKDIR };
++	int err = kwfile_parent_write(name);
++
++	if (err)
++		return err;
+ 	kwfile_target(req.target, name, NULL);
+ 
+ 	kwfile_creation(&req, mode);
+@@ -1621,6 +1839,10 @@ int kwfile_unlink(struct filename *name, int flags)
+ 		.op = UK_HOST_FILE_OP_UNLINK,
+ 		.flags = (flags & AT_REMOVEDIR) ? UK_FILE_DIRECTORY : 0,
+ 	};
++	int err = kwfile_parent_write(name);
++
++	if (err)
++		return err;
+ 	kwfile_target(req.target, name, NULL);
+ 
+ 	return kwfile_modify(&req, name, NULL);
+@@ -1636,6 +1858,12 @@ int kwfile_rename(struct filename *old, struct filename *new, unsigned int flags
+ 		req.flags |= UK_FILE_NOREPLACE;
+ 	if (flags & RENAME_EXCHANGE)
+ 		req.flags |= UK_FILE_EXCHANGE;
++	int err = kwfile_parent_write(old);
++
++	if (!err)
++		err = kwfile_parent_write(new);
++	if (err)
++		return err;
+ 	kwfile_target(&req.target[0], old, NULL);
+ 	kwfile_target(&req.target[1], new, NULL);
+ 	return kwfile_modify(&req, old, NULL);
+@@ -1649,6 +1877,10 @@ int kwfile_link(struct filename *old, struct filename *new, int flags)
+ 		return -EINVAL;
+ 	if (!old->kw_path || !new->kw_path)
+ 		return -EOPNOTSUPP;
++	int err = kwfile_parent_write(new);
++
++	if (err)
++		return err;
+ 	kwfile_target(&req.target[0], old, NULL);
+ 	kwfile_target(&req.target[1], new, NULL);
+ 	return kwfile_modify(&req, new, NULL);
+@@ -1660,8 +1892,10 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
+ 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_OPEN };
+ 	int flags = how->flags & ~O_NOATIME;
+ 
+-	if ((flags & O_PATH) && (!uk_native_proxy_enabled() ||
+-				 ((flags & O_NOFOLLOW) && !(flags & O_DIRECTORY))))
++	/* O_PATH walks may leave O_DIRECTORY implicit. The host always
++	 * rejects symlinks and special files before publishing a handle.
++	 */
++	if ((flags & O_PATH) && !uk_native_proxy_enabled())
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	if (how->resolve || (how->flags & ~O_NOATIME) & ~(u64)(O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW |
+ 	    O_LARGEFILE | O_PATH | O_NOCTTY | O_NONBLOCK | O_APPEND | O_EXCL | O_SYNC |
+@@ -1703,6 +1937,15 @@ static struct file *kwfile_open(struct filename *name, const struct open_how *ho
+ 	struct kwfile *kf;
+ 	int rc;
+ 
++	if (!(flags & O_PATH) && !label) {
++		int mask = ACC_MODE(flags) | ((flags & O_TRUNC) ? MAY_WRITE : 0);
++
++		rc = kwfile_permission(name, NULL, 0, mask);
++		if (rc == -ENOENT && (flags & O_CREAT))
++			rc = kwfile_parent_write(name);
++		if (rc)
++			return ERR_PTR(rc);
++	}
+ 	if (writer) {
+ 		rc = mnt_want_write(name->kw_root.mnt);
+ 		if (rc)
+@@ -1843,7 +2086,7 @@ static struct file *kwfile_exec_fd(struct file *source)
+ 	kf = kzalloc_obj(*kf);
+ 	if (!kf)
+ 		return ERR_PTR(-ENOMEM);
+-	file = kwfile_description(kf, source->f_path.mnt, O_RDONLY | O_LARGEFILE, NULL);
++	file = kwfile_description(kf, source->f_path.mnt, O_RDONLY | O_LARGEFILE, NULL, 0);
+ 	if (IS_ERR(file)) {
+ 		kfree(kf);
+ 		return file;
+@@ -1937,6 +2180,10 @@ int kwfile_chdir(struct filename *name, struct file *dir)
+ 	struct uk_host_file_req req = { .op = UK_HOST_FILE_OP_CHDIR };
+ 	struct file *file;
+ 
++	int rc = kwfile_permission(name, dir, 0, MAY_EXEC);
++
++	if (rc)
++		return rc;
+ 	kwfile_target(req.target, name, dir);
+ 	file = kwfile_acquire(&req, O_RDONLY | O_DIRECTORY, NULL, NULL);
+ 	if (IS_ERR(file))
+@@ -1956,6 +2203,8 @@ int kwfile_access(struct filename *name, int mode, int flags)
+ 	if ((mode & MAY_WRITE) && __mnt_is_readonly(name->kw_root.mnt ?:
+ 						    kwfile_root(name->kw_dir)->mnt))
+ 		return -EROFS;
++	if (uk_native_only_enabled() && !capable(CAP_DAC_OVERRIDE))
++		return kwfile_permission(name, NULL, flags, mode);
+ 	if (flags & AT_EACCESS)
+ 		req.flags |= UK_FILE_EACCESS;
+ 	if (flags & AT_SYMLINK_NOFOLLOW)
+@@ -2446,6 +2695,7 @@ static int kwfile_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	INIT_LIST_HEAD(&sbi->stubs);
+ 	sb->s_fs_info = sbi;
+ 	sb->s_magic = 0x4b574653;
++	sb->s_maxbytes = MAX_LFS_FILESIZE;
+ 	if (((struct kwfile *)file->private_data)->read_only)
+ 		sb->s_flags |= SB_RDONLY;
+ 	inode = new_inode(sb);
+diff --git a/fs/locks.c b/fs/locks.c
+--- a/fs/locks.c
++++ b/fs/locks.c
+@@ -2303,7 +2303,8 @@ SYSCALL_DEFINE2(flock, unsigned int, fd, unsigned int, cmd)
+ 	CLASS(fd, f)(fd);
+ 	if (fd_empty(f))
+ 		return -EBADF;
+-	if (kwfile_is_host(fd_file(f)))
++	/* Only regular native opens have a shared kwfile inode. */
++	if (kwfile_is_host(fd_file(f)) && inode_unhashed(file_inode(fd_file(f))))
+ 		return -EOPNOTSUPP;
+ 
+ 	if (type != F_UNLCK && !(fd_file(f)->f_mode & (FMODE_READ | FMODE_WRITE)))
+diff --git a/fs/namei.c b/fs/namei.c
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -2671,9 +2671,16 @@ static int kwfile_boundary(struct nameidata *nd, const char **path, int *depth)
+ 	 * inside kwfilefs, fold its relative path back onto sb->s_root.
+ 	 */
+ 	if (nd->path.dentry != nd->path.mnt->mnt_sb->s_root) {
+-		char *joined = kmalloc(PATH_MAX, GFP_KERNEL);
++		char *joined;
+ 		int plen;
+ 
++		/* A proc magic link can jump directly to a disconnected
++		 * kwfile description. Keep its pinned inode for the VFS
++		 * instead of interpreting its label as a stub path.
++		 */
++		if (IS_ROOT(nd->path.dentry))
++			return 0;
++		joined = kmalloc(PATH_MAX, GFP_KERNEL);
+ 		if (!joined)
+ 			return -ENOMEM;
+ 		plen = kwfile_stub_relpath(nd->path.dentry, joined, PATH_MAX);

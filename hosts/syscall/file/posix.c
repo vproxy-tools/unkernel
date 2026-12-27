@@ -992,6 +992,21 @@ static int limit_growth(struct file_job *job, host_file_t fd, uint64_t size)
     return 0;
 }
 
+#ifdef __linux__
+int file_fallocate(struct file_job *job, host_file_t fd)
+{
+    int mode = 0;
+    if (job->flags & UK_FILE_PUNCH_HOLE) {
+        mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+    } else {
+        int rc = limit_growth(job, fd, job->offset + job->input_len);
+        if (rc)
+            return rc;
+    }
+    return fallocate(fd, mode, (off_t)job->offset, (off_t)job->input_len) ? file_error() : 0;
+}
+#endif
+
 int file_truncate(struct file_queue *q, struct file_job *job,
                   host_file_t base, const char *path, uint64_t size)
 {

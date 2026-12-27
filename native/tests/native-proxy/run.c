@@ -29,6 +29,8 @@ static atomic_uint calls, copies, replies, unexpected;
 static atomic_uint creates, reports, continues, readers;
 static _Atomic uint64_t parent_reply, child_task;
 static atomic_int child_exited;
+static _Atomic uint64_t cancelled_read[32];
+static atomic_uint interrupted_reads;
 static int threaded, early;
 
 static void observe_request(int fd, const struct ukn_request *r)
@@ -66,6 +68,9 @@ static void observe_request(int fd, const struct ukn_request *r)
             readers |= 1U << r->slot;
         ++calls;
     }
+    if (fd == session && r->type == UKN_CANCEL_SYSCALL &&
+        r->nr == SYS_read && r->slot < 32 && r->result > 0)
+        cancelled_read[r->slot] = r->result;
     if (fd == session && r->type == UKN_COPIED)
         ++copies;
 }
@@ -87,6 +92,13 @@ static void after_response(int fd, const struct ukn_response *response)
     if (fd == session) {
         if (response->action == UKN_CONTINUE_REPORT)
             ++continues;
+        /* A SIGKILL publishes CANCEL before wait_reply retires the request.
+         * A racing guest can still complete that exact read with EINTR. */
+        if (response->action == UKN_RETURN && response->result == -EINTR &&
+            !response->len && !response->arg && !response->self_signal &&
+            response->slot < 32 && response->id &&
+            atomic_exchange(&cancelled_read[response->slot], 0) == response->id)
+            ++interrupted_reads;
         ++replies;
     }
 }
@@ -345,10 +357,12 @@ static int run_guest(char **argv, int supervisor)
     if (early)
         return !ok || !child_exited || calls != 1 || copies || replies != 2 ||
                creates != 1 || reports != 1 || continues != 1;
+    if (interrupted_reads && (!cancel || !interrupted || interrupted_reads > (threaded ? 2U : 1U)))
+        return 1;
     if (threaded)
-        return !ok || calls != 3 || copies > 2 || replies != 2 + copies;
+        return !ok || calls != 3 || copies > 2 || replies != 2 + copies + interrupted_reads;
     if (stop || cancel)
-        return !ok || calls != 1 || copies > 1 || replies != copies;
+        return !ok || calls != 1 || copies > 1 || replies != copies + interrupted_reads;
     if (missing)
         return !ok || calls || copies || replies;
     if (closed)
