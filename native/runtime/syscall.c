@@ -799,6 +799,34 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
     const struct uk_host_file_target empty = {0};
     char path[2][UK_FILE_MAX_PATH + 1];
     struct uk_file_utimens utimes_snap;
+#ifdef __linux__
+    if (wire.action == UK_FILE_IPC) {
+        if (!uk_host_native_provider(&s->table))
+            return -95;
+        if (wire.op < UK_IPC_SOCKET || wire.op > UK_IPC_WRITER ||
+            wire.len > UK_IPC_MAX_IO + sizeof(struct uk_ipc_address))
+            return -22;
+        if (wire.target->target_kind) {
+            int rc = file_target(vm, p, outer, wire.target, call.args.file.target, path[0], false);
+            if (rc)
+                return rc;
+        }
+        if (wire.len) {
+            uint64_t data = wire.data_gpa;
+            if (!data || !validate_rw_range(arena, data, wire.len) ||
+                overlap(data, wire.len, p, sizeof(wire)) ||
+                overlap(data, wire.len, outer, sizeof(*yield)))
+                return -14;
+            call.output = arena->base + data;
+        }
+        call.op = wire.op;
+        call.args.file.mode = wire.mode;
+        call.args.file.flags = wire.flags;
+        call.args.file.uid = wire.uid;
+        call.args.file.gid = wire.gid;
+        return invoke(s, uk_host_file_ipc, &call, p, outer);
+    }
+#endif
     if (wire.action == UK_FILE_SUBMIT) {
         int io = wire.op == UK_HOST_FILE_OP_READ || wire.op == UK_HOST_FILE_OP_WRITE ||
                  wire.op == UK_HOST_FILE_OP_READDIR;

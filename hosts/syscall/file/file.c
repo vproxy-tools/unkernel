@@ -33,7 +33,7 @@ static int validate_path(const struct uk_file_target *t)
     return 0;
 }
 
-static int validate_target(const struct uk_file_target *t, uint32_t op)
+int file_validate_target(const struct uk_file_target *t, uint32_t op)
 {
     if (t->target_kind == UK_HOST_FILE_TARGET_EXPORT)
         return op == UK_HOST_FILE_OP_OPEN && t->token && !t->dir_token &&
@@ -76,7 +76,7 @@ static int validate(struct host_context *ctx, const uk_syscall_req_t *req, uint3
     if (op != UK_HOST_FILE_OP_RING && op != UK_HOST_FILE_OP_CANCEL) {
         unsigned count = (op == UK_HOST_FILE_OP_RENAME || op == UK_HOST_FILE_OP_LINK) ? 2 : 1;
         for (unsigned i = 0; i < count; ++i) {
-            int rc = validate_target(&req->args.file.target[i], op);
+            int rc = file_validate_target(&req->args.file.target[i], op);
             if (rc)
                 return rc;
             allowed.args.file.target[i] = req->args.file.target[i];

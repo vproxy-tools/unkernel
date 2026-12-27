@@ -82,7 +82,7 @@ struct file_object {
     bool ea_writable;
 #endif
     uint32_t flags;
-    bool directory, enumerable, published, closing;
+    bool fifo, directory, enumerable, published, closing;
     unsigned refs, handles;
     struct file_job close;
     /* Workers serialize directory cursors and append position queries.
@@ -98,6 +98,9 @@ struct file_list {
 };
 
 struct file_queue {
+#ifdef __linux__
+    struct ipc_monitor *ipc;
+#endif
     struct host_context *ctx;
     host_mutex_t lock;
     host_cond_t changed;
@@ -120,6 +123,12 @@ struct file_queue {
     uint32_t gate, gated;
 };
 
+int file_validate_target(const struct uk_file_target *t, uint32_t op);
+#ifdef __linux__
+void file_ipc_stop(struct file_queue *q);
+void file_ipc_destroy(struct file_queue *q);
+void file_ipc_mode(struct file_export *exp, int base, const char *leaf, uk_syscall_req_t *req);
+#endif
 int file_open_root(const char *path, host_file_t *out);
 int file_getcwd(host_file_t fd, char *path);
 int file_verify_directory(struct file_queue *q, host_file_t root, const char *path, host_file_t dir);

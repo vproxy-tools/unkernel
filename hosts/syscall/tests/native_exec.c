@@ -77,7 +77,7 @@ int main(void)
     file.export_count = 3;
     uk_syscall_env_t env = {.struct_size = sizeof(env), .groups = UK_SYSCALL_FILE,
         .exports = exports, .export_count = 3, .raise_irq = irq};
-    exports[0].read_only = 4;
+    exports[0].read_only = ~UK_FILE_EXPORT_MASK;
     CHECK(table.attach(&env, &ctx) == -EINVAL);
     exports[0].read_only = 0;
     void *other;

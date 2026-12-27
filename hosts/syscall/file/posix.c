@@ -439,6 +439,39 @@ int file_access(struct file_queue *q, host_file_t base, const char *path,
     return faccessat(dir, path, (int)mode, at) ? file_error() : 0;
 }
 
+static bool ipc_entry(mode_t mode)
+{
+#ifdef __linux__
+    return S_ISSOCK(mode) || S_ISFIFO(mode);
+#else
+    (void)mode;
+    return false;
+#endif
+}
+
+#ifdef __linux__
+void file_ipc_mode(struct file_export *exp, int base, const char *leaf, uk_syscall_req_t *req)
+{
+    int fd = openat(base, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    struct stat st;
+    if (!fstat(fd, &st) && ipc_entry(st.st_mode)) {
+        mode_t mode = req->args.file.mode & 0777;
+        if (exp->rootless_map) {
+            /* user.* xattrs are unavailable on special files. */
+            rootless_mem_put(exp, st.st_dev, st.st_ino, &(struct rootless_cred){
+                .magic = ROOTLESS_CRED_MAGIC, .uid = req->args.file.uid,
+                .gid = req->args.file.gid, .mode = mode
+            });
+            mode = rootless_safe_host_mode(mode, false);
+        }
+        rootless_chmod_fd(fd, mode);
+    }
+    close(fd);
+}
+#endif
+
 int file_open(struct file_queue *q, host_file_t base, struct file_job *job, struct file_object *o)
 {
     (void)q;
@@ -479,7 +512,9 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
             creating_new = true;
         } else if (S_ISLNK(st.st_mode)) {
             return -40;
-        } else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+        } else if (ipc_entry(st.st_mode) && S_ISSOCK(st.st_mode)) {
+            return -EOPNOTSUPP;
+        } else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !ipc_entry(st.st_mode)) {
             return -95;
         }
     }
@@ -495,7 +530,8 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
     int rc = 0;
     if (fstat(fd, &st))
         rc = file_error();
-    else if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))
+    else if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) &&
+             !(ipc_entry(st.st_mode) && S_ISFIFO(st.st_mode)))
         rc = -95;
     else if (chdir && faccessat(fd, ".", X_OK, AT_EACCESS))
         rc = file_error();
@@ -515,6 +551,7 @@ int file_open(struct file_queue *q, host_file_t base, struct file_job *job, stru
             (void)rootless_save_cred(job->root, fd, &st, &cred);
         }
     }
+    o->fifo = S_ISFIFO(st.st_mode);
     o->directory = S_ISDIR(st.st_mode);
     o->fd = fd;
     return 0;
@@ -598,7 +635,7 @@ static int setattr_unreadable(int dir, struct file_job *job, bool nofollow)
     int at = AT_SYMLINK_NOFOLLOW;
     if (fstatat(dir, job->path, &st, at))
         return file_error();
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !ipc_entry(st.st_mode))
         return -95;
     if (!nofollow && S_ISLNK(st.st_mode))
         return -40;
@@ -639,7 +676,7 @@ int file_setattr(struct file_queue *q, host_file_t base, struct file_job *job)
             rc = file_error();
         else if (S_ISLNK(st.st_mode) && !nofollow)
             rc = -40;
-        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+        else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !ipc_entry(st.st_mode))
             rc = -95;
 #ifdef __linux__
         else if (S_ISLNK(st.st_mode) && job->op == UK_HOST_FILE_OP_CHMOD)
@@ -698,7 +735,7 @@ static int entry_type(int dir, const char *name, mode_t *mode)
     struct stat st;
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW))
         return file_error();
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !ipc_entry(st.st_mode))
         return -95;
     *mode = st.st_mode;
     return 0;
@@ -711,7 +748,7 @@ int file_unlink(struct file_queue *q, host_file_t base, struct file_job *job)
     struct stat st;
     if (fstatat(dir, job->path, &st, AT_SYMLINK_NOFOLLOW))
         return file_error();
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !ipc_entry(st.st_mode))
         return -95;
     bool directory = (job->flags & UK_FILE_DIRECTORY) != 0;
     if (directory && !S_ISDIR(st.st_mode))
@@ -1055,7 +1092,7 @@ int file_stat(struct file_queue *q, struct file_export *exp, host_file_t base,
     struct stat st;
     if (path ? fstatat(dir, path, &st, at) : fstat(base, &st))
         return file_error();
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !ipc_entry(st.st_mode))
         return -95;
     if (S_ISLNK(st.st_mode) && !(flags & UK_FILE_NOFOLLOW))
         return -40;

@@ -2707,7 +2707,7 @@ static bool cancellable(u32 type, unsigned int nr)
 {
 	if (message_call(nr))
 		return type == UKN_SYSCALL || type == UKN_HOST_RESULT;
-	if (is_accept_call(nr))
+	if (is_accept_call(nr) || is_open_call(nr))
 		return type == UKN_HOST_RESULT;
 	return type == UKN_COPIED ||
 	       (type == UKN_SYSCALL && (nr == __NR_connect || nr == __NR_getcwd ||

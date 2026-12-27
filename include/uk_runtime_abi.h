@@ -48,7 +48,22 @@ UK_STATIC_ASSERT(sizeof(struct uk_host_socket_req) == 152, "socket request ABI")
 UK_STATIC_ASSERT(offsetof(struct uk_host_socket_req, result) == 88, "socket output offset");
 
 enum uk_host_file_action {
-    UK_FILE_SUBMIT = 1, UK_FILE_RING, UK_FILE_CANCEL
+    UK_FILE_SUBMIT = 1, UK_FILE_RING, UK_FILE_CANCEL, UK_FILE_IPC
+};
+
+/* Private Linux file-provider operations. request_id is the endpoint token,
+ * target[0] is a resolved export path for addressed calls. Only bytes cross
+ * the VM boundary, never descriptors or credentials. */
+enum uk_ipc_op {
+    UK_IPC_SOCKET = 0x100, UK_IPC_FIFO, UK_IPC_MKFIFO, UK_IPC_CLOSE,
+    UK_IPC_BIND, UK_IPC_CONNECT, UK_IPC_DISCONNECT, UK_IPC_LISTEN, UK_IPC_ACCEPT,
+    UK_IPC_SEND, UK_IPC_RECV, UK_IPC_SHUTDOWN, UK_IPC_POLL, UK_IPC_DRAIN,
+    UK_IPC_SETOPT, UK_IPC_GETOPT, UK_IPC_INQ, UK_IPC_OUTQ, UK_IPC_PEER, UK_IPC_WRITER
+};
+#define UK_IPC_MAX_IO (256U * 1024U)
+struct uk_ipc_address {
+    uint32_t flags;
+    char path[108];
 };
 
 struct uk_host_file_target {

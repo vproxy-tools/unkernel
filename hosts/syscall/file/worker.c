@@ -322,6 +322,9 @@ void host_file_destroy(struct host_context *ctx)
 #ifndef _WIN32
     pthread_cond_destroy(&q->changed);
 #endif
+#ifdef __linux__
+    file_ipc_destroy(q);
+#endif
     release_exports(q);
     host_mutex_destroy(&q->lock);
     free(q->requests.buckets);
@@ -356,6 +359,9 @@ void host_file_stop(struct host_context *ctx)
         return;
     }
     q->stopping = true;
+#ifdef __linux__
+    file_ipc_stop(q);
+#endif
     q->ring = NULL;
     q->discarded += (int32_t)(q->queued.count + q->deferred);
     for (struct file_job *j = q->queued.head; j; j = j->next) {
@@ -879,7 +885,7 @@ int uk_host_native_mmap_fd(const uk_syscall_table_t *table, void *opaque, uint64
         fd = -ESHUTDOWN;
     } else if (!(o = lookup(q, token))) {
         fd = -EBADF;
-    } else if (o->directory || (require_exec && !o->root->native_exec)) {
+    } else if (o->directory || o->fifo || (require_exec && !o->root->native_exec)) {
         fd = -EACCES;
     } else if (shared_write) {
         /* Do not reopen a path with elevated access. Duplicate the same

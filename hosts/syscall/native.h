@@ -14,5 +14,6 @@ int uk_host_native_export_dir_fd(const uk_syscall_table_t *table, void *ctx, uin
 
 #ifdef __linux__
 /* Private extension for the built-in provider, submitted via its file queue. */
+int64_t uk_host_file_ipc(void *ctx, uk_syscall_req_t *req);
 int64_t uk_host_file_fallocate(void *ctx, uk_syscall_req_t *req);
 #endif

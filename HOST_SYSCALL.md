@@ -119,7 +119,7 @@ ip -n hostnet link del host_syscall0
 
 在 `net/core/rtnetlink.c::rtnl_newlink_create` 成功路径，等注册、`rtnl_configure_link` 和可选的 master 设置全部成功后，再对 `tgt_net` 执行 `WRITE_ONCE`。检查 `ops->kind` 和最终 `dev->name`，只处理新建分支。不要使用 `NETDEV_REGISTER` 通知，`__dev_change_net_namespace` 移动设备时也会发出它。启用请求必须有有效的网络组、创建槽和可工作的完成环。Runtime 在创建 VM 时通过镜像能力位校验该功能。
 
-`net/socket.c::__sys_socket_create` 取一次 `current->nsproxy->net_ns`，传给 `kwsock_selected` 和实际创建函数。用 `READ_ONCE` 读取标志，`kwsock_create` 按传入的 netns 初始化 socket。仅接管用户创建的 IPv4/IPv6 TCP、UDP。网络组统一管理 VM 内的句柄、完成环和 IRQ 15。已选 host 后的错误直接返回，不尝试 guest TCP/IP。未启用 IPv6 时返回 `EAFNOSUPPORT`。`AF_UNIX`、`AF_VSOCK`、`AF_NETLINK`、原始套接字、`socketpair` 和内核自用 socket 保持原路径。
+`net/socket.c::__sys_socket_create` 取一次 `current->nsproxy->net_ns`，传给 `kwsock_selected` 和实际创建函数。用 `READ_ONCE` 读取标志，`kwsock_create` 按传入的 netns 初始化 socket。仅接管用户创建的 IPv4/IPv6 TCP、UDP。网络组统一管理 VM 内的句柄、完成环和 IRQ 15。已选 host 后的错误直接返回，不尝试 guest TCP/IP。未启用 IPv6 时返回 `EAFNOSUPPORT`。路径型 `AF_UNIX` 由文件挂载决定后端，独立于 IP 网络设置。`AF_VSOCK`、`AF_NETLINK`、原始套接字、`socketpair` 和内核自用 socket 保持原路径。
 
 ### 网络验收
 
@@ -657,7 +657,8 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 - **共享偏移。** 普通文件以 Linux 共享的 `f_pos` 为准，host 按显式偏移处理，`SEEK_END` 查真实大小。一个目录打开对象只有一个枚举游标，dup 共享，重新打开有独立游标。区分读取到批次与成功交付到用户空间，测试极小缓冲、失败重试以及 `rewinddir/seekdir`。
 - **追加和定位写。** 恢复 `f_flags` 后重新计算 `f_iocb_flags`。沿用 `fs/fcntl.c::setfl` 更新共享标志，每次写入从 `kiocb.ki_flags` 取得最终 `IOCB_APPEND`，包含 `F_SETFL`、`RWF_APPEND` 和 `RWF_NOAPPEND` 的影响。按 [Linux 的 pwrite 行为](https://man7.org/linux/man-pages/man2/pwrite.2.html)，启用追加时定位写也追加，但不改变共享偏移。在 `fs/read_write.c` 仍能区分普通写与定位写时保留是否更新共享位置的语义，覆盖 `pwritev2` 偏移为 `-1` 的情况。不能比较 `ki_pos` 和 `f_pos` 的数值来猜测调用类型。不能依赖匿名 inode 的大小或用查大小再写模拟追加。
 - **POSIX host。** 在工作线程按打开对象串行设置所需的 host `O_APPEND` 状态。追加用一次 `write` 或 `writev`，需推进共享偏移时在同一临界区用 `lseek(SEEK_CUR)` 取该打开对象的写后位置。非追加先确保清除 host 追加标志再用 `pwrite`，避免不同平台自行解释。Windows 获取写后位置的方法见下文。
-- 普通文件在同一挂载内按设备号和 inode 共享 Guest 文件锁，支持 `sendfile` 和双向 `splice`。设备、FIFO 和 `/proc/self/fd` 重开仍未接入。未支持的操作不能作用于 guest 同名文件。
+- 普通文件在同一挂载内按设备号和 inode 共享 Guest 文件锁，支持 `sendfile` 和双向 `splice`。设备和 `/proc/self/fd` 重开仍未接入。未支持的操作不能作用于 guest 同名文件。
+- Linux 内置文件后端支持 FIFO 和路径型 UNIX 套接字。Guest 保留原文件和等待队列，成功绑定、连接或首次带地址发送时选定后端。抽象地址和套接字对在 Guest 内处理。导出套接字不传递描述符或对端凭证。
 
 #### 创建符号链接
 
