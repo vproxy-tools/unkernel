@@ -260,7 +260,7 @@ function buildNode() {
 	run(cmake, ["--build", buildDir, "--config", config]);
 }
 
-function linuxBuild(step) {
+function linuxBuild(step, hybrid = process.env.KW_NATIVE_HYBRID === "1") {
 	if (isMac) {
 		run(linuxArm, [step]);
 		return;
@@ -281,12 +281,13 @@ function linuxBuild(step) {
 		const envParts = [];
 		if (process.env.KSRC) envParts.push(`KSRC=${shPath(process.env.KSRC)}`);
 		if (process.env.KW_BUILD) envParts.push(`KW_BUILD=${shPath(process.env.KW_BUILD)}`);
+		if (hybrid) envParts.push("KW_NATIVE_HYBRID=1");
 		const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
 		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}${script}`;
 		console.log(`Running in WSL2 (${wslDistro}): ${cmd}`);
 		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd]);
 	} else {
-		run("bash", ["-c", script]);
+		run("bash", ["-c", hybrid ? `KW_NATIVE_HYBRID=1 ${script}` : script]);
 	}
 }
 
@@ -315,7 +316,8 @@ function runCTests() {
 	run(path.join(host, "uk_m0_test" + exe), [path.join(out, "m0_test.elf")]);
 	// Refuse an incompatible boot block before entering any kernel code.
 	const bad = path.join(out, "wrong-abi.elf");
-	const image = readFileSync(path.join(out, "vmlinux.elf"));
+	const prefix = process.arch === "x64" ? "vmlinux-hybrid" : "vmlinux";
+	const image = readFileSync(path.join(out, prefix + ".elf"));
 	const note = image.indexOf(Buffer.from("UNKERNEL\0"));
 	if (note < 0) throw new Error("missing image note");
 	image.writeUInt32LE(0, note + 12);
@@ -331,12 +333,12 @@ function runCTests() {
 		unlinkSync(bad);
 	}
 	for (const smp of [false, true]) {
-		const kernel = path.join(out, smp ? "vmlinux-smp.elf" : "vmlinux.elf");
+		const kernel = path.join(out, prefix + (smp ? "-smp.elf" : ".elf"));
 		for (const mode of ["abi", "shell"]) {
 			run(path.join(host, "uk_m1_test" + exe), [kernel, path.join(out, "base.cpio"), mode, ...(smp ? ["--smp"] : [])]);
 		}
 	}
-	run(path.join(host, "uk_irq_test" + exe), ["syscall.elf", "vmlinux.elf", "vmlinux-smp.elf", "base.cpio"].map(name => path.join(out, name)));
+	run(path.join(host, "uk_irq_test" + exe), ["syscall.elf", prefix + ".elf", prefix + "-smp.elf", "base.cpio"].map(name => path.join(out, name)));
 }
 
 // The TAP container publishes its QUIC test ports on macOS loopback.
@@ -404,6 +406,10 @@ switch (cmd) {
 		buildNode();
 		linuxBuild("kernel");
 		linuxBuild("kernel-smp");
+		if (process.arch === "x64" && !isMac && process.env.KW_NATIVE_HYBRID !== "1") {
+			linuxBuild("kernel", true);
+			linuxBuild("kernel-smp", true);
+		}
 		break;
 	case "test":
 		runTests();

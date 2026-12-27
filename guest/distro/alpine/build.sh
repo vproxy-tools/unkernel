@@ -82,9 +82,10 @@ apk_kernel="$base_bundle"
 apk_boot=()
 if [ -n "${KW_ALPINE_NATIVE:-}" ]; then
 	apk_kernel="$KW_ALPINE_NATIVE/vmlinux.elf"
+	if [ "$(uname -m)" = x86_64 ]; then apk_kernel="$KW_ALPINE_NATIVE/vmlinux-hybrid.elf"; fi
 	apk_boot=(--initrd "$KW_ALPINE_NATIVE/base.cpio")
 	test -s "$apk_kernel" && test -s "$KW_ALPINE_NATIVE/base.cpio" && command -v node >/dev/null ||
-		{ echo "alpine: native package install requires Node, vmlinux.elf and base.cpio" >&2; exit 1; }
+		{ echo "alpine: native package install requires Node, $apk_kernel and base.cpio" >&2; exit 1; }
 fi
 if [ ! -f "$apk_kernel" ] || ! command -v node >/dev/null; then
 	echo "alpine: WARNING: no $base_bundle (kernel/build.sh base) or no node: no doas, no sudo," \

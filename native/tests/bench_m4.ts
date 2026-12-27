@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
+	nodeNativeRuntime,
 	createKernel,
 	createImageFromKwsparse,
 	directBackend,
@@ -25,7 +26,7 @@ import {
 } from "../../js/node.ts";
 
 const rootDir = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const nativeKernel = path.join(rootDir, "native", "build", "vmlinux.elf");
+const nativeKernel = nodeNativeRuntime().defaultKernelPath();
 const nativeInitrd = path.join(rootDir, "native", "build", "base.cpio");
 const wasmKernel = path.join(rootDir, "vendor", "build", "bundle", "unkernel.wasm");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");

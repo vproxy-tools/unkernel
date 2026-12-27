@@ -355,6 +355,18 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         goto cleanup;
     }
     uint32_t req_cpus = cfg->nr_cpus ? cfg->nr_cpus : 1U;
+    /* A host ISA does not determine the guest ABI. The x86-64 emulator
+     * build uses the same arm64 UAPI as an arm64 host. */
+    if ((img_info.flags & UK_IMG_FLAG_NATIVE) &&
+        !!(img_info.flags & UK_IMG_FLAG_USER_ABI_X64) !=
+            (UK_IMAGE_ARCH == UK_ARCH_X86_64 && (img_info.flags & UK_IMG_FLAG_NO_EMU))) {
+        uk_set_err(err, err_cap, "native syscall ABI mismatch for " UK_ARCH_NAME);
+        goto cleanup;
+    }
+    if ((img_info.flags & UK_IMG_FLAG_NO_EMU) && !(cfg->flags & UK_CFG_FLAG_NATIVE_ONLY)) {
+        uk_set_err(err, err_cap, "kernel has no emulator, use Native-Only or rebuild with KW_NATIVE_HYBRID=1");
+        goto cleanup;
+    }
     if (req_cpus > 1U && (img_info.flags & UK_IMG_FLAG_SMP) == 0) {
         uk_set_err(err, err_cap, "kernel image was not built with CONFIG_SMP (nr_cpus=%u)", req_cpus);
         goto cleanup;

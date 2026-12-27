@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 14U
+#define UKN_VERSION 15U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -247,12 +247,14 @@ struct ukn_wait {
     __u32 timed, pad;
 };
 
-/* x86-64 packs epoll_event to 12 bytes. On the wire, use a 16-byte
- * record with explicit padding, preserving all bits of user data. */
+/* Native tasks and their host always use the same epoll_event ABI. */
 struct ukn_epoll_event {
-    __u32 events, pad;
+    __u32 events;
+#ifndef __x86_64__
+    __u32 pad;
+#endif
     __u64 data;
-};
+} __attribute__((packed));
 
 #define UKN_POLL_MAX   (UKN_DATA_SIZE / 8U)
 #define UKN_SELECT_MAX 65536U

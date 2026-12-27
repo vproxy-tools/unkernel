@@ -98,8 +98,8 @@ const DefaultCmdline = "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifb
 type Config struct {
 	// DLLPath optionally overrides the path to libunkernel.dll / libunkernel.so.
 	DLLPath string
-	// KernelPath is the path to external vmlinux.elf / vmlinux-smp.elf.
-	// If empty, Start locates native/build/vmlinux[-smp].elf automatically.
+	// KernelPath overrides automatic selection by CPU count and execution mode.
+	// If empty, Start locates native/build/vmlinux[-hybrid][-smp].elf automatically.
 	KernelPath string
 	// InitrdPath is the path to base.cpio (mutually exclusive with InitrdBytes).
 	InitrdPath string
@@ -131,7 +131,7 @@ type Config struct {
 	Cmdline string
 	// MemoryMiB sets guest RAM size in MiB (default 256, max 65536).
 	MemoryMiB uint64
-	// CPUs sets guest vCPU count (default 1; > 1 selects vmlinux-smp.elf when KernelPath is empty).
+	// CPUs sets guest vCPU count (default 1; > 1 selects an SMP image).
 	CPUs uint32
 	// ForceHighArena requires the guest RAM arena to be mapped above 4 GiB.
 	ForceHighArena bool

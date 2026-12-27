@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
+	nodeNativeRuntime,
 	createKernel,
 	createImageFromKwsparse,
 	directBackend,
@@ -31,8 +32,8 @@ setFlagsFromString("--expose_gc");
 const forceGc = runInNewContext("gc") as () => void;
 
 const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
-const upKernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
-const smpKernelPath = path.join(rootDir, "native", "build", "vmlinux-smp.elf");
+const upKernelPath = nodeNativeRuntime().defaultKernelPath();
+const smpKernelPath = nodeNativeRuntime().defaultKernelPath(true);
 const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");
 const dataTemplatePath = path.join(rootDir, "vendor", "build", "disk", "kwdata.kwsparse.gz");
@@ -111,7 +112,7 @@ test("M5: .note.unkernel rejects UP kernel with cpus > 1; CLI --native --cpus 2 
 		/CONFIG_SMP/i,
 	);
 
-	// CLI --native --cpus 2 and --cpus 4 (auto-selects vmlinux-smp.elf)
+	// CLI --native --cpus 2 and --cpus 4 (auto-selects the SMP kernel)
 	for (const cpus of [2, 4]) {
 		const res = await runCli([
 			"--native",

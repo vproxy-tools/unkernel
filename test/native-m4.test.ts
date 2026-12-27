@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
+	nodeNativeRuntime,
 	createKernel,
 	createImageFromKwsparse,
 	directBackend,
@@ -28,7 +29,7 @@ setFlagsFromString("--expose_gc");
 const forceGc = runInNewContext("gc") as () => void;
 
 const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
-const kernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
+const kernelPath = nodeNativeRuntime().defaultKernelPath();
 const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");
 const dataTemplatePath = path.join(rootDir, "vendor", "build", "disk", "kwdata.kwsparse.gz");

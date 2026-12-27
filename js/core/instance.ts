@@ -84,7 +84,7 @@ export interface CreateKernelOptions {
 	restore?: KernelSnapshot;
 	/**
 	 * Run on the native C/libunkernel backend (Node.js only, no WebAssembly or JSPI).
-	 * `kernel` may be omitted (uses the checkout's native/build/vmlinux.elf) or set to a vmlinux.elf path.
+	 * `kernel` may be omitted (uses the checkout's emulation-capable kernel) or set to a vmlinux.elf path.
 	 */
 	native?: boolean;
 	/** Native mode test flag: force guest RAM arena above 4 GiB. */

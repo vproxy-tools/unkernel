@@ -4,8 +4,7 @@ Go Native Host SDK and standalone CLI (`unkernel.exe` / `unkernel`) for Windows
 x86_64, Linux x86_64 and AArch64, and macOS AArch64. On Windows it loads `libunkernel.dll` via zero-`cgo`
 Win32 `syscall.LazyDLL`; on Linux and macOS it loads `libunkernel.so` or `libunkernel.dylib` via
 `dlopen`/`dlsym` (`cgo` trampoline for SMP-safe cross-thread callbacks). It
-boots the external native Linux 7.3 kernel (`vmlinux.elf` / `vmlinux-smp.elf` +
-`base.cpio`) with a pure-Go device stack and no Node.js, V8, or libuv
+boots the external native Linux 7.3 kernel (plus `base.cpio` for Hybrid) with a pure-Go device stack and no Node.js, V8, or libuv
 dependency:
 
 - **Runtime & FFI** (`internal/abi/`, `internal/runtime/`): static process-level
@@ -58,8 +57,9 @@ Architecture and milestone details are in [NATIVE_PLAN.md](../../NATIVE_PLAN.md)
 - **Native runtime & kernel artifacts** (see [native/README.md](../../native/README.md)
   for host prerequisites and the OrbStack build):
   - `native/build/win64/Release/libunkernel.dll` (Windows) or `native/build/unix/Release/libunkernel.{so,dylib}` (Linux, macOS)
-  - `native/build/vmlinux.elf` (UP) and `native/build/vmlinux-smp.elf` (SMP,
-    auto-selected when `--cpus > 1`)
+  - `native/build/vmlinux[-smp].elf` for Native-Only and both modes on arm64.
+    x86-64 Hybrid uses `native/build/vmlinux-hybrid[-smp].elf`. More than
+    one CPU selects the SMP image.
   - `native/build/base.cpio`
 - **Optional guest images** (same paths as the WASM/Node builds):
   - `vendor/build/distro/alpine.erofs` (default `--distro alpine`) or
@@ -81,8 +81,9 @@ From the repository root:
 
 ```sh
 pnpm build:native:dll             # native/build/{win64,unix}/Release/libunkernel.{dll,so,dylib}
-pnpm build:native:kernel          # native/build/vmlinux.elf + base.cpio (via WSL2/Linux)
-node native/build.mjs kernel-smp  # native/build/vmlinux-smp.elf (needed for --cpus > 1)
+export KW_NATIVE_HYBRID=1         # x86-64 defaults to Native-Only without kwemu
+pnpm build:native:kernel          # UP Hybrid kernel + base.cpio (via WSL2/Linux)
+node native/build.mjs kernel-smp  # SMP Hybrid kernel (needed for --cpus > 1)
 pnpm build:native:go              # native/build/unkernel.exe (Windows) or native/build/unkernel (Linux, macOS)
 ```
 
@@ -101,9 +102,9 @@ If you only want to build the shared library, kernels, and Go binary directly:
 cmake -S native -B native/build/win64 -A x64
 cmake --build native/build/win64 --config Release
 
-# 2. Build native/build/vmlinux.elf, vmlinux-smp.elf, and base.cpio (inside WSL2)
-#    kernel/build.sh native
-#    kernel/build.sh native-smp
+# 2. Build the Hybrid UP/SMP kernels and base.cpio (inside WSL2)
+#    KW_NATIVE_HYBRID=1 kernel/build.sh native
+#    KW_NATIVE_HYBRID=1 kernel/build.sh native-smp
 
 # 3. Build the Go CLI (pure Go, zero cgo)
 Push-Location hosts/go
@@ -126,7 +127,8 @@ in OrbStack to include the live WebTransport bridge.
 cmake -S native -B native/build/unix -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build/unix
 
-# 2. Build native/build/vmlinux.elf, vmlinux-smp.elf, and base.cpio
+# 2. Build the Hybrid UP/SMP kernels and base.cpio
+export KW_NATIVE_HYBRID=1
 kernel/build.sh native
 kernel/build.sh native-smp
 
@@ -143,7 +145,7 @@ order:
    `UNKERNEL_SO` (Unix) / `UNKERNEL_DLL` env var, then `<exe-dir>/libunkernel.{dll,so,dylib}`,
    then walking parent directories for `native/build/win64/Release/libunkernel.dll`
    (Windows) or `native/build/unix/Release/libunkernel.{so,dylib}` (Linux, macOS).
-2. **`vmlinux.elf` / `vmlinux-smp.elf` & `base.cpio`**: `--kernel` /
+2. **Kernel image and `base.cpio`**: `--kernel` /
    `--initrd`, then walking parent directories for `native/build/<name>`, then
    `<exe-dir>/<name>`.
 3. **Distro & data template**: walking parent directories for
@@ -151,7 +153,7 @@ order:
    `vendor/build/disk/kwdata.kwsparse.gz`, then `<exe-dir>/<basename>`.
 
 To run `unkernel.exe` / `unkernel` outside the repository, place the CLI binary,
-`libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib`, `vmlinux.elf` (and/or `vmlinux-smp.elf`),
+`libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib`, the corresponding UP or SMP kernel image,
 `base.cpio`, and optionally `alpine.erofs` in the same directory (or pass
 `--dll`, `--kernel`, `--initrd`, `--distro`).
 
@@ -233,7 +235,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--dll` | auto | Path to `libunkernel.dll` / `libunkernel.so` / `libunkernel.dylib` |
-| `--kernel` | auto | Path to `vmlinux.elf` or `vmlinux-smp.elf` |
+| `--kernel` | auto | Override automatic kernel selection |
 | `--initrd` | auto | Path to `base.cpio` |
 | `--distro` | `alpine` | Distro root image: `alpine`, `debian`, `none`, or a file path |
 | `--data` | `""` | Persistent read-write ext4 data disk image (created if missing) |
@@ -242,7 +244,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--syscall-netns=NAME` | — | Publish host TCP/UDP under `/run/netns/NAME` |
 | `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:MODE]` via kwfilefs (repeatable). Use `rw` (default), `ro` or `r` for emulation. On Linux with the native proxy, `rx` (read-only) and `x` or `rwx` (writable) enable native execution from trusted exports. |
 | `--mount` | — | Mount host directory via 9P: `HOST_DIR:/guest/path[:ro]` (repeatable) |
-| `--cpus` | `1` | Guest vCPU count (`> 1` auto-selects `vmlinux-smp.elf`) |
+| `--cpus` | `1` | Guest vCPU count (`> 1` auto-selects the SMP image for the chosen mode) |
 | `--memory` | `512` | Guest RAM in MiB (max `4096`) |
 | `--cmdline` | `DefaultCmdline` | Override Linux kernel command line |
 | `--user` | `""` | Guest user for PTY / `--exec` sessions |

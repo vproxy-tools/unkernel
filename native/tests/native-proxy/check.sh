@@ -6,7 +6,11 @@
 set -euo pipefail
 out=$(cd "$(dirname "$0")/../../build/native-proxy" && pwd)
 test -r /proc/unkernel
-if (( ! $# )); then set -- "$out/../vmlinux.elf" "$out/../vmlinux-smp.elf"; fi
+if (( ! $# )); then
+    base=$out/../vmlinux
+    if [[ $(uname -m) == x86_64 ]]; then base+=-hybrid; fi
+    set -- "$base.elf" "$base-smp.elf"
+fi
 
 check() {
     local kernel=$1 mode=$2 app="$out/app"

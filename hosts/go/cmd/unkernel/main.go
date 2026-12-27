@@ -140,7 +140,7 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("unkernel", flag.ContinueOnError)
 	var (
 		dllPath               = fs.String("dll", "", "path to libunkernel.dll / libunkernel.so / libunkernel.dylib")
-		kernelPath            = fs.String("kernel", "", "path to vmlinux.elf / vmlinux-smp.elf")
+		kernelPath            = fs.String("kernel", "", "kernel image path (default selected by execution mode and CPUs)")
 		initrdPath            = fs.String("initrd", "", "path to base.cpio")
 		distro                = fs.String("distro", "alpine", "distro root image: alpine, debian, none, or FILE")
 		dataDisk              = fs.String("data", "", "persistent ext4 data disk image path")

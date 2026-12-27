@@ -17,6 +17,18 @@ import (
 	"unkernel-host/internal/abi"
 )
 
+// KernelName selects the guest user ABI independently of the host ELF machine.
+func KernelName(cpus int, nativeOnly bool) string {
+	name := "vmlinux"
+	if runtime.GOARCH == "amd64" && !nativeOnly {
+		name += "-hybrid"
+	}
+	if cpus > 1 {
+		name += "-smp"
+	}
+	return name + ".elf"
+}
+
 // ErrReentrantClose is returned if Close is called synchronously from inside
 // a host callback running on CPU 0's Central Stack.
 var ErrReentrantClose = errors.New("unkernel: cannot call Close synchronously inside a VM callback")

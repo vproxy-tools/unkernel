@@ -15,12 +15,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createKernel, directBackend, MemoryFs, NetStack, nodeFs, WebTransportNetDevice } from "../js/node.ts";
+import { nodeNativeRuntime, createKernel, directBackend, MemoryFs, NetStack, nodeFs, WebTransportNetDevice } from "../js/node.ts";
 
 const execFileP = promisify(execFile);
 const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const cliPath = path.join(rootDir, "js", "cli.ts");
-const kernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
+const kernelPath = nodeNativeRuntime().defaultKernelPath();
 const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 const alpinePath = path.join(rootDir, "vendor", "build", "distro", "alpine.erofs");
 const debianPath = path.join(rootDir, "vendor", "build", "distro", "debian.erofs");

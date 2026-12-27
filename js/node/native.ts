@@ -132,12 +132,11 @@ export function nodeNativeRuntime(): NativeRuntime {
 			return createNativeVmHandle(loadNativeAddon(), opts);
 		},
 		defaultKernelPath(smp = false): string {
-			if (smp) {
-				if (process.env.UNKERNEL_NATIVE_SMP_KERNEL) return path.resolve(process.env.UNKERNEL_NATIVE_SMP_KERNEL);
-				return path.join(root, "native", "build", "vmlinux-smp.elf");
-			}
-			if (process.env.UNKERNEL_NATIVE_KERNEL) return path.resolve(process.env.UNKERNEL_NATIVE_KERNEL);
-			return path.join(root, "native", "build", "vmlinux.elf");
+			const override = smp ? process.env.UNKERNEL_NATIVE_SMP_KERNEL : process.env.UNKERNEL_NATIVE_KERNEL;
+			if (override) return path.resolve(override);
+			// Node boots AArch64 user space, including on an x86-64 host.
+			const base = process.arch === "x64" ? "vmlinux-hybrid" : "vmlinux";
+			return path.join(root, "native", "build", base + (smp ? "-smp.elf" : ".elf"));
 		},
 		defaultInitrdPath(): string {
 			if (process.env.UNKERNEL_NATIVE_INITRD) return path.resolve(process.env.UNKERNEL_NATIVE_INITRD);

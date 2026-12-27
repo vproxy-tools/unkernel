@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const out = path.join(root, "native/build");
+const prefix = process.arch === "x64" ? "vmlinux-hybrid" : "vmlinux";
+const up = prefix + ".elf", smp = prefix + "-smp.elf";
 const win = process.platform === "win32";
 const config = process.env.CONFIG || "Release";
 const bin = path.join(out, win ? "win64" : "unix", config);
@@ -87,17 +89,17 @@ if (win) {
 	run(afd, ["--split-udp"]);
 	run(process.env.PYTHON || "python", ["-B", "hosts/syscall/tests/udp.py", host,
 		"--udp-unreachable", afd, path.join(bin, "uk_socket_test.exe"),
-		...["vmlinux.elf", "vmlinux-smp.elf", "base.cpio"].map(name => path.join(out, name))]);
+		...[up, smp, "base.cpio"].map(name => path.join(out, name))]);
 }
-tool("uk_stop_test", ...["syscall.elf", "vmlinux.elf", "vmlinux-smp.elf", "base.cpio"]
+tool("uk_stop_test", ...["syscall.elf", up, smp, "base.cpio"]
 	.map(name => path.join(out, name)));
 tool("uk_socket_test", path.join(out, "syscall.elf"), path.join(images, "vmlinux.elf"));
-tool("uk_file_test", ...["vmlinux.elf", "vmlinux-smp.elf", "base.cpio", "irq-fail.elf"]
+tool("uk_file_test", ...[up, smp, "base.cpio", "irq-fail.elf"]
 	.map(name => path.join(out, name)));
-tool("uk_file_test", path.join(out, "vmlinux.elf"), path.join(out, "vmlinux-smp.elf"), dns,
+tool("uk_file_test", path.join(out, up), path.join(out, smp), dns,
 	path.join(out, "irq-fail.elf"), "loader");
-tool("uk_socket_test", path.join(out, "vmlinux.elf"), path.join(out, "vmlinux-smp.elf"), dns, "--dns");
-tool("uk_socket_test", path.join(out, "vmlinux.elf"), path.join(out, "vmlinux-smp.elf"),
+tool("uk_socket_test", path.join(out, up), path.join(out, smp), dns, "--dns");
+tool("uk_socket_test", path.join(out, up), path.join(out, smp),
 	path.join(out, "base.cpio"), ...(win ? ["--split-udp"] : []));
 tool("uk_socket_test", path.join(out, "irq-fail.elf"), path.join(out, "base.cpio"), "--irq-fail");
 compatibility(original, original, true);

@@ -22,6 +22,7 @@ import type { ExitResult } from "./core/kernel.ts";
 import type { MountsOption } from "./core/mounts.ts";
 import type { ProfileOptions } from "./core/profile.ts";
 import type { JitStats, KwemuStats } from "./core/jit.ts";
+import { nodeNativeRuntime } from "./node/native.ts";
 import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 
 // Node's compile cache (V8's code cache and, from a checkout, the sources
@@ -364,7 +365,7 @@ if (!Number.isInteger(smpCpus) || smpCpus < 1 || smpCpus > 32) {
 	process.exit(1);
 }
 const kernelPath = kernelOpt ?? (nativeMode
-	? path.join(root, smpCpus > 1 ? "native/build/vmlinux-smp.elf" : "native/build/vmlinux.elf")
+	? nodeNativeRuntime().defaultKernelPath(smpCpus > 1)
 	: fileURLToPath(bundledKernelUrl));
 // More CPUs than host threads (--cpus, or a snapshot's count) still boots, but
 // the CPU threads take turns, and a CPU that waits for another (an IPI, a TLB
@@ -396,7 +397,7 @@ if (nativeMode) {
 	} catch (e) {
 		const err = e as NodeJS.ErrnoException;
 		const hint = err.code === "ENOENT" && !kernelOpt
-			? ` (build it with kernel/build.sh ${smpCpus > 1 ? "native-smp" : "native"}, or pass --kernel)`
+			? ` (build it with ${process.arch === "x64" ? "KW_NATIVE_HYBRID=1 " : ""}kernel/build.sh ${smpCpus > 1 ? "native-smp" : "native"}, or pass --kernel)`
 			: "";
 		process.stderr.write(`[host] cannot load the native kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
 		process.exit(1);

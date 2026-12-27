@@ -94,6 +94,8 @@
 #                  set KWEMU=none for the stub)
 #   KWEMU_SMP=path the same for the SMP kernel, built with -Dkwemu-atomics=true
 #                  (default: vendor/build/kwemu-smp/lib/libkwemu.a, rebuilt on every run).
+#   KW_NATIVE_HYBRID=1  link the AArch64 emulator and build base.cpio for
+#                  x86-64 Hybrid guests. AArch64 always includes this support.
 #                  Libraries given here count as built from this checkout with the
 #                  default options (the build id hashes the sources, not the library)
 #   KWEMU_JIT=0    build those libraries without the JIT tier (-Dkwemu-jit=false; the
@@ -359,15 +361,34 @@ build_native() {
 			smp) out="${KW_BUILD:-$cache/build}/native-smp" ;;
 		esac
 	fi
+	# The x86-64 user ABI changes VFS layouts. Keep its object tree
+	# separate from the arm64 ABI used by the emulating kernel.
+	if [[ "$arch" == x86_64 ]]; then
+		if [[ ${KW_NATIVE_HYBRID:-0} == 1 ]]; then
+			out_elf="${out_elf/vmlinux/vmlinux-hybrid}"
+		else
+			out="$out-x64"
+		fi
+	fi
 	prepare_kernel_tree
 	mkdir -p "$out" "$dest"
-	need_zig
-	(cd "$root" && "$zig" build kwemu-native -Dkw-native="$arch" "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
+	local emulator=
+	if [[ "$arch" == aarch64 || ${KW_NATIVE_HYBRID:-0} == 1 ]]; then
+		need_zig
+		(cd "$root" && "$zig" build kwemu-native -Dkw-native="$arch" "${zig_flags[@]}" --cache-dir "$out/zig-cache" -p "$out")
+		emulator="$out/lib/libkwemu.a"
+	fi
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE="$arch"
-		KW_INCLUDE="$root/include" KWEMU="$out/lib/libkwemu.a" -j"$jobs")
+		KW_INCLUDE="$root/include" KWEMU="$emulator" -j"$jobs")
 	"${k[@]}" "${frags[@]}"
 	check_config "$out" "${frags[@]}"
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
+	if [[ $arch == x86_64 && -z "$emulator" ]]; then
+		grep -qx CONFIG_KW_X64_ABI=y "$out/.config"
+	elif grep -qx CONFIG_KW_X64_ABI=y "$out/.config"; then
+		echo "emulation requires the arm64 user ABI" >&2
+		return 1
+	fi
 	if [[ ${KW_PAGE_REPORTING:-1} == 0 ]]; then
 		"$ksrc/scripts/config" --file "$out/.config" --disable PAGE_REPORTING
 		"${k[@]}" olddefconfig
@@ -380,7 +401,7 @@ build_native() {
 		grep -qx CONFIG_SMP=y "$out/.config"
 	fi
 	if [[ ${KW_TEST_IRQ_FAIL:-0} == 1 ]]; then
-		[[ $variant == up && $out_elf == vmlinux.elf ]] || return 1
+		[[ $variant == up && $out_elf != no-report-* ]] || return 1
 		k+=("CFLAGS_kwsock.o=-I$root/include -include $root/native/tests/irq-fail.h")
 		k+=("CFLAGS_kwfile.o=-I$root/include -include $root/native/tests/file-irq.h")
 		out_elf=irq-fail.elf
@@ -389,7 +410,7 @@ build_native() {
 	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
-	if [ "$variant" = up ]; then
+	if [[ "$variant" == up && -n "$emulator" ]]; then
 		KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
 			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"

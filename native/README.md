@@ -2,8 +2,8 @@
 
 The Native backend runs on Windows x86_64, Linux x86_64 and AArch64, and
 Apple Silicon macOS. It loads Linux 7.3 (`arch/wasm` with `CONFIG_KW_NATIVE=y`)
-as a freestanding PIE for the host CPU. The kernel and kwemu run as native
-code. Ordinary guest programs remain unmodified AArch64 Linux binaries.
+as a freestanding PIE for the host CPU. The default x86-64 build runs Native-Only.
+AArch64 and x86-64 Hybrid builds include kwemu for unmodified AArch64 Linux binaries.
 On Linux, [native syscall forwarding](../NATIVE_SYSCALL.md) also supports
 trusted static and dynamically linked ELF programs for the host CPU,
 including glibc and musl programs using pthreads. With the kernel module loaded, the Go
@@ -43,8 +43,9 @@ The proxy routes ordinary files, directories and inherited descriptors through
 the guest VFS, including local files, 9P shares and syscall mounts. Approved
 system libraries use read-only host files, represented in the guest by
 read-only anonymous placeholder files (`anon_inode:[uk-native-runtime]`).
-Private mappings of ordinary guest files fault in pages on demand and survive
-closing the descriptor.
+Private mappings of local guest files fault in pages on demand. Exported
+regular files can also use host-backed private and non-executable shared
+mappings. Both kinds survive closing the descriptor.
 IPv4 and IPv6 TCP and UDP sockets follow the guest thread's network
 namespace, including direct networking through `--syscall-netns`.
 Native applications can wait on guest files, sockets and `eventfd` descriptors
@@ -100,7 +101,7 @@ Design, memory model and milestone verification status are in
 | `hosts/node/` | pure C Node-API v8 + `libuv` addon (`unkernel_node.node`) |
 | `hosts/go/` | Go Native Host SDK and standalone CLI (`unkernel.exe` / `unkernel`); see [hosts/go/README.md](../hosts/go/README.md) |
 | `js/node/native.ts` | Node.js `NativeRuntime` adapter wired into `createKernel({ native: true })` and `js/cli.ts --native` |
-| `kernel/build.sh` (`native`, `native-smp`) | builds `native/build/vmlinux.elf`, `native/build/vmlinux-smp.elf`, and `native/build/base.cpio` on Linux / WSL2 |
+| `kernel/build.sh` (`native`, `native-smp`) | builds the selected UP and SMP images and, for emulation, `native/build/base.cpio` on Linux / WSL2 |
 
 ## Apple Silicon and OrbStack
 
@@ -198,8 +199,8 @@ Run all steps (incremental) or each step on its own:
 | `dll` | `pnpm build:native:dll` (`node native/build.mjs dll`) | Windows / Linux / macOS | `native/build/{win64,unix}/Release/libunkernel.{dll,so,dylib}`, `uk_m0_test`, `uk_m1_test` |
 | `node` | `pnpm build:native:node` (`node native/build.mjs node`) | Windows / Linux / macOS | `hosts/node/build/[unix/]Release/unkernel_node.node` (+ copied `libunkernel.{dll,so,dylib}`) |
 | `go` | `pnpm build:native:go` (`node native/build.mjs go`) | Windows (`CGO_ENABLED=0`) / Linux and macOS (`CGO_ENABLED=1`) | `native/build/unkernel.exe` / `native/build/unkernel` (see [hosts/go/README.md](../hosts/go/README.md)) |
-| `kernel` | `pnpm build:native:kernel` (`node native/build.mjs kernel`) | Linux, WSL2 or Docker | `native/build/vmlinux.elf`, `native/build/base.cpio` |
-| `kernel-smp` | `node native/build.mjs kernel-smp` | Linux, WSL2 or Docker | `native/build/vmlinux-smp.elf` |
+| `kernel` | `pnpm build:native:kernel` (`node native/build.mjs kernel`) | Linux, WSL2 or Docker | UP kernel and, for emulation, `native/build/base.cpio` |
+| `kernel-smp` | `node native/build.mjs kernel-smp` | Linux, WSL2 or Docker | `native/build/vmlinux-smp.elf` or `native/build/vmlinux-hybrid-smp.elf` |
 | `abi` | `pnpm build:native:abi` (`node native/build.mjs abi`) | Windows / Linux / macOS | regenerates `include/uk_device_ids.h`, `native/generated/native_devices.c`, `js/core/native-devices.ts`, `hosts/go/internal/abi/device_abi_gen.go` |
 | `all` | `pnpm build:native` (`node native/build.mjs all`) | Windows + WSL2 / Linux / macOS + Docker | `dll` + `node` + `kernel` + `kernel-smp` |
 | `fixtures` | `node native/build.mjs fixtures` | Linux, WSL2 or Docker | prepares distro images and an empty ext4 template |
@@ -209,14 +210,19 @@ Run all steps (incremental) or each step on its own:
 
 ### Building `vmlinux.elf` / `vmlinux-smp.elf` directly on Linux or WSL2
 
-Because Linux Kbuild and Zig `libkwemu.a` build on Linux, you can also run
-`kernel/build.sh native` (UP + `base.cpio`) and `kernel/build.sh native-smp`
-(SMP) directly inside Linux or your WSL2 shell (make sure `zig` 0.16 is on
-`PATH`, e.g. `source ~/.bashrc`):
+On Linux or WSL2, x86-64 builds omit kwemu by default. For Hybrid, Node or
+Windows, set `KW_NATIVE_HYBRID=1` for both UP
+and SMP. The Hybrid images use the arm64 syscall table and UAPI layouts.
+They are named `vmlinux-hybrid.elf` and `vmlinux-hybrid-smp.elf` on x86-64.
+The default x86-64 images use the x86-64 table and layouts and require
+Native-Only mode. Hybrid builds require Zig 0.16 and the UP build produces
+`base.cpio`. The full Linux regression suite uses both builds. On x86-64,
+`node native/build.mjs all` builds both by default.
 
 ```sh
 # Inside Linux / WSL2
 cd /path/to/unkernel
+export KW_NATIVE_HYBRID=1
 kernel/build.sh native
 kernel/build.sh native-smp
 
@@ -253,7 +259,7 @@ node native/build.mjs kernel
 
 ```sh
 node js/cli.ts --native                                # Alpine (vendor/build/distro/alpine.erofs)
-node js/cli.ts --native --cpus 4                       # 4-vCPU SMP (vmlinux-smp.elf)
+node js/cli.ts --native --cpus 4                       # 4-vCPU SMP with emulation
 node js/cli.ts --native --distro debian                # Debian (vendor/build/distro/debian.erofs)
 node js/cli.ts --native --distro none                  # base shell only
 node js/cli.ts --native --data data.img --mem 512      # persistent ext4 data disk, 512 MiB RAM

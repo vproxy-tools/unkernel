@@ -19,7 +19,7 @@ setFlagsFromString("--expose_gc");
 const forceGc = runInNewContext("gc") as () => void;
 
 const rootDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
-const kernelPath = path.join(rootDir, "native", "build", "vmlinux.elf");
+const kernelPath = nodeNativeRuntime().defaultKernelPath();
 const initrdPath = path.join(rootDir, "native", "build", "base.cpio");
 
 function collectConsole(vm: Awaited<ReturnType<typeof createKernel>>) {
@@ -118,6 +118,13 @@ test("M2: reject incompatible ELF machines, segment alignment and architecture n
 		const note = Number(image.readBigUInt64LE(ph + 8));
 		if (image.readUInt32LE(note + 8) !== 0x4b570001) continue;
 		assert.equal(image.readUInt32LE(note + 32), arm ? 2 : 1);
+		// Node needs the emulation-capable arm64 UAPI on either host ISA.
+		const flags = image.readUInt32LE(note + 36);
+		assert.equal(flags & ((1 << 13) | (1 << 14)), 0);
+		image.writeUInt32LE(flags | (1 << 13), note + 36);
+		writeFileSync(file, image);
+		assert.throws(create, /native syscall ABI mismatch/);
+		image.writeUInt32LE(flags, note + 36);
 		image.writeUInt32LE(arm ? 1 : 2, note + 32);
 		writeFileSync(file, image);
 		assert.throws(create, /image arch mismatch/);
@@ -205,7 +212,9 @@ test("M2: an unregistered Node VM uses the guest network", () => {
 		assert.ok(args >= vm.rwStart);
 		const boot = args + 4096 + Math.ceil(statSync(initrdPath).size / 4096) * 4096;
 		assert.equal(memory.readUInt32LE(boot), UK_RUNTIME_ABI_VERSION);
-		assert.equal(memory.readUInt32LE(boot + 4), 80);
+		assert.equal(memory.readUInt32LE(boot + 4), 96);
+		assert.equal(memory.readBigUInt64LE(boot + 80), 0n); // no Native-Only boot spec
+		assert.equal(memory.readBigUInt64LE(boot + 88), 0n);
 		assert.equal(memory.readBigUInt64LE(boot + 48), BigInt(args));
 		assert.equal(memory.readUInt32LE(boot + 12) & 6, 0);
 		const deadline = Date.now() + 30000;

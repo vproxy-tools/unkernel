@@ -44,7 +44,7 @@ const nativeSkip = testNative ? "WASM/worker/snapshot-only test" : false;
 const testCpus = Number(process.env.UNKERNEL_TEST_CPUS) || undefined;
 /** The kernel under test: UNKERNEL_TEST_KERNEL (a bundle, e.g. from a build of your own), else the bundled one. */
 const testKernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL)
-	: testNative ? fileURLToPath(new URL((testCpus ?? 1) > 1 ? "../native/build/vmlinux-smp.elf" : "../native/build/vmlinux.elf", import.meta.url)) : undefined;
+	: testNative ? sdk.nodeNativeRuntime().defaultKernelPath((testCpus ?? 1) > 1) : undefined;
 const nativeInitrd = testNative ? fileURLToPath(new URL("../native/build/base.cpio", import.meta.url)) : undefined;
 const kernelFile = testKernel ?? fileURLToPath(bundledKernelUrl);
 /** Kernel messages a restored machine must not show (a WARN, an RCU stall, an idle state out of balance, a hung task). */

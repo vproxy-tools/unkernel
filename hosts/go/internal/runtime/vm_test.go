@@ -30,21 +30,21 @@ func repoRoot(t *testing.T) string {
 	}
 	dir := wd
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "native", "build", "vmlinux.elf")); err == nil {
+		if _, err := os.Stat(filepath.Join(dir, "native", "build", KernelName(1, false))); err == nil {
 			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatalf("could not locate native/build/vmlinux.elf above %s", wd)
+			t.Fatalf("could not locate hybrid kernel above %s", wd)
 		}
 		dir = parent
 	}
 }
 
 type consoleCollector struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	notify  chan struct{}
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
 }
 
 func newConsoleCollector() *consoleCollector {
@@ -101,7 +101,7 @@ func TestG0_UPBootConsolePoweroff(t *testing.T) {
 	con := newConsoleCollector()
 
 	vm, err := Start(context.Background(), Options{
-		KernelPath:     filepath.Join(root, "native", "build", "vmlinux.elf"),
+		KernelPath:     filepath.Join(root, "native", "build", KernelName(1, false)),
 		InitrdPath:     filepath.Join(root, "native", "build", "base.cpio"),
 		Cmdline:        "console=hvc0 rdinit=/init",
 		MemoryBytes:    256 * 1024 * 1024,
@@ -167,7 +167,7 @@ func TestG0_SMP4BootConsolePoweroff(t *testing.T) {
 	con := newConsoleCollector()
 
 	vm, err := Start(context.Background(), Options{
-		KernelPath:     filepath.Join(root, "native", "build", "vmlinux-smp.elf"),
+		KernelPath:     filepath.Join(root, "native", "build", KernelName(2, false)),
 		InitrdPath:     filepath.Join(root, "native", "build", "base.cpio"),
 		Cmdline:        "console=hvc0 rdinit=/init",
 		MemoryBytes:    256 * 1024 * 1024,
@@ -207,8 +207,8 @@ func TestG0_ExitReasons(t *testing.T) {
 	}()
 
 	root := repoRoot(t)
-	upKernel := filepath.Join(root, "native", "build", "vmlinux.elf")
-	smpKernel := filepath.Join(root, "native", "build", "vmlinux-smp.elf")
+	upKernel := filepath.Join(root, "native", "build", KernelName(1, false))
+	smpKernel := filepath.Join(root, "native", "build", KernelName(2, false))
 	initrd := filepath.Join(root, "native", "build", "base.cpio")
 
 	t.Run("reboot", func(t *testing.T) {
@@ -355,7 +355,7 @@ func TestG0_CallbackPanicAndReentrancy(t *testing.T) {
 	}()
 
 	root := repoRoot(t)
-	upKernel := filepath.Join(root, "native", "build", "vmlinux.elf")
+	upKernel := filepath.Join(root, "native", "build", KernelName(1, false))
 	initrd := filepath.Join(root, "native", "build", "base.cpio")
 
 	t.Run("panic_recovered_not_crossing_ffi", func(t *testing.T) {
@@ -443,8 +443,8 @@ func TestG0_Concurrent4VMsAndAggressiveGC(t *testing.T) {
 	}()
 
 	root := repoRoot(t)
-	upKernel := filepath.Join(root, "native", "build", "vmlinux.elf")
-	smpKernel := filepath.Join(root, "native", "build", "vmlinux-smp.elf")
+	upKernel := filepath.Join(root, "native", "build", KernelName(1, false))
+	smpKernel := filepath.Join(root, "native", "build", KernelName(2, false))
 	initrd := filepath.Join(root, "native", "build", "base.cpio")
 
 	gcStop := make(chan struct{})
@@ -517,8 +517,8 @@ func TestG0_Concurrent4VMsAndAggressiveGC(t *testing.T) {
 
 func TestG0_Lifecycle20RoundsZeroLeak(t *testing.T) {
 	root := repoRoot(t)
-	upKernel := filepath.Join(root, "native", "build", "vmlinux.elf")
-	smpKernel := filepath.Join(root, "native", "build", "vmlinux-smp.elf")
+	upKernel := filepath.Join(root, "native", "build", KernelName(1, false))
+	smpKernel := filepath.Join(root, "native", "build", KernelName(2, false))
 	initrd := filepath.Join(root, "native", "build", "base.cpio")
 
 	runRound := func(round int, usePoweroff bool, useSMP bool) {

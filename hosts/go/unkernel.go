@@ -180,10 +180,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	}
 	kernelPath := cfg.KernelPath
 	if kernelPath == "" {
-		name := "vmlinux.elf"
-		if cpus > 1 {
-			name = "vmlinux-smp.elf"
-		}
+		name := runtime.KernelName(int(cpus), nativeOnly)
 		kernelPath, err = findArtifact(filepath.Join("native", "build", name))
 		if err != nil {
 			cleanScratch()

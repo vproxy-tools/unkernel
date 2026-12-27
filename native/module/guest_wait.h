@@ -12,18 +12,13 @@ static long guest_epoll_control(struct binding *b, struct ukn_slot *slot, u32 nr
 	int err;
 
 	BUILD_BUG_ON(sizeof(struct epoll_event) != (IS_ENABLED(CONFIG_X86_64) ? 12 : 16));
-	BUILD_BUG_ON(sizeof(struct ukn_epoll_event) != 16);
+	BUILD_BUG_ON(sizeof(struct ukn_epoll_event) != sizeof(struct epoll_event));
+	BUILD_BUG_ON(offsetof(struct ukn_epoll_event, data) != offsetof(struct epoll_event, data));
 	if (nr == __NR_epoll_ctl) {
-		struct ukn_epoll_event *wire = (void *)slot->data;
-		struct epoll_event event;
-
 		if ((int)args[1] != EPOLL_CTL_DEL) {
-			memset(wire, 0, sizeof(*wire));
-			if (copy_from_user(&event, (void __user *)args[3], sizeof(event)))
+			input_len = sizeof(struct epoll_event);
+			if (copy_from_user(slot->data, (void __user *)args[3], input_len))
 				return -EFAULT;
-			wire->events = (__force u32)event.events;
-			wire->data = event.data;
-			input_len = sizeof(*wire);
 		}
 	} else if (nr == __NR_epoll_create1) {
 		if ((u32)args[0] & ~EPOLL_CLOEXEC)
@@ -235,7 +230,7 @@ static int wait_input(struct ukn_slot *slot, enum wait_family family,
 static long wait_output(struct ukn_slot *slot, enum wait_family family,
 			const unsigned long *args, const struct ukn_response *resp, int bytes)
 {
-	const struct ukn_epoll_event *wire = (const void *)slot->data;
+	const struct epoll_event *wire = (const void *)slot->data;
 	struct epoll_event __user *events = (void __user *)args[1];
 	const struct pollfd *pollfds = (const void *)slot->data;
 	struct pollfd __user *out = (void __user *)args[0];
@@ -276,7 +271,7 @@ static long wait_output(struct ukn_slot *slot, enum wait_family family,
 		if (resp->len % sizeof(*wire) || ret != resp->len / sizeof(*wire))
 			return -EPROTO;
 		for (i = 0; i < ret; i++)
-			if (put_user((__force __poll_t)wire[i].events, &events[i].events) ||
+			if (put_user(wire[i].events, &events[i].events) ||
 			    put_user(wire[i].data, &events[i].data))
 				return i ? i : -EFAULT;
 		break;
