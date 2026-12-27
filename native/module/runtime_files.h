@@ -5,6 +5,152 @@
 
 #include <linux/seq_file.h>
 
+/* Runtime mappings are private to one session, including in nested VMs.
+ * Resolve the owner's directory once. No guest-supplied name can select
+ * the host root, an unrelated directory or an arbitrary host file.
+ */
+static int add_native_lib(struct session *s, const struct ukn_native_lib __user *arg)
+{
+	struct ukn_native_lib cfg;
+	struct native_lib *lib, *it;
+	struct file *dir = NULL;
+	int err;
+
+	if (copy_from_user(&cfg, arg, sizeof(cfg)))
+		return -EFAULT;
+	if (cfg.dir_fd < -1 || cfg.reserved)
+		return -EINVAL;
+	if (cfg.dir_fd >= 0) {
+		err = resolve_exec_file(cfg.dir_fd, &dir);
+		if (err)
+			return err;
+		if (!S_ISDIR(file_inode(dir)->i_mode)) {
+			fput(dir);
+			return -ENOTDIR;
+		}
+	}
+	lib = kzalloc(sizeof(*lib), GFP_KERNEL);
+	if (!lib) {
+		err = -ENOMEM;
+		goto out;
+	}
+	lib->target = strndup_user(u64_to_user_ptr(cfg.target), PATH_MAX);
+	if (IS_ERR(lib->target)) {
+		err = PTR_ERR(lib->target);
+		goto out;
+	}
+	err = -EINVAL;
+	if (lib->target[0] != '/' || strpbrk(lib->target, ":;$") ||
+	    (lib->target[1] ? lib->target[strlen(lib->target) - 1] == '/' : dir != NULL))
+		goto fail;
+	spin_lock(&s->lock);
+	if (s->stopped || s->has_rootfs || s->member_count) {
+		err = -EBUSY;
+		goto unlock;
+	}
+	for (it = s->libraries; it; it = it->next) {
+		if (!!it->dir.dentry == !!dir && !strcmp(it->target, lib->target)) {
+			err = -EEXIST;
+			goto unlock;
+		}
+	}
+	if (dir) {
+		lib->dir = dir->f_path;
+		path_get(&lib->dir);
+	}
+	lib->next = s->libraries;
+	smp_store_release(&s->libraries, lib);
+	spin_unlock(&s->lock);
+	err = 0;
+	goto put;
+unlock:
+	spin_unlock(&s->lock);
+fail:
+	kfree(lib->target);
+out:
+	kfree(lib);
+put:
+	if (dir)
+		fput(dir);
+	return err;
+}
+
+static const struct native_lib *library_mapping(struct session *s, const char *name,
+						 bool directory)
+{
+	const struct native_lib *lib = smp_load_acquire(&s->libraries);
+	size_t len;
+
+	if (!lib || *name != '/' || s->has_rootfs)
+		return NULL;
+	if (directory) {
+		len = strlen(name);
+		while (len && name[len - 1] == '/')
+			len--;
+	} else {
+		const char *slash = strrchr(name, '/');
+
+		if (!ukn_shared_object(slash + 1))
+			return NULL;
+		len = slash - name;
+	}
+	for (; lib; lib = lib->next)
+		if (lib->dir.dentry && strlen(lib->target) == len && !memcmp(name, lib->target, len))
+			return lib;
+	return NULL;
+}
+
+/* Follow SONAME links within the pin. O_PATH avoids opening a FIFO or
+ * device before checking its type. Reopen the checked path read-only.
+ */
+static struct file *open_mapped_library(const struct native_lib *lib,
+					const char *name, u32 flags)
+{
+	struct file *pin, *file;
+	struct dentry *d;
+	int err;
+
+	if (flags & ~(O_CLOEXEC | O_LARGEFILE | O_NOFOLLOW | O_NONBLOCK))
+		return ERR_PTR(-EACCES);
+	pin = file_open_root(&lib->dir, strrchr(name, '/') + 1,
+			     O_PATH | (flags & O_NOFOLLOW), 0);
+	if (IS_ERR(pin))
+		return pin;
+	d = pin->f_path.dentry;
+	spin_lock(&d->d_lock);
+	err = d->d_parent == lib->dir.dentry && pin->f_path.mnt == lib->dir.mnt &&
+	      S_ISREG(file_inode(pin)->i_mode) && ukn_shared_object((const char *)d->d_name.name) ?
+	      0 : -EACCES;
+	spin_unlock(&d->d_lock);
+	if (!err)
+		err = inode_permission(mnt_idmap(pin->f_path.mnt), file_inode(pin),
+				       MAY_OPEN | MAY_READ);
+	file = err ? ERR_PTR(err) :
+	       dentry_open(&pin->f_path, (flags & ~O_CLOEXEC) | O_LARGEFILE, current_cred());
+	fput(pin);
+	return file;
+}
+
+/* Exclusions apply only to automatic host lookups. Compare the loader's
+ * requested path on a component boundary before following host symlinks.
+ */
+static bool library_excluded(struct session *s, const char *name)
+{
+	const struct native_lib *lib;
+
+	for (lib = smp_load_acquire(&s->libraries); lib; lib = lib->next) {
+		size_t len;
+
+		if (lib->dir.dentry)
+			continue;
+		len = strlen(lib->target);
+		if (!strncmp(name, lib->target, len) &&
+		    (len == 1 || !name[len] || name[len] == '/'))
+			return true;
+	}
+	return false;
+}
+
 /* The loader may use only a read-only regular file under a system library
  * name, before and after following links. The final permission check and
  * open operate on the same pinned path. dentry_open does not perform the
@@ -70,7 +216,8 @@ static struct file *open_self_smaps(struct session *session, const char *name, u
 }
 
 static long install_runtime_file(struct binding *b, u32 nr, const unsigned long *args,
-			    const char *name, const struct open_how *how)
+			    const char *name, const struct open_how *how,
+				 const struct native_lib *lib)
 {
 	struct ukn_response resp;
 	struct file *file;
@@ -78,10 +225,14 @@ static long install_runtime_file(struct binding *b, u32 nr, const unsigned long 
 
 	if (how->mode || how->resolve || how->flags > U32_MAX)
 		file = ERR_PTR(-EOPNOTSUPP);
+	else if (lib)
+		file = open_mapped_library(lib, name, how->flags);
 	else if (!strcmp(name, "/proc/self/smaps"))
 		file = open_self_smaps(b->session, name, how->flags);
 	else if (b->session->has_rootfs)
 		file = ERR_PTR(-EACCES);
+	else if (library_excluded(b->session, name))
+		file = ERR_PTR(-ENOENT);
 	else
 		file = open_library(name, how->flags);
 	if (IS_ERR(file)) {
@@ -102,6 +253,7 @@ static long runtime_open(struct binding *b, struct ukn_slot *slot,
 	struct open_how how = { };
 	size_t prefix = open2 ? sizeof(how) : 0;
 	struct ukn_response resp;
+	const struct native_lib *lib = NULL;
 	struct file *directory = NULL;
 	const char *name = (const char *)slot->data + prefix;
 	u32 input_len = 0;
@@ -135,6 +287,11 @@ static long runtime_open(struct binding *b, struct ukn_slot *slot,
 		result = len;
 	} else {
 		input_len = prefix + len;
+		if (!(how.resolve & RESOLVE_IN_ROOT)) {
+			lib = library_mapping(b->session, name, false);
+			if (lib)
+				result = UKN_OPEN_LIBRARY;
+		}
 		/* RESOLVE_IN_ROOT also interprets absolute names relative to
 		 * dirfd. Guest VFS checks the directory type and constraints.
 		 */
@@ -155,7 +312,7 @@ request:
 		result = install_descriptor(b, nr, args, NULL, NULL,
 					    !!(how.flags & O_CLOEXEC), NULL);
 	else if (resp.action == UKN_CONTINUE_REPORT)
-		result = install_runtime_file(b, nr, args, name, &how);
+		result = install_runtime_file(b, nr, args, name, &how, lib);
 	else
 		result = resp.result;
 	if (directory)
@@ -220,17 +377,15 @@ static long runtime_read(struct file *file, u32 nr, const unsigned long *args,
 	return result;
 }
 
-/* fs/stat.c cp_new_stat for the two 64-bit ABIs. Caller already validated
- * newfstatat AT_EMPTY_PATH on its path snapshot.
- */
-static long runtime_stat(struct file *file, u32 nr, const unsigned long *args)
+/* fs/stat.c cp_new_stat for the two 64-bit ABIs. */
+static long runtime_stat(const struct path *path, u32 nr, const unsigned long *args)
 {
 	struct kstat st;
 	struct stat out;
 	unsigned int arg = nr == __NR_newfstatat ? 2 : 1;
 	int err;
 
-	err = vfs_getattr(&file->f_path, &st, STATX_BASIC_STATS, 0);
+	err = vfs_getattr(path, &st, STATX_BASIC_STATS, 0);
 	if (err)
 		return err;
 	memset(&out, 0, sizeof(out));
@@ -388,7 +543,7 @@ static bool runtime_local_call(struct file *file, u32 nr, const unsigned long *a
 		mutex_unlock(&file->f_pos_lock);
 		return true;
 	case __NR_fstat:
-		*result = runtime_stat(file, nr, args);
+		*result = runtime_stat(&file->f_path, nr, args);
 		return true;
 	case __NR_mmap:
 		if ((args[3] & MAP_SHARED) && (args[2] & PROT_WRITE))

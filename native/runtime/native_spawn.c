@@ -107,6 +107,7 @@ struct pid1_takeover_hdr {
 
 struct uk_native {
     int fd;
+    char *library_path;
     int has_spawner;
     uint32_t host_pid_max;
     pthread_t reader, launcher, spawner;
@@ -997,6 +998,47 @@ static void *spawner_loop(void *arg)
     return NULL;
 }
 
+/* Apply the ordered search path to the native exec copy only. A process
+ * re-executing with its inherited environment already has this prefix. */
+static int add_library_path(struct launch_job *job, const char *path)
+{
+    static const char key[] = "LD_LIBRARY_PATH=";
+    const size_t k = sizeof(key) - 1, len = strlen(path);
+    char *p = job->strings, *end = p + job->exec.bytes;
+    uint64_t total = (uint64_t)job->exec.argc + job->exec.envc;
+    for (uint64_t i = 0; i < total; i++) {
+        char *nul = memchr(p, 0, (size_t)(end - p));
+        if (!nul)
+            return -EINVAL;
+        if (i >= job->exec.argc && (size_t)(nul - p) >= k && !memcmp(p, key, k)) {
+            p += k;
+            if ((size_t)(nul - p) >= len && !memcmp(p, path, len) &&
+                (!p[len] || p[len] == ':'))
+                return 0;
+            size_t extra = len + (p != nul);
+            if (job->exec.bytes + extra > UKN_ARG_MAX)
+                return -E2BIG;
+            memmove(p + extra, p, (size_t)(end - p));
+            memcpy(p, path, len);
+            if (extra > len)
+                p[len] = ':';
+            job->exec.bytes += extra;
+            return 0;
+        }
+        p = nul + 1;
+    }
+    if (p != end)
+        return -EINVAL;
+    if (job->exec.bytes + k + len + 1 > UKN_ARG_MAX ||
+        total + 1 > UKN_ARG_MAX / sizeof(char *))
+        return -E2BIG;
+    memcpy(p, key, k);
+    memcpy(p + k, path, len + 1);
+    job->exec.bytes += k + len + 1;
+    job->exec.envc++;
+    return 0;
+}
+
 static int stage_exec(struct uk_native *n, const struct launch_job *job, int fd)
 {
     struct ukn_stage_exec stage = {
@@ -1204,7 +1246,8 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa,
             return -merr;
         memfd_handle = sm.handle;
     }
-    struct launch_job *job = calloc(1, sizeof(*job) + e.bytes);
+    size_t extra = n->library_path ? sizeof("LD_LIBRARY_PATH=") + strlen(n->library_path) : 0;
+    struct launch_job *job = calloc(1, sizeof(*job) + e.bytes + extra);
     if (!job) {
         if (memfd_handle) {
             struct ukn_stage_memfd drop = { .flags = UKN_MEMFD_F_DROP, .handle = memfd_handle };
@@ -1218,7 +1261,9 @@ static int submit_exec(struct uk_native *n, uk_arena_t *arena, uint64_t gpa,
     memcpy(job->strings, arena->base + e.strings_gpa, e.bytes);
 
     pthread_mutex_lock(&n->lock);
-    int rerr = ensure_records_locked(n, e.slot);
+    int rerr = n->library_path ? add_library_path(job, n->library_path) : 0;
+    if (!rerr)
+        rerr = ensure_records_locked(n, e.slot);
     if (rerr) {
         pthread_mutex_unlock(&n->lock);
         if (memfd_handle) {
@@ -1550,6 +1595,7 @@ void vm_native_free(uk_vm_t *vm)
     pthread_cond_destroy(&n->work);
     close(n->fd);
     pthread_mutex_destroy(&n->lock);
+    free(n->library_path);
     free(n->prefetch);
     free(n->records);
     free(n->queue);
@@ -1699,6 +1745,41 @@ int vm_native_mount(uk_vm_t *vm)
     if (!(vm->image_flags & UK_IMG_FLAG_NATIVE))
         return -EOPNOTSUPP;
     return open_session(vm);
+}
+
+UK_API int uk_add_native_lib(uk_vm_t *vm, const char *host_dir, const char *target)
+{
+    if (!vm || !host_dir || (*host_dir && *host_dir != '/') || !target || *target != '/' ||
+        strpbrk(target, ":;$") || (target[1] ? target[strlen(target) - 1] == '/' : *host_dir != 0))
+        return -EINVAL;
+    struct uk_native *n = vm->native;
+    if (!n || (vm->cfg_flags & UK_CFG_FLAG_NATIVE_ONLY) ||
+        !(vm->image_flags & UK_IMG_FLAG_NATIVE_LIB))
+        return -EOPNOTSUPP;
+    if (vm->vcpus[0].ctx.started || vm->state != UK_STATE_IDLE)
+        return -EBUSY;
+    if (!*host_dir) {
+        struct ukn_native_lib exclusion = { .dir_fd = -1, .target = (uintptr_t)target };
+        return ioctl(n->fd, UKN_ADD_NATIVE_LIB, &exclusion) < 0 ? -errno : 0;
+    }
+    char *path = NULL;
+    if (asprintf(&path, "%s%s%s", n->library_path ? n->library_path : "",
+                 n->library_path ? ":" : "", target) < 0)
+        return -ENOMEM;
+    int fd = open(host_dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    int rc = -errno;
+    if (fd >= 0) {
+        struct ukn_native_lib lib = { .dir_fd = fd, .target = (uintptr_t)target };
+        rc = ioctl(n->fd, UKN_ADD_NATIVE_LIB, &lib) < 0 ? -errno : 0;
+        close(fd);
+    }
+    if (rc) {
+        free(path);
+        return rc;
+    }
+    free(n->library_path);
+    n->library_path = path;
+    return 0;
 }
 
 int vm_native_set_rootfs(uk_vm_t *vm, uint64_t export_id, int read_only)

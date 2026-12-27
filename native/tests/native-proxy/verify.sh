@@ -63,7 +63,7 @@ for suite in files paths file-ops compat ipc maps map-lifetime sockets socket-op
              waits wait-lifetime messages rights rights-exec runtime-dup process process-races \
              unshare splice reexec exec-lifetime exec-emu child-emu exec-shared waiter-lifetime \
              exec-threads stage-exec emu-signals emu-groups emu-pidfd signal-exec pidns parallel \
-             mount threads limits libc dynamic pressure; do
+             mount threads limits libc dynamic native-lib pressure; do
     echo "Running $suite"
     python3 -B "$here/$suite.py"
 done

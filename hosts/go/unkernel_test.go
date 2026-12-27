@@ -104,6 +104,47 @@ func TestNativeOnlyBootDefaults(t *testing.T) {
 	}
 }
 
+func TestNativeLibraries(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("native-lib uses Linux paths")
+	}
+	host := t.TempDir()
+	libs, err := nativeLibraries([]string{host, "./libs:/opt/vendor/"})
+	if err != nil || len(libs) != 2 || libs[0].Target != host || libs[1].Target != "/opt/vendor" || !filepath.IsAbs(libs[1].Host) {
+		t.Fatalf("native library paths: %+v %v", libs, err)
+	}
+	for _, specs := range [][]string{
+		{""}, {":/lib"}, {"x:"}, {"x:/"}, {"x:relative"}, {"x:/a/../b"},
+		{"x:/lib:/tmp"}, {"x:/$ORIGIN"}, {"x:/lib;/tmp"}, {"x:/a", "y:/a/"},
+	} {
+		if _, err := nativeLibraries(specs); err == nil {
+			t.Errorf("accepted %q", specs)
+		}
+	}
+	for _, cfg := range []Config{
+		{NativeLibs: []string{host}},
+		{NativeLibs: []string{host}, SyscallMounts: []MountConfig{{HostPath: host, GuestPath: "/", NativeExec: true}}},
+	} {
+		if _, _, err := prepareSyscalls(&cfg, &temporaryRoot{}); err == nil {
+			t.Errorf("accepted %+v", cfg)
+		}
+	}
+}
+
+func TestNativeLibraryRemoval(t *testing.T) {
+	host := t.TempDir()
+	libs, err := nativeLibraries([]string{host + ":/lib/a", host + ":/lib64", "-/lib/", host + ":/lib"})
+	if err != nil || len(libs) != 3 || libs[0].Target != "/lib64" ||
+		libs[1].Target != "/lib" || libs[1].Host != "" || libs[2].Host != host {
+		t.Fatalf("remove and re-add: %+v %v", libs, err)
+	}
+	libs, err = nativeLibraries([]string{host, "-/usr/lib", "-", host + ":/vendor"})
+	if err != nil || len(libs) != 2 || libs[0].Host != "" || libs[0].Target != "/" ||
+		libs[1].Target != "/vendor" {
+		t.Fatalf("reset: %+v %v", libs, err)
+	}
+}
+
 func TestHybridExportedRoot(t *testing.T) {
 	dir := t.TempDir()
 	for _, ro := range []bool{true, false} {

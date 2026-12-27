@@ -92,6 +92,12 @@ typedef struct uk_config {
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,
                                         char *err_buf, uint64_t err_cap);
+#ifdef __linux__
+/* Register an additional Hybrid native library directory before first resume.
+ * Pass an empty host_dir to exclude target from automatic host lookups.
+ * Paths must be absolute. Returns zero or a negative errno. */
+UK_API int uk_add_native_lib(uk_vm_t *vm, const char *host_dir, const char *target);
+#endif
 UK_API void     uk_request_stop(uk_vm_t *vm);
 UK_API void     uk_destroy(uk_vm_t *vm);
 

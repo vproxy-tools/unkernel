@@ -204,6 +204,44 @@ Run the [terminal checks](../../native/tests/check-terminal.py) from the repo
 root with the CLI and library paths as arguments. The checks use a Unix PTY or
 Windows ConPTY (Python package `pywinpty`) and both kernel images.
 
+### Native shared libraries
+
+In Hybrid mode on Linux, supply trusted library directories alongside the
+executable mount. For example, the following command runs a native program
+with libraries from two directories.
+
+```sh
+unkernel --syscall-mount ./bin:/tools:rx \
+  --native-lib ./vendor/lib:/opt/vendor/lib --native-lib /opt/local/lib \
+  --exec '/tools/app'
+```
+
+The SDK accepts the same strings in `Config.NativeLibs`. Each active mapping
+must have a unique absolute target. Omitting it uses the absolute host directory name.
+Native exec prepends the targets to `LD_LIBRARY_PATH` in the given order.
+Entries are processed from left to right. To remove a mapping such as
+`./vendor/lib:/opt/vendor/lib`, use `--native-lib=-/opt/vendor/lib`.
+You can then add a new mapping at the same target.
+
+Use `--native-lib=-/lib` to
+remove earlier mappings at or below `/lib` and stop automatic host lookups
+there, including architecture subdirectories. This matches the requested
+path, so `/lib64` and `/usr/lib` remain separate. Use
+`--native-lib=-/etc/ld.so.cache` to disable the host cache alone.
+
+Use `--native-lib=-` to clear earlier entries and disable all automatic
+host library lookups, including the cache. Add the replacement directories
+after it, for example `--native-lib=- --native-lib ./libs:/opt/lib`.
+Supply all required libraries, including libc for dynamically linked programs.
+The host still supplies the ELF interpreter. These options control host
+library access and leave existing guest files and environment values intact.
+
+Each mapping serves read-only `.so` and numerically versioned `.so.N` files
+directly in that directory, including SONAME links within it. Register
+subdirectories separately. The directories are private to native programs
+and do not mount files into the emulated filesystem. Native-Only uses its
+own root and rejects this option.
+
 ### Direct host networking and files
 
 The native runtime library includes both syscall implementations. The CLI
@@ -255,6 +293,7 @@ Shared mappings and nested mounts below an export remain unsupported. See the
 | `--workdir` | `/` | Initial working directory for direct PID 1 |
 | `--syscall-netns=NAME` | — | Publish host TCP/UDP under `/run/netns/NAME` |
 | `--syscall-mount` | — | Export `HOST_DIR:/guest/path[:MODE]` via kwfilefs (repeatable). An export at `/` skips the initrd and distro disk. Use an AArch64 root for Hybrid or a host-architecture root for Native-Only. Use `rw` (default), `ro` or `r` for emulation. On Linux with the native proxy, `rx` (read-only) and `x` or `rwx` (writable) enable native execution from trusted exports. |
+| `--native-lib` | — | Add `HOST_DIR[:GUEST_DIR]` to the search path of Hybrid native programs on Linux (repeatable). |
 | `--hostname` | Guest default | Set the guest hostname |
 | `--env`, `-e` | — | Supply a KEY=VALUE default for commands and direct PID 1 (repeatable) |
 | `--mount` | — | Mount host directory via 9P: `HOST_DIR:/guest/path[:ro]` (repeatable) |

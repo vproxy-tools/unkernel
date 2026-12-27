@@ -126,6 +126,10 @@ type Config struct {
 	Mounts []MountConfig
 	// SyscallMounts exports directories via kwfilefs. Distro setup uses vsock.
 	SyscallMounts []MountConfig
+	// NativeLibs configures Hybrid native libraries in order. HOST_DIR[:GUEST_DIR]
+	// adds a mapping, -DIR removes a target tree and - clears all mappings
+	// and automatic host library lookups. These entries are private to native exec.
+	NativeLibs []string
 	// SyscallNetNS publishes host TCP/UDP in /run/netns/NAME. Empty disables it.
 	SyscallNetNS string
 	// WebTransport attaches an HTTP/3 WebTransport L2 bridge as eth0.

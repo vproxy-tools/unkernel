@@ -23,6 +23,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
 )
 
@@ -356,6 +357,16 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 			msg = "uk_create failed"
 		}
 		return 0, errors.New(msg)
+	}
+	for _, lib := range p.Syscalls.NativeLibs {
+		host, target := C.CString(lib.Host), C.CString(lib.Target)
+		rc := C.uk_unix_add_native_lib(&l.raw, vm, host, target)
+		C.free(unsafe.Pointer(host))
+		C.free(unsafe.Pointer(target))
+		if rc < 0 {
+			l.Destroy(uintptr(vm))
+			return 0, fmt.Errorf("native-lib %q at %q: %w", lib.Host, lib.Target, syscall.Errno(-rc))
+		}
 	}
 	return uintptr(vm), nil
 }

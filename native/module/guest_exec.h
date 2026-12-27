@@ -323,7 +323,7 @@ static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *u
 	spin_lock(&s->lock);
 	if (s->stopped) {
 		err = -ESHUTDOWN;
-	} else if (s->has_rootfs) {
+	} else if (s->has_rootfs || s->libraries) {
 		err = -EBUSY;
 	} else {
 		s->rootfs_path = dir->f_path;

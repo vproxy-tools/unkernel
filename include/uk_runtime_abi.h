@@ -30,6 +30,7 @@
 #define UK_IMG_FLAG_NATIVE         (1U << 12)
 #define UK_IMG_FLAG_USER_ABI_X64   (1U << 13)
 #define UK_IMG_FLAG_NO_EMU         (1U << 14)
+#define UK_IMG_FLAG_NATIVE_LIB     (1U << 16) /* accepts UKN_OPEN_LIBRARY */
 #define UK_IMG_FLAG_KWBOX          (1U << 15) /* can start the embedded AArch64 launcher */
 
 #define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)

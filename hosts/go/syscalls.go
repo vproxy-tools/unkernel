@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 
 	"unkernel-host/internal/abi"
@@ -37,6 +39,50 @@ func normalizeSyscallMountPath(p string) (string, error) {
 func (m MountConfig) IsRoot() bool {
 	target, err := normalizeSyscallMountPath(m.GuestPath)
 	return err == nil && target == "/"
+}
+
+func nativeLibraries(specs []string) ([]abi.NativeLib, error) {
+	var libs []abi.NativeLib
+	for _, spec := range specs {
+		value, remove := strings.CutPrefix(spec, "-")
+		if remove && value == "" {
+			value = "/"
+		}
+		host, target, mapped := strings.Cut(value, ":")
+		if host == "" || strings.IndexByte(spec, 0) >= 0 {
+			return nil, fmt.Errorf("unkernel: invalid native-lib %q", spec)
+		}
+		if !filepath.IsAbs(host) {
+			abs, err := filepath.Abs(host)
+			if err != nil {
+				return nil, err
+			}
+			host = abs
+		}
+		if !mapped {
+			target = host
+		}
+		// ld.so expands tokens and splits search paths on ':' and ';'.
+		target, err := normalizeSyscallMountPath(target)
+		if err != nil || (target == "/" && !remove) || strings.ContainsAny(target, ":;$") {
+			return nil, fmt.Errorf("unkernel: invalid native-lib target in %q", spec)
+		}
+		if remove {
+			// Cancel earlier mappings before opening any host directories.
+			// Keep the exclusion for implicit host lookups, even if a later
+			// entry explicitly maps this directory again.
+			libs = slices.DeleteFunc(libs, func(lib abi.NativeLib) bool {
+				return target == "/" || lib.Target == target || strings.HasPrefix(lib.Target, target+"/")
+			})
+			host = ""
+		} else if slices.ContainsFunc(libs, func(lib abi.NativeLib) bool {
+			return lib.Host != "" && lib.Target == target
+		}) {
+			return nil, fmt.Errorf("unkernel: duplicate native-lib target %q", target)
+		}
+		libs = append(libs, abi.NativeLib{Host: host, Target: target})
+	}
+	return libs, nil
 }
 
 func prepareSyscalls(cfg *Config, temp *temporaryRoot) (abi.Syscalls, []MountConfig, error) {
@@ -95,6 +141,16 @@ func prepareSyscalls(cfg *Config, temp *temporaryRoot) (abi.Syscalls, []MountCon
 	if err := cfg.resolveBoot(rootMount); err != nil {
 		return calls, nil, err
 	}
+	if len(cfg.NativeLibs) > 0 {
+		if cfg.NativeOnly || runtime.GOOS != "linux" {
+			return calls, nil, errors.New("unkernel: native-lib requires Hybrid mode on Linux")
+		}
+		libs, err := nativeLibraries(cfg.NativeLibs)
+		if err != nil {
+			return calls, nil, err
+		}
+		calls.NativeLibs = libs
+	}
 	// kwboot reserves three additional slots for temporary mounts.
 	if len(nonRoot) > 64 || len(cfg.Mounts) > 64 {
 		return calls, nil, errors.New("unkernel: too many mounts (maximum 64 per type plus root)")
@@ -103,7 +159,7 @@ func prepareSyscalls(cfg *Config, temp *temporaryRoot) (abi.Syscalls, []MountCon
 		return calls, nil, err
 	}
 	customTmpfs := cfg.TmpfsBackend == "host" || cfg.TmpfsExec != ""
-	if !calls.Network && len(cfg.SyscallMounts) == 0 && !customTmpfs {
+	if !calls.Network && len(cfg.SyscallMounts) == 0 && len(calls.NativeLibs) == 0 && !customTmpfs {
 		return calls, nil, nil
 	}
 	var rootlessMap bool
@@ -187,6 +243,10 @@ func prepareSyscalls(cfg *Config, temp *temporaryRoot) (abi.Syscalls, []MountCon
 			RootFS:      m.GuestPath == "/",
 			RootlessMap: m.RootlessMap || (m.GuestPath == "/" && rootlessMap),
 		})
+	}
+	if len(calls.NativeLibs) > 0 && !calls.NativeStage &&
+		!slices.ContainsFunc(calls.Exports, func(e abi.Export) bool { return e.NativeExec }) {
+		return calls, nil, errors.New("unkernel: native-lib requires a native executable mount (:x, :rx or native tmpfs)")
 	}
 	return calls, direct, nil
 }

@@ -13,7 +13,7 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 	int first = -1, second = -1, out = -1;
 	struct file *dir1 = NULL, *dir2 = NULL;
 	unsigned int limit = 0;
-	bool fixed_out = false;
+	bool fixed_out = false, stat_path = false;
 	struct ukn_response resp;
 	u32 input_len = 0;
 	int err = 0;
@@ -25,7 +25,7 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 		first = 0;
 		out = 1;
 		limit = sizeof(struct stat);
-		fixed_out = true;
+		stat_path = fixed_out = true;
 		break;
 	case __NR_readlink:
 		first = 0;
@@ -56,7 +56,7 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 		first = 1;
 		out = 2;
 		limit = sizeof(struct stat);
-		fixed_out = true;
+		stat_path = fixed_out = true;
 		break;
 	case __NR_statx:
 		first = 1;
@@ -122,6 +122,19 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 			err = 0;
 		}
 	}
+	/* After a lookup miss glibc stats the directory and permanently drops
+	 * it from the search path if it is absent. Use the same session pin.
+	 */
+	if (input_len && stat_path &&
+	    (nr != __NR_newfstatat ||
+	     !((u32)args[3] & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)))) {
+		const struct native_lib *lib = library_mapping(b->session, (char *)slot->data, true);
+
+		if (lib) {
+			*result = runtime_stat(&lib->dir, nr, args);
+			return true;
+		}
+	}
 	/* Single-snapshot AT_EMPTY_PATH dispatch for newfstatat (15.21). */
 	if (!err && nr == __NR_newfstatat && (int)args[0] != AT_FDCWD &&
 	    (args[3] & AT_EMPTY_PATH) &&
@@ -135,7 +148,7 @@ static bool guest_path_call(struct binding *b, struct ukn_slot *slot, u32 nr,
 			return true;
 		}
 		if (entry) {
-			*result = runtime_stat(file, nr, args);
+			*result = runtime_stat(&file->f_path, nr, args);
 			fput(file);
 			put_runtime_fd(entry);
 			return true;

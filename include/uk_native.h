@@ -48,6 +48,17 @@ struct ukn_memory {
 #define UKN_STAGE_MMAP      _IOW('U', 0xa3, struct ukn_stage_mmap)
 #define UKN_SET_KWBOX_IMAGE _IOW('U', 0xa4, struct ukn_pid1_image)
 #define UKN_STAGE_MEMFD     _IOWR('U', 0xa5, struct ukn_stage_memfd)
+/* One additional shared library search directory for native processes.
+ * The owner passes a directory FD, never a host path from guest memory.
+ */
+struct ukn_native_lib {
+    __s32 dir_fd; /* -1 excludes target from automatic host library lookup */
+    __u32 reserved;
+    __u64 target; /* absolute directory name in the native loader's view */
+};
+#define UKN_ADD_NATIVE_LIB _IOW('U', 0xa7, struct ukn_native_lib)
+#define UKN_OPEN_LIBRARY 1 /* open request result: matched a registered library */
+
 /* Deprecated ioctl numbers 0x81, 0x83, 0x85, 0x87, 0x88, 0x8c must not be reused. */
 #define UKN_STOP       _IO('U', 0x82)
 #define UKN_BIND_SLOT  _IOW('U', 0x84, struct ukn_bind)
@@ -102,12 +113,28 @@ static inline int ukn_interpreter(unsigned int arch, const char *path)
     return 0;
 }
 
+/* Accept a shared object basename ending in .so or .so.N[.N...]. */
+static inline int ukn_shared_object(const char *name)
+{
+    const char *so = strstr(name, ".so");
+
+    if (!so || so == name)
+        return 0;
+    for (so += 3; *so; ) {
+        if (*so++ != '.' || *so < '0' || *so > '9')
+            return 0;
+        while (*so >= '0' && *so <= '9')
+            so++;
+    }
+    return 1;
+}
+
 /* The Guest checks the requested name. The Host repeats this check on
  * both its immutable snapshot and the resolved, pinned file. Restrict
  * search to the system library directories, never the caller's cwd. */
 static inline int ukn_runtime_path(unsigned int arch, const char *path)
 {
-    const char *gnu, *musl, *so;
+    const char *gnu, *musl;
 
     if (arch != UKN_X86_64 && arch != UKN_AARCH64)
         return 0;
@@ -131,18 +158,7 @@ static inline int ukn_runtime_path(unsigned int arch, const char *path)
         return 0;
     if (!strcmp(path, arch == UKN_X86_64 ? "ld-linux-x86-64.so.2" : "ld-linux-aarch64.so.1"))
         return 1;
-    if (strncmp(path, "lib", 3))
-        return 0;
-    so = strstr(path + 3, ".so");
-    if (!so || so == path + 3)
-        return 0;
-    for (so += 3; *so; ) {
-        if (*so++ != '.' || *so < '0' || *so > '9')
-            return 0;
-        while (*so >= '0' && *so <= '9')
-            so++;
-    }
-    return 1;
+    return !strncmp(path, "lib", 3) && ukn_shared_object(path + 3);
 }
 
 enum ukn_event {

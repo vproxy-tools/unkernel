@@ -12,7 +12,12 @@ type Export struct {
 	RootlessMap bool
 }
 
+type NativeLib struct {
+	Host, Target string // Empty Host excludes Target from automatic host library lookup.
+}
+
 type Syscalls struct {
+	NativeLibs  []NativeLib
 	NativeStage bool // allow native staging without an executable host export
 	Network     bool
 	Exports     []Export

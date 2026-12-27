@@ -337,6 +337,13 @@ static void quota_put(struct ukn_root *r)
 	atomic_dec(&r->tasks);
 }
 
+/* Published once and pinned until the last session reference is gone. */
+struct native_lib {
+	struct native_lib *next;
+	struct path dir; /* Empty for an excluded host path. */
+	char *target;
+};
+
 /* Task records and their event nodes are allocated on demand. */
 struct session {
 	struct kref refs;
@@ -347,6 +354,7 @@ struct session {
 	struct list_head root_link;
 	bool is_root;
 	struct path rootfs_path;
+	struct native_lib *libraries;
 	bool has_rootfs, rootfs_ro;
 	u32 task_limit, queue_limit;
 	atomic64_t private_bytes, peak_private_bytes;
@@ -602,6 +610,15 @@ static void free_session(struct kref *refs)
 		xa_for_each(&s->staged_memfds, midx, mf)
 			fput(mf);
 		xa_destroy(&s->staged_memfds);
+	}
+	while (s->libraries) {
+		struct native_lib *lib = s->libraries;
+
+		s->libraries = lib->next;
+		if (lib->dir.dentry)
+			path_put(&lib->dir);
+		kfree(lib->target);
+		kfree(lib);
 	}
 	if (s->has_rootfs)
 		path_put(&s->rootfs_path);
@@ -1535,8 +1552,9 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 			 req->result >= 0 && resp->result < 0));
 	if (req->type == UKN_SYSCALL && is_open_call(req->nr)) {
 		if (resp->action == UKN_INSTALL_FD || resp->action == UKN_CONTINUE_REPORT)
-			return !req->result && req->input_len &&
-			       b->xfer_phase == XFER_PULLED &&
+			return (!req->result || (req->result == UKN_OPEN_LIBRARY &&
+						 resp->action == UKN_CONTINUE_REPORT)) &&
+			       req->input_len && b->xfer_phase == XFER_PULLED &&
 			       !resp->len && !resp->arg && !resp->result;
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
 		       resp->result < 0;
@@ -1941,6 +1959,7 @@ static __poll_t poll_session(struct file *file, poll_table *wait)
 
 static int stage_exec(struct session *s, const struct ukn_stage_exec __user *arg);
 static int provide_exec(struct session *s, const struct ukn_provide_exec __user *arg);
+static int add_native_lib(struct session *s, const struct ukn_native_lib __user *arg);
 static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *uarg);
 static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg);
 static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
@@ -2052,6 +2071,8 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return stage_exec(s, (const struct ukn_stage_exec __user *)arg);
 	case UKN_PROVIDE_EXEC:
 		return provide_exec(s, (const struct ukn_provide_exec __user *)arg);
+	case UKN_ADD_NATIVE_LIB:
+		return add_native_lib(s, (const struct ukn_native_lib __user *)arg);
 	case UKN_SET_ROOTFS:
 		return set_rootfs_ioctl(s, (const struct ukn_rootfs __user *)arg);
 	case UKN_STAGE_MMAP:

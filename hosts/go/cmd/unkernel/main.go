@@ -176,6 +176,7 @@ func run(args []string) int {
 		ports                 multiFlag
 		envs                  multiFlag
 		mounts, syscallMounts multiFlag
+		nativeLibs            multiFlag
 		syscallNetNS          string
 	)
 	fs.StringVar(workdir, "w", "", "shorthand for --workdir")
@@ -191,6 +192,7 @@ func run(args []string) int {
 		syscallNetNS = name
 		return nil
 	})
+	fs.Var(&nativeLibs, "native-lib", "Hybrid native libraries: add HOST_DIR[:GUEST_DIR], remove -DIR or reset with - (repeatable)")
 	fs.Var(&syscallMounts, "syscall-mount", "mount host directory via kwfilefs: "+syscallMountSpec+" (x enables native execution, / selects an exported root, repeatable)")
 	fs.Var(&mounts, "mount", "9P HOST_DIR:/guest/path[:ro] or type=tmpfs,target=/path[,backend=host|guest|auto][,exec=auto|native|emu|noexec][,ro] (repeatable)")
 
@@ -316,6 +318,7 @@ func run(args []string) int {
 	rows, cols := kwtty.InitialTerminalSize(os.Stdout)
 	vm, err := unkernel.Start(ctx, unkernel.Config{
 		SyscallMounts: direct,
+		NativeLibs:    nativeLibs,
 		SyscallNetNS:  syscallNetNS,
 		NativeOnly:    *nativeOnly,
 		Init:          init,

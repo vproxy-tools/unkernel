@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +127,20 @@ int uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err
     RESOLVE_SYM(out->p_atomic_and_u32,        uk_atomic_and_u32);
 
     return 0;
+}
+
+/* Optional symbol so an older runtime still works without --native-lib. */
+int uk_unix_add_native_lib(const uk_unix_lib_t *lib, uintptr_t vm, const char *host, const char *target)
+{
+#ifdef __linux__
+    int (*add)(uk_vm_t *, const char *, const char *);
+    void *sym = dlsym(lib->dl_handle, "uk_add_native_lib");
+    if (sym) {
+        memcpy(&add, &sym, sizeof(add));
+        return add((uk_vm_t *)vm, host, target);
+    }
+#endif
+    return -ENOSYS;
 }
 
 uintptr_t uk_unix_create(const uk_unix_lib_t *lib,

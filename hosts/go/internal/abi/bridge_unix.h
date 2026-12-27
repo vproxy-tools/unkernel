@@ -48,6 +48,7 @@ typedef struct uk_unix_lib {
     uk_fn_atomic_and_u32_t        p_atomic_and_u32;
 } uk_unix_lib_t;
 
+int uk_unix_add_native_lib(const uk_unix_lib_t *lib, uintptr_t vm, const char *host, const char *target);
 uint32_t  uk_unix_current_tid(void);
 int       uk_unix_load(const char *path, uk_unix_lib_t *out, char *err_buf, size_t err_cap);
 uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
