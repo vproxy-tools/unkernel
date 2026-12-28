@@ -122,7 +122,7 @@ esac
 # Keep the exact kernel revision in step with the host ABI.
 LINUX_REPO="${LINUX_REPO:-https://github.com/vproxy-tools/unkernel-linux.git}"
 LINUX_BRANCH=linux-7.3.4
-LINUX_COMMIT=787b0ffd1ed518c75241aa35a485525b62437ec4
+LINUX_COMMIT=395c3c77d28a40837ce73e733bc4fc52c837913b
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1

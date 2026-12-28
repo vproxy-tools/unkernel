@@ -24,8 +24,14 @@ int bpf(enum bpf_cmd cmd, union bpf_attr *attr)
 
 int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count)
 {
+	return load_hook(type, 0, insns, count);
+}
+
+int load_hook(enum bpf_prog_type type, enum bpf_attach_type hook,
+	      const struct bpf_insn *insns, unsigned count)
+{
 	union bpf_attr attr = {
-		.prog_type = type, .insns = (uintptr_t)insns, .insn_cnt = count,
+		.prog_type = type, .expected_attach_type = hook, .insns = (uintptr_t)insns, .insn_cnt = count,
 		.license = (uintptr_t)"GPL",
 	};
 
@@ -149,10 +155,9 @@ static int device_check(int jit)
 	return 0;
 }
 
-int kwbpf_checks(int jit)
+int kwbpf_basic_checks(int jit)
 {
 	const struct bpf_insn invalid[] = { EXIT_INSN };
-	CHECK(getpid() == 1);
 	CHECK(load(BPF_PROG_TYPE_SOCKET_FILTER, invalid, COUNT(invalid)) == -1 &&
 	      errno == EACCES && strstr(log_buf, "R0 !read_ok"));
 	int hash = map_check(BPF_MAP_TYPE_HASH);
@@ -162,6 +167,13 @@ int kwbpf_checks(int jit)
 	CHECK(array >= 0);
 	CHECK(!socket_check(array, jit));
 	close(array);
+	return 0;
+}
+
+int kwbpf_checks(int jit)
+{
+	CHECK(getpid() == 1);
+	CHECK(!kwbpf_basic_checks(jit));
 	CHECK(!device_check(jit));
 	return 0;
 }

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "uk_xdp_device.h"
 
 #define CONSOLE_IRQ (1U << 1)
 
@@ -125,12 +126,17 @@ int main(int argc, char **argv)
     if ((argc != 4 && !smp) || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
                                strcmp(argv[3], "ebpf") && strcmp(argv[3], "ebpf-ring") && strcmp(argv[3], "ebpf-pool") &&
                                strcmp(argv[3], "ebpf-core") && strcmp(argv[3], "ebpf-jit") &&
-                               strcmp(argv[3], "ebpf-far") && strcmp(argv[3], "interactive"))) {
+                               strcmp(argv[3], "ebpf-far") && strcmp(argv[3], "xdp") && strcmp(argv[3], "xdp-jit") &&
+                               strcmp(argv[3], "xdp-control") &&
+                               strcmp(argv[3], "interactive"))) {
         fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
-                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|ebpf-far|interactive [--smp]\n");
+                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|ebpf-far|xdp|xdp-jit|xdp-control|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
+    int xdp_jit = !strcmp(argv[3], "xdp-jit");
+    int original = !strcmp(argv[3], "xdp-control");
+    int xdp = original || xdp_jit || !strcmp(argv[3], "xdp");
     int core = !strcmp(argv[3], "ebpf-core");
     int far_test = !strcmp(argv[3], "ebpf-far");
     int jit = far_test || !strcmp(argv[3], "ebpf-jit");
@@ -153,7 +159,7 @@ int main(int argc, char **argv)
         cfg.cmdline = ring ? "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-ring" :
                              "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf";
     cfg.flags = UK_CFG_FLAG_FORCE_HIGH_ARENA;
-    if (pool)
+    if (pool || xdp_jit)
         cfg.flags |= UK_CFG_FLAG_BPF_JIT;
     if (core) {
         cfg.flags |= UK_CFG_FLAG_NATIVE_ONLY;
@@ -166,6 +172,12 @@ int main(int argc, char **argv)
     }
     if (ring && !pool)
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
+    if (xdp) {
+        ops.device_call = xdp_device;
+        cfg.cmdline = original ? "console=hvc0 rdinit=/usr/bin/kwtest -- xdp-control" :
+                      xdp_jit ? "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp-jit" :
+                                "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp";
+    }
     cfg.ops = &ops;
     char error[512];
     uk_vm_t *vm = uk_create(&cfg, error, sizeof(error));
@@ -174,6 +186,10 @@ int main(int argc, char **argv)
         return 1;
     }
     console.arena = uk_arena_retain(vm, &console.size, &console.rw);
+    peer.vm = vm;
+    peer.base = console.arena;
+    peer.size = console.size;
+    peer.rw = console.rw;
     printf("arena=%p\n", (void *)console.arena);
     console.input = interactive ? NULL : "";
     uint64_t start = monotonic_ms();
@@ -199,7 +215,10 @@ int main(int argc, char **argv)
                 ok = ok && strstr(console.log, smp ? "ebpf indirect tail calls cpus=2" : "ebpf indirect tail calls cpus=1");
             if (core)
                 break;
-            if (abi)
+            if (xdp) {
+                ok = ok && xdp_peer_ok(original) && (original || strstr(console.log, "ok   BPF hooks")) &&
+                     strstr(console.log, "ok   kwnet XDP") && strstr(console.log, "kwtest: 0 failure(s)");
+            } else if (abi)
                 ok = ok && strstr(console.log, "abitest: 0 failure(s)") && !strstr(console.log, "FAIL ");
             else if (ebpf)
                 ok = ok && strstr(console.log, jit ? "ok   ebpf JIT" : "ok   ebpf interpreter") && strstr(console.log, "ok   seccomp:") &&
@@ -217,7 +236,7 @@ int main(int argc, char **argv)
             break;
         if (!interactive && monotonic_ms() - start > 60000)
             break;
-        if (!interactive && !abi && !ebpf && !sent && strstr(console.log, " # ")) {
+        if (!interactive && !abi && !ebpf && !xdp && !sent && strstr(console.log, " # ")) {
             console.input = "uname -a; echo m1_pipe | tr a-z A-Z; "
                             "/bin/sh -c 'echo child=$((6*7))'; poweroff\n";
             sent = 1;
