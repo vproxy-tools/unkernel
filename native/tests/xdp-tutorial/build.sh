@@ -37,6 +37,8 @@ skeleton() {
 }
 skeleton kwcore "${KW_CORE_SKEL:-}"
 skeleton network "${KW_NETWORK_SKEL:-}"
+skeleton commands "${KW_COMMANDS_SKEL:-}"
+skeleton matrix "${KW_MATRIX_SKEL:-}"
 build_test() {
     local target=$1
     shift
@@ -46,6 +48,8 @@ build_test() {
 }
 build_test check "$here/runner.c" "$here/lessons.c" "$here/core.c"
 build_test network "$here/network.c"
+build_test commands "$here/commands.c"
+build_test matrix "$here/matrix.c"
 cc -O2 -shared -fPIC -Wall -Wextra -Werror "$here/umem.c" -ldl -o "$d/umem.so"
 cp "$src/advanced03-AF_XDP/"{af_xdp_user,af_xdp_kern.o} "$d/"
 cp "$src"/lib/install/lib/bpf/*.o "$d/"
@@ -61,4 +65,4 @@ for path in $(ldd "$d"/{af_xdp_user,ip,tc,ethtool,ping} | awk '/=> \// {print $3
 done
 mkdir -p "$out/lib/$(gcc -print-multiarch)"
 cp -L /usr/lib/"$(gcc -print-multiarch)"/{libelf.so.1,libz.so.1,libc.so.6,libzstd.so.1} "$out/lib/$(gcc -print-multiarch)/"
-sha256sum "$d"/{af_xdp_user,af_xdp_kern.o,wrapped,umem.so,check,network}
+sha256sum "$d"/{af_xdp_user,af_xdp_kern.o,wrapped,umem.so,check,network,commands,matrix}
