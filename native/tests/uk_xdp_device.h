@@ -2,6 +2,47 @@
 /* Copyright (C) 2026 unkernel contributors */
 #pragma once
 #include "uk_device_ids.h"
+#include "../memory/bpf_pool.h"
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
+/* Windows process times often do not tick during a single burst.
+ * Keep cycles in their native units rather than assuming a clock rate. */
+#ifdef _WIN32
+#define XDP_CPU_UNIT "cpu_cycles"
+#else
+#define XDP_CPU_UNIT "cpu_us"
+#endif
+static uint64_t xdp_cpu(void)
+{
+#ifdef _WIN32
+    ULONG64 cycles;
+    return QueryProcessCycleTime(GetCurrentProcess(), &cycles) ? cycles : 0;
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru))
+        return 0;
+    return (uint64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 +
+           ru.ru_utime.tv_usec + ru.ru_stime.tv_usec;
+#endif
+}
+
+static size_t xdp_pool_bytes(uk_vm_t *vm)
+{
+    struct uk_bpf_pool *pool = vm->bpf_pool;
+    if (!pool)
+        return 0;
+    size_t used = 0;
+    uk_mutex_lock(&pool->lock);
+    for (size_t i = 0; i < UK_BPF_POOL_BYTES / pool->page; i++) {
+        size_t n = pool->block[i].bytes;
+        used += ((n + pool->page - 1) / pool->page) * pool->page;
+    }
+    uk_mutex_unlock(&pool->lock);
+    return used;
+}
+
 
 /* One isolated, deterministic L2 peer for the desktop and phone runners.
  * 88b5 requests a burst. 88b6 is data, never looped back on transmit.
@@ -11,6 +52,8 @@ static struct {
     uint8_t *base;
     uint64_t size, rw;
     uint8_t packet[8192];
+    uint64_t cpu, copied, begin;
+    unsigned samples;
     unsigned count, length, sequence, fault, sent, received, bad, batch, ordinary;
 } peer;
 
@@ -39,7 +82,20 @@ static int32_t xdp_device(void *ud, uk_device_req_t *req)
         req->result = (int64_t)n;
         if (n < 22 || p[12] != 0x88)
             return 0;
-        if (p[13] == 0xb5) {
+        if (p[13] == 0xb9) {
+            if (!p[15]) {
+                peer.begin = peer.copied;
+                peer.cpu = xdp_cpu();
+            } else {
+                uint64_t elapsed = xdp_cpu() - peer.cpu;
+                size_t used = xdp_pool_bytes(peer.vm);
+                printf("XDP host mode=%u " XDP_CPU_UNIT "=%llu rx_copy=%llu pool_bytes=%zu\n",
+                       p[14], (unsigned long long)elapsed, (unsigned long long)(peer.copied - peer.begin), used);
+                if (peer.copied - peer.begin != 65536 || peer.samples++ != p[14] ||
+                    (p[14] && peer.vm->bpf_pool && !used))
+                    peer.bad++;
+            }
+        } else if (p[13] == 0xb5) {
             if (peer.count || n > sizeof(peer.packet)) {
                 peer.bad++;
                 return -22;
@@ -90,6 +146,7 @@ static int32_t xdp_device(void *ud, uk_device_req_t *req)
             memcpy(p, peer.packet, n < peer.length ? (size_t)n : peer.length);
         peer.count--;
         peer.received++;
+        peer.copied += n < peer.length ? n : peer.length;
         req->result = (int64_t)peer.length - (peer.fault == 3 && peer.sequence == 1);
         return 0;
     default:
@@ -97,10 +154,12 @@ static int32_t xdp_device(void *ud, uk_device_req_t *req)
     }
 }
 
-static int xdp_peer_ok(void)
+static int xdp_peer_ok(int original)
 {
     printf("XDP peer rx=%u tx=%u batch=%u ordinary=%u errors=%u pending=%u\n",
            peer.received, peer.sent, peer.batch, peer.ordinary, peer.bad, peer.count);
-    return peer.received == 615 + 8 * 16 && peer.sent == 12 + 4 * 16 &&
+    if (original)
+        return peer.samples == 1 && peer.received == 1024 && !peer.sent && !peer.bad && !peer.count;
+    return peer.samples == 7 && peer.received == 743 + 2 + 5 + 7 * 1024 && peer.sent == 76 + 1024 &&
            peer.batch == 64 && peer.ordinary == 128 && !peer.bad && !peer.count;
 }

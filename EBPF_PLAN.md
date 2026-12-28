@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 至 P5a 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生进程的基础 BPF 代理、两条用户路径的正向 Ring Buffer 以及 kwnet 驱动级 XDP 的解释器验收。XDP 集成和性能、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 至 P5b 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生 BPF 代理、两条用户路径的正向 Ring Buffer、kwnet 驱动级 XDP 和 B01–B11。AF_XDP 和第 8.6 节的扩展按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -610,6 +610,30 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 - 四个桌面环境各通过 [Go Device 测试](hosts/go/internal/netdev/xdp_test.go) 的 6 组 UP/SMP 与卸载配置组合。用绝对路径设置 `UK_XDP_BUILD`，指定当前动态库，执行 `go -C hosts/go test -count=1 ./internal/netdev -run TestXDPDevice`。这些是隔离设备的能力位测试，真实后端、JIT 和原生进程路径留给 P5b。
 - iOS 输入 ELF 的 SHA-256 分别为 UP `6a238622ecbfab13519c3ca659339f6eaf86cba219b00af71adfb5859679c250`、SMP `b41470d668cdd596a2b48c8f97fc5a1518e73419bd193d6680e217e57999a802`。两个模式均无动态代码池。
 
+### P5b　挂载点、网络路径和性能验收
+
+2026-12-28，WSL2 和 Windows x86-64、OrbStack Linux 和 macOS AArch64 各跑 UP、双核 SMP 的解释器和实际 JIT。iPhone SE 真机 iOS 27.0.1 跑同一对 AArch64 ELF 的解释器，确认代码池为空。UP 和 SMP 的 SHA-256 分别为 `9436d735e2bfed84ee3b1a1b0c0f3761f80c6ec73b82b75b50a16d9028770aa3`、`b523032f27e63a0f94c41b9e6d520f25694513e3e78f905fb41c69c2a2f77698`。
+
+- [共用挂载点用例](guest/src/test/kwhooks.c)覆盖 B01–B10。原生代理增加 bpffs、link、查询数组、AF_PACKET、经典过滤器和 ethtool 统计。WSL2 的 Native-Only 和 Hybrid 各 4 组、OrbStack 的 AArch64 共 4 组均通过。模拟用户程序绑核核对 Per-CPU 分布，原生代理核对总和。递归尾调用加空槽、替换和删除共计 37 次。关闭监听者后先验证 socket cookie 从 Map 消失，再检查回退。
+- TC ingress 和 egress 各测 cls_bpf、act_bpf 和 TCX，检查 mark、实际接收接口、丢弃、程序顺序、错误旧 FD、短数组、替换、删除 qdisc 和释放。桥接单独验证 ingress ifindex。路由测试分离桥接、IPv4 和 IPv6 命名空间，先用独立以太类型确认 veth 收发。Netfilter 三个优先级在 DROP 时计数为 1/1/0，解除中间 link 后累计 2/1/1。xtables BPF match 未启用。
+- [XDP 串联测试](guest/src/test/kwxdp.c)在 XDP、TC ingress、Netfilter LOCAL_IN 和 UDP socket 逐层计数。全部放行时收到标记数据，逐一丢弃时只命中丢弃点及其上游。每组桌面和手机完整测试共收 7918 帧，宿主核对 1100 次 TX 或重定向、64 帧批次和 128 帧并行发送。Linux 原生进程另用 [Go 设备](hosts/go/xdp_linux_test.go) 验证 13 帧、link 替换及串联路径。
+- 在 `--syscall-netns=worknet` 实测 IPv4 TCP、UDP。直连的 cgroup setsockopt 和 getsockopt 分别命中 3 次和 1 次。创建、bind、connect、UDP sendmsg/recvmsg、SKB 双向和释放计数为零。`SO_ATTACH_BPF` 和 `SO_ATTACH_REUSEPORT_EBPF` 均返回 `ENOPROTOOPT`，原 socket 仍可收发。B11 的 guest seccomp 覆盖 errno、fork 后 exec 继承、终止和严格模式。两套 Linux 环境均通过 interfaces、sockets 和 compat 的 UP/SMP 回归，包括 seccomp 跨执行模式限制。
+- 四个桌面环境各通过 Go NAT 和 WebTransport 的实际 ARP 放行、丢弃和解绑，另用 Go Device 与 [Node NetDevice](test/native-xdp.test.ts) 的三组能力位验证 VLAN、IP、校验和与 TX。Node 同时运行两台 VM，以相同 Map ID 写入不同值并独立读回。当前无 BPF_EVENTS、内核 BTF、BPF LSM 和 io_uring。kprobe、tracepoint、perf、tracing、LSM 和无目标的 freplace 探测返回 EINVAL，struct_ops 探测返回 524。未据此认定支持跟踪、Arena 或 io_uring。
+
+**XDP-10 测量**　隔离二层设备每组 32 批，每批 32 个 64 字节帧，合计复制进入 guest 65536 字节。每次记录加载耗时、pps、最慢批次、宿主进程 CPU、批次结束时 VM 代码池占用、驱动 skb 分配和策略丢弃数。Windows CPU 使用进程周期，其余平台使用微秒。已挂载的 DRV PASS、Map 计数及 Generic 各分配 1024 个 skb，DROP、TX、REDIRECT 在 kwnet RX 各分配 0 个。DROP 准确丢弃 1024 帧。接收路径等用户态读完，DROP 和 TX 等驱动计数，不同完成条件的吞吐不宜直接比较。
+
+| UP 实测 pps | 原配置无通用 BPF | 新配置未挂载，解释器 | DRV PASS 解释器 | DRV PASS JIT | JIT 加载 µs | JIT 最慢批 µs | JIT CPU | JIT 池 KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WSL2 | 1592468 | 1571545 | 1531927 | 1549078 | 38.99 | 30.60 | 663 µs | 12 |
+| Windows | 1447349 | 946483 | 1312652 | 1332639 | 14.70 | 31.70 | 3011462 周期 | 12 |
+| OrbStack | 1014264 | 175222 | 312111 | 266020 | 123.75 | 172.16 | 3859 µs | 16 |
+| macOS | 636024 | 445023 | 416938 | 412570 | 77.00 | 104.00 | 2462 µs | 48 |
+| iOS | 1013861 | 158073 | 264462 | 禁用 | — | — | — | 0 |
+
+原配置以未合入 Native BPF 片段的内核运行 `xdp-control`，没有驱动统计，skb 数记为不可用。新配置的未挂载测量在完整测试后执行，重定向对端仍有程序。单轮短样本中 OrbStack 和 iOS 的未挂载吞吐明显低于独立启动的对照，需同一启动状态下多轮复测才能归因。代码池数字包含其他已加载和待回收程序。
+
+复测用 `node native/build.mjs test-ebpf`、`node --test test/native-xdp.test.ts` 和真机 `hosts/ios/device.sh ebpf`。设置 `UK_XDP_BUILD` 为绝对构建路径并选定当前动态库后，执行 `go -C hosts/go test -count=1 -run 'TestXDP(Device|Backends)' . ./internal/netdev`。WebTransport 需要测试 TAP。Linux 加载对应代理模块后执行 `bash native/tests/native-proxy/ebpf.sh`。
+
 ### 构建与测试方法
 
 在 Linux 开发环境从本仓库根目录运行。下面使用已有构建入口，需先在独立内核克隆和构建脚本中完成对应阶段配置。按目标架构分别运行并保存产物，`KW_BUILD` 隔离中间文件，`native/build/` 中的同名最终文件仍会被后续构建覆盖。
@@ -631,7 +655,7 @@ kernel/build.sh native-smp
 ```
 
 - [x] 检查生成的 `.config`、构建日志、未解析符号和最终后端符号。确认 `bpf_int_jit_compile` 来自选定架构，未意外链接通用弱实现。
-- [ ] 在 guest 中分别关闭、开启 `net.core.bpf_jit_enable` 后重新加载同一程序。使用有权限的 `BPF_OBJ_GET_INFO_BY_FD` 检查 `jited_prog_len`，结合实际执行结果和 Map 副作用确认运行路径。不能只看 sysctl 或加载成功。
+- [x] 在 guest 中分别关闭、开启 `net.core.bpf_jit_enable` 后重新加载同一程序。使用有权限的 `BPF_OBJ_GET_INFO_BY_FD` 检查 `jited_prog_len`，结合实际执行结果和 Map 副作用确认运行路径。不能只看 sysctl 或加载成功。
 - [ ] 对照第 8.6 节逐项核对 M01–M08、N01–N10、D01–D07、J01–J03 和 UR01–UR03。保留测试输入、预期与实际输出、错误码、验证器日志和释放前后资源计数。
 - [ ] 对相同输入比较解释器与 JIT 的返回值、Map 内容和数据包结果。覆盖算术边界、分支、非对齐访问、helper、子程序、尾调用、原子操作和 Classic BPF 转换。单列仅支持 JIT 的程序及预期错误。
 - [ ] 在 UP 和多 vCPU 下重复加载、替换、关闭 FD 和销毁 VM，检查泄漏、悬空入口、内存权限及代码复用。对不支持的程序验证回退或明确拒绝。

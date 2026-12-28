@@ -15,6 +15,10 @@
 
 int bpf(enum bpf_cmd cmd, union bpf_attr *attr);
 int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count);
+int load_hook(enum bpf_prog_type type, enum bpf_attach_type hook,
+	      const struct bpf_insn *insns, unsigned count);
+int kwdirect_checks(int jit);
+int kwhooks_checks(int jit, int native);
 int execution_mode(int fd, enum bpf_prog_type type, int jit);
 int kwbpf_basic_checks(int jit);
 

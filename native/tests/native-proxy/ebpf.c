@@ -13,6 +13,7 @@
 #include "kwbpf.h"
 
 int kwring_checks(int jit);
+int kwxdp_checks(int net, int jit);
 
 static int fixed_layout(void)
 {
@@ -102,17 +103,22 @@ static int verify_proxy(int jit)
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
-	CHECK(argc == 2);
+	if (argc == 3 && !strcmp(argv[1], "direct"))
+		return kwdirect_checks(!strcmp(argv[2], "jit"));
+	CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "xdp")));
 	int jit = !strcmp(argv[1], "jit");
 	int ctl = open("/proc/sys/net/core/bpf_jit_enable", O_WRONLY);
 	CHECK(ctl >= 0);
 	ssize_t n = write(ctl, "1", 1);
 	CHECK(jit ? n == 1 : n == -1 && errno == EPERM);
 	close(ctl);
+	if (argc == 3)
+		return kwxdp_checks(3, jit);
 	CHECK(!kwbpf_basic_checks(jit));
 	CHECK(!verify_proxy(jit));
 	CHECK(!kwring_checks(jit));
 	CHECK(!fixed_layout());
 	puts("RB-05 native libbpf consumer OK");
+	CHECK(!kwhooks_checks(jit, 1));
 	return 0;
 }

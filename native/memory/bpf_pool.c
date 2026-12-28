@@ -8,21 +8,9 @@
 #include <libkern/OSCacheControl.h>
 #endif
 #endif
-#include "internal.h"
+#include "bpf_pool.h"
 #include <stdlib.h>
 #include <string.h>
-
-struct block {
-    uint32_t bytes; /* nonzero only at the first page */
-    int published;
-};
-
-struct uk_bpf_pool {
-    uk_mutex_t lock;
-    uint8_t *base;
-    size_t page;
-    struct block block[UK_BPF_POOL_BYTES / 4096];
-};
 
 struct uk_bpf_pool *uk_bpf_pool_create(const uk_arena_t *arena, uint64_t page)
 {
@@ -91,7 +79,7 @@ static int change(struct uk_bpf_pool *pool, uint64_t op, uint64_t address, uint3
     uint64_t off = address - (uintptr_t)pool->base;
     if (off >= UK_BPF_POOL_BYTES || off % pool->page)
         return -22;
-    struct block *b = &pool->block[off / pool->page];
+    struct uk_bpf_block *b = &pool->block[off / pool->page];
     if (b->bytes != bytes)
         return -22;
     uint8_t *p = pool->base + off;

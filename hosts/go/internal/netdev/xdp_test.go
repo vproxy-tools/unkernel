@@ -14,37 +14,8 @@ import (
 	"time"
 
 	vm "unkernel-host/internal/runtime"
+	"unkernel-host/internal/testnet"
 )
-
-// The same L2 requests as the desktop and iOS fixtures. The Device API
-// reports full sends and filters runt frames before they reach the driver.
-type xdpPeer struct {
-	caps    int64
-	deliver func([]byte)
-	sent    [][]byte
-}
-
-func (p *xdpPeer) MAC() [6]byte          { return [6]byte{2, 0, 0, 0, 0, 1} }
-func (p *xdpPeer) InitCaps() int64       { return p.caps }
-func (p *xdpPeer) Attach(f func([]byte)) { p.deliver = f }
-func (p *xdpPeer) Close() error          { return nil }
-
-func (p *xdpPeer) Send(f []byte) {
-	if len(f) < 22 || f[12] != 0x88 {
-		return
-	}
-	switch f[13] {
-	case 0xb5:
-		if f[17] == 4 {
-			p.deliver(f[22:])
-			return
-		}
-		f[5], f[11], f[13] = 1, 2, 0xb6
-		p.deliver(f)
-	case 0xb6:
-		p.sent = append(p.sent, f)
-	}
-}
 
 func TestXDPDevice(t *testing.T) {
 	root := os.Getenv("UK_XDP_BUILD")
@@ -61,7 +32,7 @@ func TestXDPDevice(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 				defer cancel()
 				var out bytes.Buffer
-				dev := &xdpPeer{caps: caps}
+				dev := &testnet.XDPPeer{Caps: caps}
 				var host *Host
 				v, err := vm.Start(ctx, vm.Options{
 					CPUs: uint32(i + 1), MemoryBytes: 512 << 20,
@@ -79,8 +50,8 @@ func TestXDPDevice(t *testing.T) {
 					t.Fatalf("%v %+v\n%s", err, r, out.Bytes())
 				}
 				stats := host.Stats()
-				if stats.RxFrames != 8 || stats.RxDropped != 0 || len(dev.sent) != 1 || dev.sent[0][18] != 3 {
-					t.Fatalf("stats %+v, TX %x", stats, dev.sent)
+				if stats.RxFrames != 8 || stats.RxDropped != 0 || len(dev.Sent) != 1 || dev.Sent[0][18] != 3 {
+					t.Fatalf("stats %+v, TX %x", stats, dev.Sent)
 				}
 			})
 		}

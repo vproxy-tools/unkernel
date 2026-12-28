@@ -1944,6 +1944,17 @@ static void seccomp_checks(void)
 			sys_errno != 7) << 4;
 		bad |= !file_has("/proc/self/status", "Seccomp:\t2") << 5;
 		bad |= (getpid() <= 0) << 6;
+#ifdef KW_NATIVE_TESTS
+		{
+			int st;
+			pid_t sub = fork();
+			if (!sub) {
+				execl("/proc/self/exe", "kwtest", "seccomp-inherited", NULL);
+				_exit(2);
+			}
+			bad |= (sub < 0 || waitpid(sub, &st, 0) != sub || st) << 7;
+		}
+#endif
 		_exit(bad);
 	}
 	waitpid(pid, &status, 0);
@@ -5044,6 +5055,10 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "child"))
 		return 7;	/* exec'd by the execve test */
+#ifdef KW_NATIVE_TESTS
+	if (argc > 1 && !strcmp(argv[1], "seccomp-inherited"))
+		return !(getpid() > 0 && syscall(SYS_getppid) == -1 && errno == EPERM);
+#endif
 	if (argc > 1 && !strcmp(argv[1], "cpu")) {
 		unsigned cpu = 99;
 
@@ -5074,12 +5089,25 @@ int main(int argc, char **argv)
 	if (getpid() == 1)
 		mkdir("/tmp", 01777);
 #ifdef KW_NATIVE_TESTS
-	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-net"))) {
-		extern int kwxdp_checks(int net);
+	if (argc > 1 && !strcmp(argv[1], "bpf-direct")) {
+		extern int kwdirect_checks(int jit);
+		CHECK(!kwdirect_checks(argc > 2 && !strcmp(argv[2], "jit")), "BPF direct paths");
+		goto done;
+	}
+	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-jit") ||
+			 !strcmp(argv[1], "xdp-nat") || !strcmp(argv[1], "xdp-wt") ||
+			 !strcmp(argv[1], "xdp-control") || !strcmp(argv[1], "xdp-net"))) {
+		extern int kwxdp_checks(int net, int jit);
+		extern int kwhooks_checks(int jit, int native);
+		int jit = !strcmp(argv[1], "xdp-jit");
+		int net = !strcmp(argv[1], "xdp-nat") ? 4 : !strcmp(argv[1], "xdp-wt") ? 5 :
+			  !strcmp(argv[1], "xdp-control") ? 2 : !strcmp(argv[1], "xdp-net");
 
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xdp mount proc");
-		CHECK(!kwxdp_checks(!strcmp(argv[1], "xdp-net")), "kwnet XDP");
+		if (!net)
+			CHECK(!kwhooks_checks(jit, 0), "BPF hooks");
+		CHECK(!kwxdp_checks(net, jit), "kwnet XDP");
 		goto done;
 	}
 	if (argc > 1 && (!strcmp(argv[1], "ebpf") || !strcmp(argv[1], "ebpf-ring") ||

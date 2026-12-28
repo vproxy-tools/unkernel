@@ -19,64 +19,13 @@
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
+#include <linux/netfilter.h>
 #include "kwbpf.h"
 
-static int index0, control, rx;
+#include "kwroute.h"
 
-struct request {
-	struct nlmsghdr hdr;
-	struct ifinfomsg link;
-	unsigned char payload[8192];
-};
-
-static struct rtattr *add(struct request *q, int type, const void *data, unsigned len)
-{
-	struct rtattr *a = (void *)((char *)q + NLMSG_ALIGN(q->hdr.nlmsg_len));
-	a->rta_type = type;
-	a->rta_len = RTA_LENGTH(len);
-	if (len)
-		memcpy(RTA_DATA(a), data, len);
-	q->hdr.nlmsg_len = (char *)a + RTA_ALIGN(a->rta_len) - (char *)q;
-	return a;
-}
-
-static int netlink(struct request *q, struct request *reply)
-{
-	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-	struct sockaddr_nl nl = { .nl_family = AF_NETLINK };
-	unsigned char buf[16384];
-	CHECK(fd >= 0);
-	q->hdr.nlmsg_flags |= NLM_F_REQUEST | (reply ? 0 : NLM_F_ACK);
-	CHECK(sendto(fd, q, q->hdr.nlmsg_len, 0, (void *)&nl, sizeof(nl)) == q->hdr.nlmsg_len);
-	ssize_t n = recv(fd, buf, sizeof(buf), 0);
-	close(fd);
-	struct nlmsghdr *h = (void *)buf;
-	CHECK(n > 0 && NLMSG_OK(h, n));
-	if (h->nlmsg_type == NLMSG_ERROR) {
-		struct nlmsgerr *e = NLMSG_DATA(h);
-		errno = -e->error;
-		return e->error ? -1 : 0;
-	}
-	CHECK(reply && h->nlmsg_type == RTM_NEWLINK && h->nlmsg_len <= sizeof(*reply));
-	memcpy(reply, buf, h->nlmsg_len);
-	return 0;
-}
-
-static struct request link_request(int op, int idx)
-{
-	return (struct request){
-		.hdr = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)), .nlmsg_type = op },
-		.link = { .ifi_index = idx, .ifi_family = AF_UNSPEC },
-	};
-}
-
-static int up(int idx, int on)
-{
-	struct request q = link_request(RTM_NEWLINK, idx);
-	q.link.ifi_change = IFF_UP;
-	q.link.ifi_flags = on ? IFF_UP : 0;
-	return netlink(&q, NULL);
-}
+static int index0, control, rx, xdp_jit;
 
 static int attach(int idx, int fd, unsigned flags, int old)
 {
@@ -294,29 +243,6 @@ static int transmit_check(void)
 	return 0;
 }
 
-static int pair_create(int *a, int *b)
-{
-	struct request q = link_request(RTM_NEWLINK, 0);
-	q.hdr.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
-	add(&q, IFLA_IFNAME, "xp0", 4);
-	struct rtattr *link = add(&q, IFLA_LINKINFO, NULL, 0);
-	add(&q, IFLA_INFO_KIND, "veth", 5);
-	struct rtattr *data = add(&q, IFLA_INFO_DATA, NULL, 0);
-	struct ifinfomsg peer = {};
-	struct rtattr *pair = add(&q, 1, &peer, sizeof(peer)); /* VETH_INFO_PEER */
-	add(&q, IFLA_IFNAME, "xp1", 4);
-	char *end = (char *)&q + q.hdr.nlmsg_len;
-	pair->rta_len = end - (char *)pair;
-	data->rta_len = end - (char *)data;
-	link->rta_len = end - (char *)link;
-	CHECK(!netlink(&q, NULL));
-	*a = if_nametoindex("xp0");
-	*b = if_nametoindex("xp1");
-	CHECK(*a > 0 && *b > 0);
-	CHECK(!up(*a, 1) && !up(*b, 1));
-	return 0;
-}
-
 static int redirect_prog(int idx, int map, int key, int cpu)
 {
 	const struct bpf_insn prog[] = {
@@ -491,7 +417,7 @@ static int tc_link(const struct bpf_insn *ins, int count, int type)
 	int fd = bpf(BPF_PROG_LOAD, &a);
 	if (fd < 0)
 		puts(log);
-	CHECK(fd >= 0);
+	CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_SCHED_CLS, xdp_jit));
 	a = (union bpf_attr){ .link_create = {
 		.prog_fd = fd, .target_ifindex = index0, .attach_type = type,
 	} };
@@ -543,7 +469,161 @@ static int adjustments(void)
 	return 0;
 }
 
-static int protocol_checks(void)
+static int load_stage(int type, int hook, int map, int key, int verdict)
+{
+	const struct bpf_insn f[] = {
+		STW(10,-4,key), MOVR(2,10), ADDI(2,-4),
+		INSN(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map),
+		INSN(0,0,0,0,0), BPF_CALL_ID(map_lookup_elem),
+		INSN(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), MOVI(1,1),
+		INSN(BPF_STX | BPF_ATOMIC | BPF_W,0,1,0,BPF_ADD),
+		MOVI(0,verdict), EXIT_INSN,
+	};
+	return load_hook(type, hook, f, COUNT(f));
+}
+
+static int stage(int type, int hook, int map, int key, int verdict)
+{
+	int fd = load_stage(type, hook, map, key, verdict);
+	CHECK(fd >= 0 && !execution_mode(fd, type, xdp_jit));
+	return fd;
+}
+
+static int chain(unsigned char *cmd, int size, int udp)
+{
+	for (int drop = 4; drop >= 0; drop--) {
+		union bpf_attr a = { .map_type = BPF_MAP_TYPE_ARRAY, .key_size = 4,
+				     .value_size = 4, .max_entries = 4 };
+		int map = bpf(BPF_MAP_CREATE, &a);
+		CHECK(map >= 0);
+		int prog = stage(BPF_PROG_TYPE_XDP, 0, map, 0, drop == 0 ? XDP_DROP : XDP_PASS);
+		CHECK(!changed(index0, prog));
+		prog = stage(BPF_PROG_TYPE_SCHED_CLS, BPF_TCX_INGRESS, map, 1, drop == 1 ? TCX_DROP : TCX_PASS);
+		a = (union bpf_attr){ .link_create = { .prog_fd = prog, .target_ifindex = index0,
+						      .attach_type = BPF_TCX_INGRESS } };
+		int tc = bpf(BPF_LINK_CREATE, &a);
+		CHECK(tc >= 0 && !close(prog));
+		prog = stage(BPF_PROG_TYPE_NETFILTER, BPF_NETFILTER, map, 2, drop != 2);
+		a = (union bpf_attr){ .link_create = { .prog_fd = prog, .attach_type = BPF_NETFILTER,
+			.netfilter = { .pf = AF_INET, .hooknum = NF_INET_LOCAL_IN } } };
+		int nf = bpf(BPF_LINK_CREATE, &a);
+		CHECK(nf >= 0 && !close(prog));
+		prog = stage(BPF_PROG_TYPE_SOCKET_FILTER, 0, map, 3, drop == 3 ? 0 : 128);
+		CHECK(!setsockopt(udp, SOL_SOCKET, SO_ATTACH_BPF, &prog, sizeof(prog)) && !close(prog));
+		struct pollfd p = { .fd = udp, .events = POLLIN };
+		unsigned char data[4];
+		struct counts c;
+		cmd[22 + 14 + 31] = drop;
+		CHECK(!stats(&c) && !transmit(index0, cmd, size) && !drained(c.dequeued + 1));
+		CHECK(poll(&p, 1, drop == 4 ? 500 : 15) == (drop == 4));
+		if (drop == 4)
+			CHECK(recv(udp, data, sizeof(data), MSG_DONTWAIT) == 4 &&
+			      !memcmp(data, "TES", 3) && data[3] == drop);
+		int counts[4];
+		for (int i = 0; i < 4; i++) {
+			CHECK(!element(BPF_MAP_LOOKUP_ELEM, map, i, counts + i));
+			CHECK(counts[i] == (i <= drop));
+		}
+		printf("XDP chain drop=%d hits=%d/%d/%d/%d\n", drop, counts[0], counts[1], counts[2], counts[3]);
+		CHECK(!setsockopt(udp, SOL_SOCKET, SO_DETACH_BPF, &prog, sizeof(prog)));
+		close(tc);
+		close(nf);
+		close(map);
+		CHECK(!attach(index0, -1, DRV, 0));
+	}
+	return 0;
+}
+
+static uint64_t now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int benchmark(int original)
+{
+	const char *names[] = { "none", "generic", "pass", "drop", "tx", "redirect", "map" };
+	enum { BATCH = 32, SAMPLES = 32, TOTAL = SAMPLES * BATCH };
+	int first = -1, second = -1, target = -1, map = -1;
+	if (!original) {
+		CHECK(!pair_create(&first, &second) && !changed(second, action(XDP_PASS)));
+		target = listener(second);
+		map = array(BPF_MAP_TYPE_ARRAY, 4);
+		CHECK(target >= 0 && map >= 0);
+	}
+	for (unsigned m = 0; m < (original ? 1u : COUNT(names)); m++) {
+		int flags = m == 1 ? XDP_FLAGS_SKB_MODE : DRV, fd = -1;
+		uint64_t load_ns = 0;
+		if (m) {
+			uint64_t start = now_ns();
+			if (m == 5)
+				fd = redirect_prog(first, -1, 0, 0);
+			else if (m == 6)
+				fd = load_stage(BPF_PROG_TYPE_XDP, 0, map, 0, XDP_PASS);
+			else
+				fd = action(m == 3 ? XDP_DROP : m == 4 ? XDP_TX : XDP_PASS);
+			load_ns = now_ns() - start;
+			CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_XDP, xdp_jit));
+			CHECK(!attach(index0, fd, flags, 0));
+		}
+		struct counts a = {}, b = {};
+		CHECK(original || !stats(&a));
+		unsigned char marker[64] = { [12] = 0x88, [13] = 0xb9, [14] = m };
+		CHECK(!transmit(index0, marker, sizeof(marker)));
+		uint64_t start = now_ns(), max = 0;
+		for (int n = 0; n < SAMPLES; n++) {
+			uint64_t t = now_ns();
+			CHECK(!inject(BATCH, 64, 0, 90 + m));
+			if (m == 3 || m == 4) {
+				uint64_t want = (n + 1) * BATCH;
+				do {
+					CHECK(!stats(&b) && now_ns() - t < 1000000000);
+					if ((m == 3 ? b.drop - a.drop : b.tx - a.tx) == want)
+						break;
+					sched_yield();
+				} while (1);
+			} else {
+				for (int seq = 0; seq < BATCH; seq++)
+					CHECK(!receive(m == 5 ? target : rx, 90 + m, seq, 64));
+			}
+			t = now_ns() - t;
+			if (t > max)
+				max = t;
+		}
+		uint64_t elapsed = now_ns() - start;
+		marker[15] = 1;
+		CHECK(!transmit(index0, marker, sizeof(marker)));
+		if (!original) {
+			CHECK(!stats(&b) && b.dequeued - a.dequeued == TOTAL);
+			CHECK(b.skb - a.skb == (m < 3 || m == 6 ? TOTAL : 0));
+			CHECK(b.tx_error == a.tx_error && b.redirect_error == a.redirect_error &&
+			      b.nomem == a.nomem && b.pass_error == a.pass_error);
+			CHECK(b.drop - a.drop == (m == 3 ? TOTAL : 0));
+			if (m == 6) {
+				int count;
+				CHECK(!element(BPF_MAP_LOOKUP_ELEM, map, 0, &count) && count == TOTAL);
+			}
+		}
+		printf("XDP-10 mode=%s load_ns=%llu pps=%llu max_batch_ns=%llu skb=%d drop=%llu\n",
+		       original ? "original" : names[m], (unsigned long long)load_ns,
+		       (unsigned long long)(TOTAL * 1000000000ULL / elapsed), (unsigned long long)max,
+		       original ? -1 : (int)(b.skb - a.skb), (unsigned long long)(b.drop - a.drop));
+		if (m) {
+			CHECK(!attach(index0, -1, flags, 0));
+			close(fd);
+		}
+	}
+	if (!original) {
+		struct request q = link_request(RTM_DELLINK, first);
+		CHECK(!netlink(&q, NULL));
+		close(map);
+		close(target);
+	}
+	return 0;
+}
+
+static int protocol_checks(int layers)
 {
 	unsigned char cmd[22 + 64] = { [12]=0x88,[13]=0xb5,[14]=1,[16]=64,[17]=4,
 		[22]=2,[27]=1,[28]=2,[33]=2,[34]=0x81,[35]=0,[37]=7,
@@ -580,6 +660,11 @@ static int protocol_checks(void)
 	ip[10] = ~sum >> 8; ip[11] = ~sum;
 	f[12] = 8; f[13] = 0;
 	memcpy(f + 14, ip, sizeof(ip));
+	if (layers) {
+		CHECK(!chain(cmd, sizeof(cmd), udp));
+		close(udp);
+		return 0;
+	}
 	p.fd = udp;
 	CHECK(!transmit(index0, cmd, sizeof(cmd)) && poll(&p, 1, 500) == 1);
 	CHECK(recv(udp, data, sizeof(data), 0) == 4 && !memcmp(data, "TEST", 4));
@@ -620,7 +705,7 @@ static int boundaries(int pass)
 	CHECK(!inject(1, 10, 0, 54) && !drained(a.dequeued + 3));
 	CHECK(!stats(&b) && b.long_frame == a.long_frame + 1 && b.short_frame == a.short_frame + 1);
 	CHECK(b.run == a.run + 1 && b.skb == a.skb + 1);
-	CHECK(!mtu_set(1500) && !protocol_checks() && !adjustments());
+	CHECK(!mtu_set(1500) && !protocol_checks(0) && !adjustments());
 	CHECK(!attach(index0, -1, DRV, 0));
 	printf("XDP-04 head/tail/meta, TC ingress, VLAN, IP, checksum and MTU=%d OK\n", lo);
 	return 0;
@@ -714,21 +799,92 @@ static int isolated_pair(int pass)
 	return 0;
 }
 
-int kwxdp_checks(int net)
+static int arp_checks(int wt)
 {
+	struct ifreq req = { .ifr_name = "eth0" };
+	CHECK(!ioctl(control, SIOCGIFHWADDR, &req));
+	unsigned char f[60] = {
+		0xff,0xff,0xff,0xff,0xff,0xff, 0,0,0,0,0,0, 8,6, 0,1,8,0,6,4,0,1,
+		[28] = 10, [29] = wt ? 20 : 0, [30] = wt ? 0 : 2, [31] = 15,
+		[38] = 10, [39] = wt ? 20 : 0, [40] = wt ? 0 : 2, [41] = wt ? 1 : 2,
+	};
+	memcpy(f + 6, req.ifr_hwaddr.sa_data, 6);
+	memcpy(f + 22, f + 6, 6);
+	int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+	CHECK(fd >= 0);
+	for (int i = 0; i < 4; i++) {
+		if (i == 1 || i == 2)
+			CHECK(!changed(index0, action(i == 1 ? XDP_PASS : XDP_DROP)));
+		if (i == 3)
+			CHECK(!attach(index0, -1, DRV, 0));
+		struct counts a, b;
+		CHECK(!stats(&a));
+		int reply = 0;
+		for (int retry = 0; retry < 5; retry++) {
+			CHECK(!transmit(index0, f, sizeof(f)));
+			struct pollfd p = { .fd = fd, .events = POLLIN };
+			if (poll(&p, 1, 300) == 1) {
+				unsigned char r[128];
+				if (recv(fd, r, sizeof(r), MSG_DONTWAIT) >= 42 && r[21] == 2 &&
+				    !memcmp(r + 28, f + 38, 4) && !memcmp(r + 32, f + 6, 6))
+					reply = 1;
+			}
+			CHECK(!stats(&b));
+			if (reply || b.drop > a.drop)
+				break;
+		}
+		CHECK(reply == (i != 2));
+		CHECK(i == 1 ? b.pass > a.pass : i == 2 ? b.drop > a.drop : b.run == a.run);
+	}
+	close(fd);
+	puts("XDP ARP pass, drop and detach OK");
+	return 0;
+}
+
+int kwxdp_checks(int net, int jit)
+{
+	xdp_jit = jit;
 	index0 = if_nametoindex("eth0");
 	CHECK(index0 > 0 && !up(index0, 1));
 	control = socket(AF_PACKET, SOCK_RAW, 0);
 	rx = listener(index0);
 	CHECK(control >= 0 && rx >= 0);
+	if (net == 4 || net == 5)
+		return arp_checks(net == 5);
+	if (net == 2)
+		return benchmark(1);
+	if (net == 3) {
+		CHECK(!inject(1, 64, 0, 1) && !receive(rx, 1, 0, 64));
+		CHECK(!inject(1, 64, 0, 2) && !receive(rx, 2, 0, 64));
+		int pass = action(XDP_PASS);
+		CHECK(pass >= 0 && !execution_mode(pass, BPF_PROG_TYPE_XDP, jit));
+		CHECK(!modes(pass) && !protocol_checks(1));
+		CHECK(!changed(index0, action(XDP_TX)));
+		CHECK(!inject(1, 64, 0, 7) && !drained(13) && !receive(rx, 0, 0, 0));
+		CHECK(!attach(index0, -1, DRV, 0));
+		close(pass);
+		close(rx);
+		close(control);
+		puts("PASS native XDP chain");
+		return 0;
+	}
 	if (net) {
+		/* Parallel Node VMs hold their first map across the RX barrier. */
+		union bpf_attr a = { .map_id = 1 };
+		CHECK(bpf(BPF_MAP_GET_FD_BY_ID, &a) == -1 && errno == ENOENT);
+		int map = array(BPF_MAP_TYPE_ARRAY, 4), marker = sysconf(_SC_NPROCESSORS_ONLN);
+		CHECK(map >= 0 && !element(BPF_MAP_UPDATE_ELEM, map, 0, &marker));
 		CHECK(!inject(1, 64, 0, 1) && !receive(rx, 1, 0, 64));
 		CHECK(!changed(index0, action(XDP_PASS)));
 		CHECK(!inject(1, 64, 0, 2) && !receive(rx, 2, 0, 64));
-		CHECK(!protocol_checks());
+		CHECK(!protocol_checks(0));
 		CHECK(!changed(index0, action(XDP_TX)));
 		CHECK(!inject(1, 64, 0, 3) && !drained(8));
 		CHECK(!receive(rx, 0, 0, 0));
+		int copy = bpf(BPF_MAP_GET_FD_BY_ID, &a), value;
+		CHECK(copy >= 0 && !element(BPF_MAP_LOOKUP_ELEM, copy, 0, &value) && value == marker);
+		close(copy);
+		close(map);
 		puts("XDP host device PASS");
 		return 0;
 	}
@@ -737,7 +893,7 @@ int kwxdp_checks(int net)
 	CHECK(!stats(&baseline) && baseline.nomem == 1 && baseline.dequeued == 2);
 	CHECK(baseline.accepted == 64 && baseline.sent == 64 && baseline.full == 1);
 	int pass = action(XDP_PASS);
-	CHECK(pass >= 0 && !execution_mode(pass, BPF_PROG_TYPE_XDP, 0));
+	CHECK(pass >= 0 && !execution_mode(pass, BPF_PROG_TYPE_XDP, xdp_jit));
 	CHECK(!attach(index0, pass, XDP_FLAGS_SKB_MODE, 0));
 	CHECK(!attached(index0, XDP_ATTACHED_SKB, pass));
 	CHECK(!inject(1, 64, 0, 2) && !receive(rx, 2, 0, 64));
@@ -751,6 +907,10 @@ int kwxdp_checks(int net)
 	CHECK(!budgets());
 	CHECK(!boundaries(pass));
 	CHECK(!concurrency());
+	close(rx); /* Link down leaves ENETDOWN pending on the original packet socket. */
+	rx = listener(index0);
+	CHECK(rx >= 0);
+	CHECK(!protocol_checks(1) && !benchmark(0));
 	pid_t child = fork();
 	CHECK(child >= 0);
 	if (!child)

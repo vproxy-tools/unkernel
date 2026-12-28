@@ -35,6 +35,7 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 	union bpf_attr *attr = (void *)w->attr;
 	struct ukn_response resp;
 	u32 cmd = args[0], size = args[2], capacity, input;
+	void __user *arrays[4];
 	void __user *dest = NULL;
 	int err;
 
@@ -46,6 +47,34 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		return -EFAULT;
 	w->size = size;
 	switch (cmd) {
+	case BPF_OBJ_PIN:
+	case BPF_OBJ_GET:
+		err = copy_bounded_path((char *)w->bytes, PATH_MAX, attr->pathname);
+		if (err < 0)
+			return err;
+		w->first = err;
+		attr->pathname = 0;
+		break;
+	case BPF_PROG_QUERY:
+		if (size < offsetofend(union bpf_attr, query.count))
+			return -EINVAL;
+		if (attr->query.count > UKN_BPF_BYTES / (4 * sizeof(u32)))
+			return -E2BIG;
+		w->output = attr->query.count * 4 * sizeof(u32);
+		arrays[0] = u64_to_user_ptr(attr->query.prog_ids);
+		arrays[1] = u64_to_user_ptr(attr->query.prog_attach_flags);
+		arrays[2] = u64_to_user_ptr(attr->query.link_ids);
+		arrays[3] = u64_to_user_ptr(attr->query.link_attach_flags);
+		attr->query.prog_ids = !!arrays[0];
+		attr->query.prog_attach_flags = !!arrays[1];
+		attr->query.link_ids = !!arrays[2];
+		attr->query.link_attach_flags = !!arrays[3];
+		break;
+	case BPF_LINK_CREATE:
+	case BPF_LINK_UPDATE:
+	case BPF_LINK_DETACH:
+	case BPF_PROG_GET_FD_BY_ID:
+	case BPF_LINK_GET_FD_BY_ID:
 	case BPF_MAP_CREATE:
 	case BPF_MAP_GET_FD_BY_ID:
 	case BPF_MAP_FREEZE:
@@ -124,7 +153,22 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		if (resp.len < sizeof(*w) || resp.len - sizeof(*w) > capacity ||
 		    resp.len != sizeof(*w) + w->output)
 			err = -EPROTO;
-		else if (w->output && copy_to_user(dest, w->bytes, w->output))
+		else if (cmd == BPF_PROG_QUERY) {
+			u32 stride = capacity / 4;
+			u32 bytes = min_t(u32, stride / sizeof(u32), attr->query.count) * sizeof(u32);
+			int i;
+
+			if (w->output != capacity)
+				return -EPROTO;
+			for (i = 0; i < ARRAY_SIZE(arrays); i++)
+				if (arrays[i] && copy_to_user(arrays[i], w->bytes + stride * i, bytes))
+					return -EFAULT;
+			if (put_user(attr->query.count, &user->query.count) ||
+			    put_user(attr->query.attach_flags, &user->query.attach_flags) ||
+			    (size >= offsetofend(union bpf_attr, query.revision) &&
+			     put_user(attr->query.revision, &user->query.revision)))
+				return -EFAULT;
+		} else if (w->output && copy_to_user(dest, w->bytes, w->output))
 			err = -EFAULT;
 		else if (cmd == BPF_OBJ_GET_INFO_BY_FD &&
 			 put_user(w->output, &user->info.info_len))
@@ -134,7 +178,9 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 			err = -EFAULT;
 	}
 	if (resp.action == UKN_INSTALL_FD) {
-		if (cmd != BPF_MAP_CREATE && cmd != BPF_MAP_GET_FD_BY_ID && cmd != BPF_PROG_LOAD)
+		if (cmd != BPF_MAP_CREATE && cmd != BPF_MAP_GET_FD_BY_ID &&
+		    cmd != BPF_PROG_LOAD && cmd != BPF_PROG_GET_FD_BY_ID &&
+		    cmd != BPF_LINK_CREATE && cmd != BPF_LINK_GET_FD_BY_ID && cmd != BPF_OBJ_GET)
 			err = -EPROTO;
 		if (err) {
 			/* Release the guest file without publishing a placeholder. */

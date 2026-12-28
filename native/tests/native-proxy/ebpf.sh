@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir "$tmp/dev" "$tmp/proc"
+mkdir "$tmp/dev" "$tmp/proc" "$tmp/tmp"
 tools="${KSRC:-$HOME/unkernel-linux}/tools"
 objects=()
 for unit in bpf ringbuf libbpf libbpf_utils; do
@@ -15,8 +15,11 @@ for unit in bpf ringbuf libbpf libbpf_utils; do
     objects+=("$tmp/$unit.o")
 done
 cc -static -O2 -Wall -Wextra -Werror -Iguest/src/test -I"$tools/lib/bpf" \
-    -I"$tools/include/uapi" native/tests/native-proxy/ebpf.c guest/src/test/kwbpf.c \
-    guest/src/test/kwring.c -Wl,--gc-sections "${objects[@]}" -o "$tmp/ebpf"
+    -I"$tools/include/uapi" -idirafter "$tools/include" native/tests/native-proxy/ebpf.c guest/src/test/kwbpf.c \
+    guest/src/test/kwring.c guest/src/test/kwhooks.c guest/src/test/kwxdp.c \
+    -Wl,--gc-sections "${objects[@]}" -o "$tmp/ebpf"
+UK_XDP_BUILD="$PWD/native/build" UK_XDP_ROOT="$tmp" UNKERNEL_SO="$PWD/native/build/unix/Release/libunkernel.so" \
+    go -C hosts/go test -count=1 -v -run '^TestNativeXDP$' .
 images=(vmlinux)
 if [[ $(uname -m) == x86_64 ]]; then images+=(vmlinux-hybrid); fi
 for image in "${images[@]}"; do
@@ -30,6 +33,13 @@ for image in "${images[@]}"; do
                 --kernel "native/build/$image$suffix.elf" \
                 --cpus "$cpus" --no-net --no-tty-daemon --stdio pipes --syscall-mount "$tmp:/:rx" \
                 "${opts[@]}" -- /ebpf "$mode" </dev/null
+            if [[ $(uname -m) != x86_64 || $image == vmlinux-hybrid ]]; then
+                timeout -k 5 65 native/build/unkernel-go --dll native/build/unix/Release/libunkernel.so \
+                    --kernel "native/build/$image$suffix.elf" --initrd native/build/base.cpio \
+                    --cpus "$cpus" --no-net --distro none --user root --syscall-mount "$tmp:/rx:rx" \
+                    --syscall-netns=worknet "${opts[@]}" --exec \
+                    "set -e; /usr/bin/kwtest bpf-direct $mode; /rx/ebpf direct $mode" </dev/null
+            fi
             echo "PASS native BPF $image cpus=$cpus $mode"
         done
     done

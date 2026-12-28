@@ -347,7 +347,7 @@ function runCTests(extendedBpf = false) {
 		run(path.join(host, "uk_bpf_pool_test" + exe), [path.join(out, prefix + ".elf")]);
 	}
 	const modes = extendedBpf ? ["ebpf-ring", "ebpf-pool"] : ["ebpf"];
-	if (extendedBpf) modes.push("ebpf-jit", "xdp");
+	if (extendedBpf) modes.push("ebpf-jit", "xdp", "xdp-jit");
 	if (extendedBpf && process.arch === "arm64") modes.push("ebpf-far");
 	for (const smp of [false, true]) {
 		const kernel = path.join(out, prefix + (smp ? "-smp.elf" : ".elf"));

@@ -270,7 +270,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     int smp = !strcmp(test, "smp");
     int abi = !strcmp(test, "abi");
     int ebpf = !strcmp(test, "ebpf");
-    int xdp = !strcmp(test, "xdp");
+    int original = !strcmp(test, "xdp-control");
+    int xdp = original || !strcmp(test, "xdp");
 
     const char *probe = !strncmp(test, "kwsock-", 7) ? test + 7 : NULL;
     char cmdline[160];
@@ -282,7 +283,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
     if (xdp) {
         ops.device_call = xdp_device;
-        cfg.cmdline = "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp";
+        cfg.cmdline = original ? "console=hvc0 rdinit=/usr/bin/kwtest -- xdp-control" :
+                                 "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp";
     }
     if (ebpf) {
         cfg.flags |= UK_CFG_FLAG_BPF_JIT; /* never granted on iOS */
@@ -360,7 +362,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                               strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
             if (xdp) {
-                REQUIRE(xdp_peer_ok() && strstr(c.log, "ok   kwnet XDP"));
+                REQUIRE(!vm->bpf_pool && xdp_peer_ok(original) && (original || strstr(c.log, "ok   BPF hooks")) &&
+                        strstr(c.log, "ok   kwnet XDP"));
             }
             REQUIRE(pressure || probe || (smp || ebpf || xdp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
