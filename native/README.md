@@ -154,13 +154,13 @@ back to `native/build/`. The same kernels work with Linux's 4 KiB and
 macOS's 16 KiB host pages. Guest pages are 4 KiB on both. Rebuild the
 kernels when changing CPU architecture.
 
-The first build fetches Linux and applies the patch series. Docker volumes
-keep the kernel checkout (`/work/src/linux-wasm-kernel`), build tree
+The first build clones the [pinned Linux source](../kernel/README.md#linux-source).
+Docker volumes keep the checkout (`/work/home/.cache/unkernel/src/unkernel-linux`), build tree
 (`/work/build`), tool caches and Linux `node_modules` separate from macOS.
 Set `UK_ARM64_CACHE` to select another volume prefix (defaults to a name
 derived from the checkout path), `UK_ARM64_IMAGE` to change the image name
 or `JOBS` to limit Kbuild parallelism. Run `image` again after Dockerfile
-changes. Use a fresh cache prefix to apply an updated patch series from scratch.
+changes. The build switches the cached checkout when the pin changes.
 
 `fixtures` downloads checksum-pinned release images when absent and preserves
 local distro builds. `deps` installs and verifies the optional QUIC addon on
@@ -227,7 +227,7 @@ kernel/build.sh native
 kernel/build.sh native-smp
 
 # Or point to an existing Linux kernel tree / build cache on WSL2 ext4:
-KSRC=~/.cache/unkernel/src/linux-wasm-kernel \
+KSRC=~/unkernel-linux \
 KW_BUILD=~/.cache/unkernel/build \
 kernel/build.sh native
 ```
@@ -239,19 +239,23 @@ selected automatically (override with `WSL_DISTRO`, `KSRC`, or `KW_BUILD` if nee
 node native/build.mjs kernel
 ```
 
-### Changing device imports or kernel patches
+### Changing device imports or Linux source
+
+Start with a separate clone of [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+and `export KSRC="$HOME/unkernel-linux"` in Linux or WSL2.
 
 1. If you edit `native/tools/gen_device_abi.mjs`, run `node native/build.mjs abi`
    and copy `native/generated/native_devices.c` into `$KSRC/arch/wasm/kernel/native_devices.c`.
-2. Commit kernel changes on branch `kw-arm64-user` in `$KSRC` and export patches
-   with `kernel/build.sh patches`.
-3. Rebuild the kernel with `node native/build.mjs kernel` (or `kernel/build.sh native` in WSL2).
+2. Rebuild with `node native/build.mjs kernel` or `kernel/build.sh native` in WSL2.
+3. Commit the kernel changes in `unkernel-linux`. Once available on `linux-7.3.4`,
+   update `LINUX_COMMIT` in `kernel/build.sh` and rebuild with `KSRC` unset.
 
 ### Environment variables (`native/build.mjs`)
 
 - `CMAKE`: path to `cmake` (auto-detected from `PATH` or Visual Studio 2022).
 - `CONFIG`: `Release` (default) or `Debug`.
 - `WSL_DISTRO`: override the auto-detected WSL2 distro on Windows.
+- `LINUX_REPO` selects a mirror of the kernel repository.
 - `KSRC`, `KW_BUILD`: Linux/WSL2 paths forwarded to `kernel/build.sh native`.
 - `NODE_INCLUDE_DIR`, `NODE_LIB`: override Node.js N-API headers / `node.lib`.
 

@@ -3,8 +3,8 @@
 # Sourced by setup.sh and the kernel/ and guest/ build scripts (bash). Sets:
 #   root, vendor        repository root and its vendor/ directory
 #   build               where the build outputs go: $KW_BUILD (an absolute
-#                       path), default vendor/build; sources, downloads and
-#                       the toolchain stay in vendor/
+#                       path), default vendor/build. Linux sources live
+#                       outside the project. Other tools use vendor/.
 #   zig                 the zig binary ($ZIG, else zig on PATH)
 # and provides real_bin, use_real_host_tools and fetch_verified.
 #

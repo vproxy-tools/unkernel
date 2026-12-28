@@ -127,7 +127,7 @@ Host Linux (L0)
 
 1. **双倍拷贝**：每次同步传输都要经历 `b->data`（内核私有 68 KiB）$\leftrightarrow$ `s->windows[cpu]`（`vmalloc_user` 共享窗口）$\leftrightarrow$ Guest Arena 中的 `frame`（Guest 内核帧），多出一次 68 KiB 内存拷贝。
 2. **脆弱的 `MAP_FIXED` 内存打洞**：[map_pool()](native/runtime/native_spawn.c) 用 `mmap(MAP_SHARED | MAP_FIXED)` 覆盖 Guest Arena 顶部并维护 `pool_gpa`；会话关闭时还必须再用 `MAP_ANONYMOUS | MAP_FIXED` 补洞（[native_spawn.c](native/runtime/native_spawn.c)），否则 Arena 会残留映射空洞。
-3. **复杂的窗口生命周期与清零**：Host 内核模块需维护 `vmalloc_user(cpus * 68 KiB)`、`s->windows`、`s->dirty[]`、窗口 `memzero_explicit()` 清零，Guest 侧需在 `local_irq_save()` 下关中断借用每 vCPU 窗口（[native_transfer.h](kernel/patches/linux/wasm-proxy-native-range-and-positioned-file-I-O.patch)）。
+3. **复杂的窗口生命周期与清零**：Host 内核模块需维护 `vmalloc_user(cpus * 68 KiB)`、`s->windows`、`s->dirty[]`、窗口 `memzero_explicit()` 清零，Guest 侧需在 `local_irq_save()` 下关中断借用每 vCPU 窗口（[native_transfer.h](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_transfer.h)）。
 4. **直接阻塞递归嵌套**：[guest_mmap()](native/module/guest_mmap.h) 出于安全与一致性模型刻意拒绝 `MAP_SHARED`（返回 `-ENODEV`），导致运行在 $U_0$ 内的 $U_1$ 根本无法对 `/proc/unkernel` 的会话 FD 执行 `mmap(MAP_SHARED)`。
 
 #### ABI v8 精简方案：直接用户缓冲区切片传输
@@ -443,7 +443,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
   - 新增 [native/module/guest_ukn.h](native/module/guest_ukn.h)，并在 [native/module/unkernel.c](native/module/unkernel.c) 与 [native/module/guest_fds.h](native/module/guest_fds.h) 接入：中继 `UKN_CREATE`（复用 `UKN_INSTALL_FD`）、`UKN_TRANSFER`（64 KiB 完整读写）、`UKN_BIND_SLOT`（成功后同步 `install_streams()` 并重置 `b->family = b->task` 隔离父层）、`UKN_STAGE_EXEC`（经 `UKN_EXEC_MORE` 自动分块支持 $>64\text{ KiB}$ 参数）、`UKN_SIGNAL`/`UKN_SLOT_STATE`/`UKN_STOP`/`UKN_MEMORY`/`UKN_SET_WAITER`，以及对精确标准 64 位架构锁 BPF 的 `PR_SET_SECCOMP` 幂等识别（非标准过滤仍转发/拒绝）。
   - 静态单元测试 [ukn-relay-r2.c](native/tests/native-proxy/ukn-relay-r2.c)（含 150 KiB 分块 `UKN_STAGE_EXEC`、64 KiB `UKN_TRANSFER`、`getppid()==0` 与 `kill(parent)==-ESRCH` 家族隔离、部分流同步、标准与非标准 seccomp 过滤验证）在 x86-64 与 AArch64 均 100% 通过。
 - **Guest 内核内置 `/proc/unkernel` 中继驱动（R3）**：
-  - 在 Guest 内核新增 `arch/wasm/kernel/native_relay.h`（已导出至 `kernel/patches/linux/wasm-upgrade-native-proxy-to-ABI-v8-and-add-proc-unk.patch`），静态提供 `/proc/unkernel` 与匿名会话 FD，完整实现 `RELAY_RESERVED -> RELAY_ACTIVE`（含 `kwfile_native_token` 校验）、`clone` 双槽链式预留、`UKN_STAGE_EXEC` 链式接力、`UKN_FAULT`/`UKN_DROP_MAP` 令牌映射、waiter 槽位翻译、不可回退 EMU 的 `-EXDEV` 保护以及迭代式会话撕毁。
+  - 在 Guest 内核新增 `arch/wasm/kernel/native_relay.h`，静态提供 `/proc/unkernel` 与匿名会话 FD，完整实现 `RELAY_RESERVED -> RELAY_ACTIVE`（含 `kwfile_native_token` 校验）、`clone` 双槽链式预留、`UKN_STAGE_EXEC` 链式接力、`UKN_FAULT`/`UKN_DROP_MAP` 令牌映射、waiter 槽位翻译、不可回退 EMU 的 `-EXDEV` 保护以及迭代式会话撕毁。
   - 参数化深度 $N$ 测试使用标准 Go CLI 套件 [nest-go.py](native/tests/native-proxy/nest-go.py) 与最内层综合负载 [nest-workload.c](native/tests/native-proxy/nest-workload.c)（在 $U_N$ 内验证 `getppid()==0`、4 线程 `pthread`+`futex`、192 KiB 文件 I/O 与私有 `mmap` 缺页、管道与 Unix `socketpair`+`poll`、80 KiB 超大参数多块 `UKN_STAGE_EXEC` 重执行、`Native -> EMU` 回落 `/bin/busybox`，以及纯 CPU + 匿名 `mmap` 基准）。
 
 ### 标准 Go CLI（`unkernel` + `libunkernel.so`）递归套娃补齐与双平台验收（2026-12-23）
@@ -451,7 +451,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
 为使标准动态链接 Go CLI `unkernel`（含 `dlopen("libunkernel.so")`、纯 Go NAT 与交互式 PTY）无需任何修改即可直接递归嵌套运行，补齐了以下四项内核与模块能力：
 
 1. **`eventfd` / `eventfd2` 代理**（Go 运行时 `netpollinit` 必需）：
-   - Host `native/module/`（[unkernel.c](native/module/unkernel.c)、[guest_fds.h](native/module/guest_fds.h)、[guest_wait.h](native/module/guest_wait.h)）与 Guest 内核（`fs/eventfd.c` `uk_native_eventfd_file()`、`arch/wasm/kernel/native_wait.h`、`native_user.c`，已导出至 `kernel/patches/linux/wasm-proxy-native-eventfd-termios-set-and-uname.patch`）统一经 `UKN_INSTALL_FD` 协调安装 Guest `eventfd`，支持 `EFD_CLOEXEC` / `EFD_NONBLOCK` / `EFD_SEMAPHORE` 与跨线程 `epoll` 唤醒。
+   - Host `native/module/`（[unkernel.c](native/module/unkernel.c)、[guest_fds.h](native/module/guest_fds.h)、[guest_wait.h](native/module/guest_wait.h)）与 Guest 内核（`fs/eventfd.c` `uk_native_eventfd_file()`、`arch/wasm/kernel/native_wait.h`、`native_user.c`）统一经 `UKN_INSTALL_FD` 协调安装 Guest `eventfd`，支持 `EFD_CLOEXEC` / `EFD_NONBLOCK` / `EFD_SEMAPHORE` 与跨线程 `epoll` 唤醒。
 2. **交互式终端 `TCSETS*` / `TCSETS2*` 与 `uname` 代理**：
    - 在 Host 模块与 Guest `native_ioctl()` 中补齐 `TCSETS`/`TCSETSW`/`TCSETSF`/`TCSETS2`/`TCSETSW2`/`TCSETSF2`，使多层交互式 `unkernel`（`term.MakeRaw` / `term.Restore` 与 `TIOCGWINSZ`）可逐层透传原始终端与窗口尺寸；补齐 `uname()` 代理以返回 Guest `utsname`。
 3. **Linux ≥ 6.10 独立伪文件系统支撑可执行 Guest `.so` 私有映射**：
@@ -478,7 +478,7 @@ if (rb && rb->state == RELAY_ACTIVE) {
    - [include/uk_native.h](include/uk_native.h)：将 `UKN_MAX_TASKS` 从 `4096U` 提升至 `262144U`；[native/runtime/native_spawn.c](native/runtime/native_spawn.c) 默认 `UK_NATIVE_TASK_LIMIT` 从 `128` 提升至 `4096`。
    - Host `unkernel.ko`（[unkernel.c](native/module/unkernel.c)、[guest_transport.h](native/module/guest_transport.h)、[guest_process.h](native/module/guest_process.h)）：移除 `s->stop_targets` 与 `kvmalloc_array(s->task_limit)` 预分配，改以 `s->member_count` 动态计算信号数组并按 64 项固定栈批次分批终止；`bindings` 哈希表由 64 桶扩至 1024 桶。
    - Runtime（[native_spawn.c](native/runtime/native_spawn.c)）：`records`（初始 64）与事件队列（初始 256）改为按需倍增至上限；`wait_session()` 使用固定 65 项 `pollfds` 窗口（不再按 `task_limit` 分配）。
-   - Guest 内核（`arch/wasm/kernel/native_user.c`，已导出至 `kernel/patches/linux/wasm-scan-native_tasks-xarray-on-shutdown-instead-of.patch`）：将关机阶段的 `0..task_limit` 线性扫描改为 `xa_for_each_start(&native_tasks, ...)` 活跃项遍历。
+   - Guest 内核（`arch/wasm/kernel/native_user.c`）：将关机阶段的 `0..task_limit` 线性扫描改为 `xa_for_each_start(&native_tasks, ...)` 活跃项遍历。
 2. **非 root 启动 `unkernel`（移除运行期 `sudo` 依赖）**：
    - [native/module/unkernel.c](native/module/unkernel.c) 新增 `uid`、`gid`、`mode` 模块参数（默认 `uid=0 gid=0 mode=0600`，校验仅允许 `0600`–`0666` 且属主必有读写），通过 `proc_set_user()` 设置 `/proc/unkernel` 属主；`create_session()` 改以 `FMODE_READ | FMODE_WRITE` 结合 `inode_permission(file_mnt_idmap(file), file_inode(file), MAY_READ | MAY_WRITE)` 校验当前进程凭证，既允许获授权普通用户直接无 `sudo` 启动 `unkernel`，又保留降权后继承控制 FD 不可越权创建会话（`EPERM`）的安全不变量。
 3. **双平台验收（[dynamic-limit-nonroot.py](native/tests/native-proxy/dynamic-limit-nonroot.py) + [high-threads.c](native/tests/native-proxy/high-threads.c) + [limits.py](native/tests/native-proxy/limits.py) + 全量回归，2026-12-23）**：

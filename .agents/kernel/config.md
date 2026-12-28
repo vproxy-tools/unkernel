@@ -3,7 +3,7 @@
 ## Rules
 
 - `arch/wasm/configs/kw_defconfig` is a hand-written list of explicit
-  choices, and the last patch of the UP series. Never replace it with
+  choices in the external kernel tree. Never replace it with
   `savedefconfig` output. `kw_smp.config` adds the SMP options (smp.md).
 - build.sh reruns `make kw_defconfig` (plus `kw_smp.config` for SMP)
   whenever a fragment is newer than `$KOUT/.config`, which overwrites any

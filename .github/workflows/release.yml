@@ -39,9 +39,9 @@
 # even when a later step fails):
 #   toolchain   the patched wasm-ld (~1 h to build on a 2-core runner);
 #               key: LLVM commit, kernel/patches/llvm
-#   linux-src   the patched kernel tree; key: base commit, kernel/patches/linux
+#   linux-src   external unkernel-linux checkout keyed by its pinned commit
 #   kernel-out  the UP and SMP kernel build directories, reused only with
-#               the same tree (same patches, clang and fake-llvm wrapper), so
+#               the same tree (same Linux commit, clang and fake-llvm wrapper), so
 #               Kbuild rebuilds incrementally and never from a different source
 #   downloads   Binaryen, the base's busybox, the Alpine and Debian root file
 #               systems, erofs-utils, lz4 and zstd (checksums are verified
@@ -169,7 +169,8 @@ jobs:
         id: keys
         run: |
           {
-            echo "linux=$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)"
+            echo "linux=$(sed -n 's/^LINUX_COMMIT=//p' kernel/build.sh)"
+            echo "linux_path=${XDG_CACHE_HOME:-$HOME/.cache}/unkernel/src/unkernel-linux"
             echo "llvm=$(sed -n 's/^LLVM_COMMIT=//p' kernel/build.sh)"
             echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
@@ -213,14 +214,13 @@ jobs:
           key: downloads-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/**/pins.sh', 'gl/wasm/pins.sh', 'vk/pins.sh') }}
           restore-keys: downloads-
 
-      # Exact key only: build.sh never re-applies the series on an existing
-      # kw-arm64-user branch, so a tree with other patches must not be restored.
+      # Restore the exact Linux revision so source and output timestamps agree.
       - name: Restore the kernel tree
         id: linux-src
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: vendor/src/linux-wasm-kernel
-          key: linux-src-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/patches/linux/**') }}
+          path: ${{ steps.keys.outputs.linux_path }}
+          key: linux-src-${{ steps.keys.outputs.linux }}
 
       # Only from a build of the same tree (exact linux-src key above), so
       # file times order correctly and make rebuilds what changed.
@@ -231,8 +231,8 @@ jobs:
           path: |
             vendor/build/kernel
             vendor/build/kernel-smp
-          key: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
-          restore-keys: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-
+          key: kernel-out-${{ steps.keys.outputs.clang }}-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/tools/fake-llvm/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
+          restore-keys: kernel-out-${{ steps.keys.outputs.clang }}-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/tools/fake-llvm/**') }}-
 
       - name: Drop a kernel build that does not match the tree
         if: steps.linux-src.outputs.cache-hit != 'true'
@@ -261,7 +261,7 @@ jobs:
         if: steps.linux-src.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: vendor/src/linux-wasm-kernel
+          path: ${{ steps.keys.outputs.linux_path }}
           key: ${{ steps.linux-src.outputs.cache-primary-key }}
       - name: Save the kernel build
         if: steps.kernel-out.outputs.cache-hit != 'true'

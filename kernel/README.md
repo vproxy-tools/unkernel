@@ -11,9 +11,31 @@ reference for changing anything here is in `.agents/` (start at
 | Path | What |
 | --- | --- |
 | `build.sh` | every kernel-side build step (below) |
-| `patches/linux/` | the kernel series on Linux v7.3.4 (`7595a62d45e`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow) |
 | `patches/llvm/` | the wasm-ld patches (.agents/toolchain.md) |
 | `tools/` | `bundle.mjs` (the bundle), `kwdiff.mjs` (the UP-to-SMP patch), `kwsparse.mjs`, `fake-llvm/` (Kbuild's toolchain wrapper), `env.sh` (host tools and the build helpers) |
+
+## Linux source
+
+Wasm and Native builds share a Git clone of
+[unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+outside the project. The first build clones `LINUX_BRANCH` and checks out the
+exact `LINUX_COMMIT` from `build.sh`. The default path is
+`~/.cache/unkernel/src/unkernel-linux`. Set `XDG_CACHE_HOME` to change the
+cache root or `LINUX_REPO` to use a mirror. A matching checkout works offline.
+When the pin changes, the build fetches any missing commits. It only switches
+the cached checkout if it is clean and has a detached HEAD.
+
+```sh
+kernel/build.sh source                 # prepare just the source and print its path
+git -C "$(kernel/build.sh source)" rev-parse HEAD
+KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
+```
+
+For development, point `KSRC` at an existing external Git checkout. The
+build uses its current state, including local edits, and leaves its branch
+and files alone. Keep both copies of `kw_emu.h` in sync. To adopt an update,
+set `LINUX_COMMIT` to the full commit ID once it is available on the branch,
+then build without `KSRC`.
 
 ## Build
 
@@ -23,6 +45,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | Step | Output |
 | --- | --- |
 | `toolchain` | `wasm-ld` from LLVM 22.1.8 with `patches/llvm/` (clang 22 comes from the system; .agents/toolchain.md) |
+| `source` | the external Linux checkout used by all kernel builds |
 | `binaryen` | Binaryen 133 in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
 | `kernel` | the UP kernel `vendor/build/kernel/vmlinux` (wasm64) with kwemu from `zig-out/lib/libkwemu.a`, then `lower` and the bundle; the quick loop |
 | `native` | the Native UP x86_64 or AArch64 PIE kernel `native/build/vmlinux.elf` or `vmlinux-hybrid.elf` on x86-64 with `KW_NATIVE_HYBRID=1`. Emulation builds include `native/build/base.cpio`; see [native/README.md](../native/README.md) |

@@ -14,9 +14,9 @@
 #   ./setup.sh --check   only check prerequisites
 #
 # Environment: JOBS=n (parallelism), ZIG=/path/to/zig, KWEMU_JIT=0 (kwemu
-# without its JIT tier), KW_SMP=0 (no SMP kernel; see kernel/build.sh). Downloads go to
-# vendor/ (gitignored); nothing is installed outside the repository and
-# nothing runs as root. Missing system packages are reported, not installed.
+# without its JIT tier), KW_SMP=0 (no SMP kernel; see kernel/build.sh). The Linux checkout
+# uses the external user cache or KSRC. Other downloads go to vendor/.
+# Nothing runs as root. Missing system packages are reported, not installed.
 set -euo pipefail
 
 . "$(dirname "$0")/kernel/tools/env.sh"   # root, vendor, zig, real_bin, ...
@@ -78,7 +78,7 @@ check() {
 	for t in clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do
 		tool "$t" "part of LLVM (clang, lld, llvm packages)" && note "$t" ok
 	done
-	for t in cmake ninja gcc make flex bison bc m4 python3 git curl tar gzip bzip2 xz zstd sha256sum; do
+	for t in cmake ninja gcc make flex bison bc m4 python3 git flock curl tar gzip bzip2 xz zstd sha256sum; do
 		tool "$t" && note "$t" ok
 	done
 	for t in mke2fs debugfs e2fsck; do

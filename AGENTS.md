@@ -18,7 +18,7 @@ programs).
 
 | File | Covers |
 | --- | --- |
-| [.agents/kernel.md](.agents/kernel.md) | kernel tree and patch workflow, `kw_emu.h` contract, memory model, JSPI, host imports, IRQs, arm64 user ABI, the two builds and two kernels; `.agents/kernel/` holds SMP, parking and snapshots, devices, config, kernel tests, guest images |
+| [.agents/kernel.md](.agents/kernel.md) | kernel checkout and update workflow, `kw_emu.h` contract, memory model, JSPI, host imports, IRQs, arm64 user ABI, the two builds and two kernels; `.agents/kernel/` holds SMP, parking and snapshots, devices, config, kernel tests, guest images |
 | [.agents/a64.md](.agents/a64.md) | the AArch64 CPU (src/a64): layout, group-file conventions, adding instructions, tests; `.agents/a64/` holds instruction semantics and the coverage tool (`isa.md`), the decoded-op tier (`tier.md`), the JIT (`jit.md`), numbers, rejected designs and levers (`performance.md`) |
 | [.agents/kwemu.md](.agents/kwemu.md) | the ISA-neutral core: MMU and TLBs, block cache, JIT core (regions, invariants, SMP, compile window, host contract), softfloat, measuring, rejected designs |
 | [.agents/js.md](.agents/js.md) | the SDK (`js/`): rules, build checks, disks, network stack and Wisp |
@@ -45,9 +45,9 @@ Run the quick check for what you changed (testing.md, Quick checks); the
 full matrix is for releases or when asked. Do not run the browser tests
 (`web/test/`) unless asked.
 
-`vendor/` (gitignored) holds the kernel tree `vendor/src/linux-wasm-kernel`
-(branch `kw-arm64-user`), `vendor/src/llvm22`, the toolchain and all build
-outputs; `kernel/patches/` is the only durable record of those branches.
+`kernel/build.sh source` prepares the external [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux)
+checkout and prints its path. `vendor/` (gitignored) holds `vendor/src/llvm22`,
+the toolchain and build outputs. Keep wasm-ld changes in `kernel/patches/llvm/`.
 
 ## Easy to break
 
@@ -66,9 +66,9 @@ These cut across areas; each area file lists its own invariants.
 
 ## Changing things
 
-- **Kernel**: commit on `kw-arm64-user` in `vendor/src/linux-wasm-kernel`
-  (a fixup of the patch it changes), then `kernel/build.sh patches`
-  (kernel.md).
+- **Kernel** edits belong in a separate `unkernel-linux` clone on `linux-7.3.4`.
+  Test with `KSRC=/path/to/unkernel-linux`. Once the kernel commit is
+  available upstream, update `LINUX_COMMIT` in `kernel/build.sh` (kernel.md).
 - **wasm-ld**: commit in `vendor/src/llvm22`, run `kernel/build.sh
   toolchain`, and re-export (toolchain.md).
 - **Guest image**: `kernel/build.sh base` (the base initramfs and the
@@ -81,11 +81,11 @@ These cut across areas; each area file lists its own invariants.
 ## Conventions
 
 - Commit messages are imperative sentences, optionally prefixed with an
-  area (`web: `); kernel patches use kernel style (kernel.md). No
+  area (`web: `); kernel commits use kernel style (kernel.md). No
   `Signed-off-by` lines.
 - New files get an SPDX header and a copyright line: GPL-2.0-or-later,
   except MIT for JavaScript (`js/`, `web/`, SDK tests) and GPL-2.0-only
-  for kernel patches.
+  for Linux kernel changes.
 - If a change contradicts a statement in a doc, fix that statement in the
   same commit. Do not audit the docs or document new details unless asked.
   Docs describe the current state (no history, no commit hashes); date

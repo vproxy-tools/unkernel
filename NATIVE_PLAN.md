@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | **1. 内核镜像构建环境** | 在 Linux 环境构建 `vmlinux.elf` 和 `base.cpio`，在目标 host 工具链下构建运行库和绑定 | Windows 使用 WSL2，macOS 可使用 Linux arm64 容器。内核源码和 Kbuild 输出放在支持 POSIX 语义的 Linux 文件系统中。 |
 | **2. Windows 首选工具链** | **MSVC (`cl.exe` + `ml64.exe`) 或 Clang-MSVC** | 与 Windows Node.js `24.19.0` N-API 原生 100% 兼容；配合 VEH 诊断 + `llvm-symbolizer` 定位内核 ELF 符号 |
-| **3. 内核树架构目录** | 在现有 **`arch/wasm`** 下新增 **`CONFIG_KW_NATIVE`**（命令行传 `KW_NATIVE=x86_64` 或 `KW_NATIVE=aarch64`） | 最大复用 arm64 uapi/signal/ptrace/mm 与现有补丁；`KW_NATIVE=` 确保 Kconfig 探测前即切好 `--target` |
+| **3. 内核树架构目录** | 在现有 **`arch/wasm`** 下新增 **`CONFIG_KW_NATIVE`**（命令行传 `KW_NATIVE=x86_64` 或 `KW_NATIVE=aarch64`） | 最大复用 arm64 uapi/signal/ptrace/mm 与现有内核实现；`KW_NATIVE=` 确保 Kconfig 探测前即切好 `--target` |
 | **4. 跨平台上下文切换** | **零 Boost 依赖双层极简汇编**（覆盖 `win-x64` / `linux-x64` / `linux-aarch64` / `macos-aarch64`） | **已取消 `-ffixed-r15` 依赖**（实测 Clang 21.1.8 不支持）；`__switch_to_asm` 正常保存/恢复全部 ABI 非易失寄存器 |
 | **5. 内核镜像交付方式** | 桌面平台通过 `uk_create()` 指定外置 ELF 路径。iOS 方案在构建时将 ELF 转为随应用签名的 Framework。 | 两种路径均校验内部 ABI 和镜像能力。桌面平台可独立替换 UP/SMP/Debug 镜像。 |
 | **6. Per-CPU / `current` 寻址** | **UP：实例私有全局 `uk_boot_cpu`；SMP：对齐内核栈底 `+0x08` 定位**（保留 `+0x00` 给 Linux `STACK_END_MAGIC`） | 零编译器特殊 flag、零 Zig/汇编冲突，兼容 Linux 原生栈溢出检测，x86_64 与 aarch64 通用 |
@@ -91,7 +91,7 @@
 | 1 | **P0** | `NATIVE_PLAN` 旧方案 | WSL2 下 `clang 21.1.8` 实测 `-ffixed-r15` 直接报错 `unknown argument`。 | 取消固定寄存器假设；UP 用 `uk_boot_cpu`，SMP 用对齐内核栈底（`sp & ~(THREAD_SIZE - 1)`）取 `current` 与 `cpu`。 |
 | 2 | **P0** | ELF ↔ DLL 边界 | 实测 ELF 直接调用 DLL 的 `uk_arch_yield` 会报 `undefined symbol`；缺少内部版本/能力校验。 | 新增 `include/uk_runtime_abi.h`，通过 `uk_boot_info->yield_entry` 函数指针注入切出入口，并在 ELF 中嵌入能力元信息节（`.note.unkernel`）。 |
 | 3 | **P0** | `js/core/display.ts:249`<br>`shm.ts:434` / `block.ts:218` | JS 设备与调用方可能跨 `destroy()` 持有外部 `ArrayBuffer` 视图；且实测 `new Uint8Array(arena, rwStart, len).buffer` 仍可反查完整底层 `ArrayBuffer` 并触碰 Guard/`RX`/`RO` 页导致进程崩溃。 | `uk_arena_t` 引用计数与 `uk_vm_t` 分离 + N-API finalizer 释放 + `destroy()` 时调用 `napi_detach_arraybuffer()`；内部设备使用全量 Arena，**对外零拷贝接口必须构造绑定 RW 子区间的独立 External `ArrayBuffer`（共享 Arena 引用计数并纳入 detach），无法做到时返回副本**。 |
-| 4 | **P0** | `wasm-kwcam...patch:262` | 扫描全部补丁共 **64 个** `wasm_driver_*` 导入，含 2 个 6 参和 **1 个 7 参**（`wasm_driver_camera_stream`），6 参数接口无法覆盖。 | 改为结构化 `uk_device_req_t`（`args[8]`），并由一份声明式设备清单自动生成 C 包装、TS 分发与第二阶段 Go 绑定。 |
+| 4 | **P0** | `drivers/media/platform/kwcam.c` | 扫描内核源码共 **64 个** `wasm_driver_*` 导入，含 2 个 6 参和 **1 个 7 参**（`wasm_driver_camera_stream`），6 参数接口无法覆盖。 | 改为结构化 `uk_device_req_t`（`args[8]`），并由一份声明式设备清单自动生成 C 包装、TS 分发与第二阶段 Go 绑定。 |
 | 5 | **P0** | `page.h:2009` / `wasi.h:3694`<br>`prof.c:7761` / `kwblk.c:301`<br>`fault.c:10528` / `tlb.c:10797`<br>`kwshm.c:404` / `kwusb.c:569` | 方案 B（`VA = PA + uk_phys_base`）下的完整地址转换清单：`virt_addr_valid` 比较范围错、`wasi_ptr` 4GiB panic、`kw_prof` 截断 `u32`、**`kwblk_reap()` 异步返回的 GPA 须 `__va()` 还原且保留 `0 → NULL`**、`fault.c:10528` 缺 `__va()`、`tlb.c` 硬编码 `phys_base=0`、`kwshm` 截断 `u32`、`kwblk`/`kwusb` 需统一传 `__pa()`。 | 统一封装带边界检查的 `uk_ptr_to_gpa()` 与 `uk_gpa_to_ptr()`；在 M1/M2 增加强制 `arena_base > 4 GiB` 的专项回归测试。 |
 | 6 | **P0** | `arch/wasm/include/asm/string.h:3117` | `memset`/`memcpy`/`memmove` 调 `__builtin_mem*`，Native x86_64 下会导致无限递归。 | Native 下取消 `__HAVE_ARCH_MEM*`，复用 Linux `lib/string.c`。 |
 | 7 | **P0** | `vmlinux.lds.S` + `mm/init.c` | `DISCARDS` 会吞掉 `.dynamic`/`.rela.dyn`；未定义 `__weak` 可能生成 `R_X86_64_GLOB_DAT`；`free_initmem()` 毒化 `PAGE_EXECUTE_READ` 页会触发 `EXCEPTION_ACCESS_VIOLATION`。 | 显式保留 `.dynamic`/`.rela.dyn`/`.got`；Loader 同时支持 `RELATIVE` 与 `GLOB_DAT`（`SHN_UNDEF`+`STB_WEAK` 填 0）；`CONFIG_KW_NATIVE` 下定义空 `free_initmem()`。 |
@@ -410,13 +410,14 @@ static inline void *uk_gpa_to_ptr(uint64_t gpa)
 ## 5. 项目目录结构与修改清单
 
 ```text
+unkernel-linux/                    # 独立仓库，由主仓库 kernel/build.sh 锁定版本
+├── arch/wasm/                     # CONFIG_KW_NATIVE、启动、上下文切换与系统调用代理
+├── drivers/                       # kwblk、kwshm、kwusb 等设备驱动
+├── fs/kwfile.c                    # kwfilefs
+├── net/kwsock.c                   # Host socket
+└── scripts/Makefile.clang         # Native 编译目标
+
 unkernel/
-├── kernel/patches/linux/          # [改] arch/wasm 下新增 CONFIG_KW_NATIVE 补丁
-│   # 含：Kconfig (KW_NATIVE, KW_PARK=bool), Makefile, vmlinux.lds.S (保留 .note.unkernel/.dynamic/.rela.dyn/.got),
-│   # asm/{asm,current,irqflags,linkage,page,processor,string,thread_info,wasi,wasm}.h,
-│   # kernel/{asm-offsets.c,head.S,entry.S,process.c,setup.c,host.c,irq.c(全原子 xchg),irqflags.c,random.c,prof.c,smp.c,wait.c,traps.c},
-│   # mm/{fault.c,init.c(空 free_initmem),tlb.c}, scripts/Makefile.clang (KW_NATIVE=x86_64),
-│   # drivers/{block/kwblk.c(submit __pa + reap __va), misc/kwshm.c, usb/host/kwusb.c, 其余 kw* 驱动薄封装}
 ├── build.zig & src/cpu/core.zig   # [改] M1: freestanding PIC no-red-zone libkwemu.a；M5: core.smp + tier.zig 内存序审计
 ├── include/
 │   ├── uk_device_req.h            # [新] Layer 1 & Layer 2 共享的 uk_device_req_t 公共定义与静态断言
@@ -607,7 +608,7 @@ unkernel/
 
 ## 9. iOS AArch64 适配方案
 
-**目标**是在应用内运行 Native Linux 和 kwemu，首版必须提供**可交互终端和 guest 联网**。保留连续的 guest 物理地址空间（Arena），允许同一份签名镜像在创建 VM 时选择 RAM 大小，并将 Linux 不再使用的完整 host 页归还给 iOS。内核补丁与签名打包已接入，运行库和应用接入见下文。
+**目标**是在应用内运行 Native Linux 和 kwemu，首版必须提供**可交互终端和 guest 联网**。保留连续的 guest 物理地址空间（Arena），允许同一份签名镜像在创建 VM 时选择 RAM 大小，并将 Linux 不再使用的完整 host 页归还给 iOS。内核源码与签名打包已接入，运行库和应用接入见下文。
 
 **应用标识与真机迭代。** 原型验证、日常开发和正式应用统一使用 Bundle ID `io.vproxy.unkernel`，显示名称为 `unkernel`。真机始终覆盖安装，测试结束后保留应用，不另建测试 ID、不卸载。首次联网由用户授权，后续自动化不依赖用户在场。测试数据盘与用户数据盘分开存放。
 
@@ -693,11 +694,11 @@ Linux 将页面放回伙伴分配器后，host 仍可能保留其物理内存。
 
 ### 9.5 iOS 正式接入里程碑（I0 → I5）
 
-首版按每份签名内核映射同时运行一个 VM 设计。以下阶段按顺序验收。第 9.4 节的原型数据用于对照，验收使用仓库中的正式构建、内核补丁和 Runtime。真机验收统一使用开发签名，每次测试记录机型、系统版本、镜像哈希及 VM 配置。正常关机用例须同时取得应用启动标记、预期的 Linux 测试结果、完好的栈 Canary 和 `halt=0`，任一缺失即判失败。
+首版按每份签名内核映射同时运行一个 VM 设计。以下阶段按顺序验收。第 9.4 节的原型数据用于对照，验收使用仓库中的正式构建、内核源码和 Runtime。真机验收统一使用开发签名，每次测试记录机型、系统版本、镜像哈希及 VM 配置。正常关机用例须同时取得应用启动标记、预期的 Linux 测试结果、完好的栈 Canary 和 `halt=0`，任一缺失即判失败。
 
 #### I0 · 内核构建、启动配置与签名打包
 
-将相对栈寻址和空闲页报告纳入内核补丁，更新[内部 Runtime ABI](include/uk_runtime_abi.h) 的版本、镜像标志和启动配置位。接入 AArch64 ELF 到 Mach-O Framework 的转换与校验。
+将相对栈寻址和空闲页报告纳入内核源码，更新[内部 Runtime ABI](include/uk_runtime_abi.h) 的版本、镜像标志和启动配置位。接入 AArch64 ELF 到 Mach-O Framework 的转换与校验。
 
 **验收标准**
 

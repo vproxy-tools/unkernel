@@ -240,6 +240,6 @@ Windows、macOS、iOS 没有实现下表所需的资源转换或状态管理，�
 
 ## 实现和测试
 
-- [guest 内核分流](kernel/patches/linux/wasm-route-selected-INET-sockets-to-native-hosts.patch) 中的 `kwsock_setsockopt` 和 `kwsock_getsockopt` 决定哪些选项在 guest 处理，哪些交给 host。
+- [guest 内核分流](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/net/kwsock.c) 中的 `kwsock_setsockopt` 和 `kwsock_getsockopt` 决定哪些选项在 guest 处理，哪些交给 host。
 - [host 库选项策略](hosts/syscall/socket/socket.c) 中的 `option_call` 统一处理选项字节，`linux_flat_option` 列出 Linux 字节透传例外。具体适配见 [POSIX](hosts/syscall/socket/posix.c) 和 [Winsock](hosts/syscall/socket/win32.c)。
 - 回归用例见 [guest 选项测试](guest/src/test/kwsock_options.h)、[UDP 测试](guest/src/test/kwsock_udp.h) 和 [host 接口测试](hosts/syscall/tests/options.py)。接口约定见 [HOST_SYSCALL.md](HOST_SYSCALL.md#socket-选项分流)。

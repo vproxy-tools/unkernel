@@ -9,14 +9,15 @@ are the npm package [`unkernel`](https://www.npmjs.com/package/unkernel),
 the GitHub release's assets and the page. unkernel's own code is
 GPL-2.0-or-later ([LICENSE](LICENSE)), its SDK and page MIT
 ([LICENSE-MIT](LICENSE-MIT)); the source of everything below, and how it is
-built, is at <https://github.com/pithings/unkernel>.
+built, is listed below or in <https://github.com/vproxy-tools/unkernel>.
 
 ## The kernel bundle (`unkernel.wasm`)
 
-- **Linux** 7.3, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
-  the stable tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
-  whose `arch/wasm` grew from [linux-wasm](https://github.com/joelseverin/linux-wasm)
-  by Joel Severin.
+- **Linux** 7.3.4, GPL-2.0 ([LICENSE](LICENSE) has the text).
+  [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+  contains the kernel source. `LINUX_COMMIT` in [kernel/build.sh](kernel/build.sh)
+  selects the exact revision. Its `arch/wasm` grew from
+  [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin.
 - **BusyBox** 1.37.0, GPL-2.0: Alpine Linux's `busybox-static` package
   (pinned in [guest/base/pins.sh](guest/base/pins.sh)), in the base
   initramfs. Its source is at <https://busybox.net> and in Alpine's

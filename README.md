@@ -1028,6 +1028,11 @@ pnpm install && pnpm dev   # the web page at http://localhost:8080
 zig build test          # emulator tests
 ```
 
+The first kernel build clones [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+into `~/.cache/unkernel/src/unkernel-linux` and checks out the commit pinned
+in `kernel/build.sh`. Run `kernel/build.sh source` to prepare it separately.
+See [Linux source](kernel/README.md#linux-source) for mirrors and local development with `KSRC`.
+
 The build makes the kernel bundle `vendor/build/bundle/unkernel.wasm` and
 the distro images `vendor/build/distro/{alpine,debian}.erofs` with their
 index `distros.json`; a source checkout uses those and never downloads
@@ -1074,9 +1079,8 @@ Thanks to:
 
 ## 📄 License
 
-Everything is open source: the kernel patches, the emulator and its JIT,
-the patched linker, the SDK and the page. `./setup.sh` rebuilds the kernel
-file from source.
+The Linux kernel, emulator, JIT, patched linker, SDK and page are all
+open source. `./setup.sh` rebuilds the kernel file from source.
 
 The project is GPL-2.0-or-later ([LICENSE](LICENSE)) unless a file says
 otherwise. The JavaScript SDK and page (`js/`, `web/`, SDK tests) are MIT
@@ -1092,9 +1096,8 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.4 plus
-[kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
-linux-wasm's). Those patches and
-`kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in
+[kernel source](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+is based on Linux 7.3.4 and linux-wasm's `arch/wasm`. The kernel changes
+and `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in
 `kernel/patches/llvm` follow LLVM's license (Apache-2.0 WITH
 LLVM-exception).

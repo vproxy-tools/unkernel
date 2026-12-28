@@ -11,6 +11,7 @@
 //   CONFIG=Release|Debug CMake build configuration (default: Release)
 //   WSL_DISTRO=...       Override the auto-detected WSL2 distro on Windows
 //   KSRC=...             Linux kernel tree path in Linux/WSL2 (optional; kernel/build.sh defaults to ~/.cache/unkernel)
+//   LINUX_REPO=...       Optional unkernel-linux mirror accessible from Linux/WSL2
 //   KW_BUILD=...         Kernel build output root in Linux/WSL2 (optional)
 //   NODE_INCLUDE_DIR=... Override Node N-API headers dir for hosts/node
 //   NODE_LIB=...         Override node.lib path on Windows for hosts/node
@@ -285,7 +286,9 @@ function linuxBuild(step, hybrid = process.env.KW_NATIVE_HYBRID === "1") {
 		const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
 		const cmd = `cd ${shQuote(wslRoot)} && ${envPrefix}${script}`;
 		console.log(`Running in WSL2 (${wslDistro}): ${cmd}`);
-		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd]);
+		const env = { ...process.env };
+		if (env.LINUX_REPO) env.WSLENV = [env.WSLENV, "LINUX_REPO/u"].filter(Boolean).join(":");
+		run("wsl", ["-d", wslDistro, "--", "bash", "-ic", cmd], { env });
 	} else {
 		run("bash", ["-c", hybrid ? `KW_NATIVE_HYBRID=1 ${script}` : script]);
 	}

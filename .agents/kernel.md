@@ -12,70 +12,29 @@ break. Longer topics are in `.agents/kernel/`:
 | [kernel/tests.md](kernel/tests.md) | kwtest and abitest coverage, other checks, debugging |
 | [kernel/guest.md](kernel/guest.md) | the base initramfs and its shell, the kw layer, the Alpine and Debian images, guest tools and shims |
 
-## Tree and patch workflow
+## Linux source and updates
 
-`vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per
-patch in `kernel/patches/linux/`, applied in the order of its `series`
-file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
-branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
-more history; `LINUX_REPO` names where the base comes from); it warns
-when the checked-out HEAD of `KSRC` has another number of commits than
-the series has patches.
+`kernel/build.sh` pins [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)
+with `LINUX_BRANCH` and `LINUX_COMMIT`. Run `kernel/build.sh source` to
+prepare the external cache and print its path. The cache is shared by
+Native and Wasm builds. Keep it clean and detached at the selected revision.
+`LINUX_REPO` can point to a mirror with the same branch and commits.
 
-`arch/wasm` grew from Joel Severin's linux-wasm series (`joelseverin/linux`,
-branch `wasm-7.0`); nothing is fetched from that fork. The first two
-patches (the arch panic hook, modpost on Wasm) are his as they were, and
-the arch patch, which keeps about a quarter of its lines from his port,
-names him in a `Co-developed-by` trailer (keep it when rewording that
-patch). The virtio-gpu damage-clip backports keep their upstream author,
-the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
-is minchenlee's, and every other patch
-is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
-so new commits are too).
+Clone a separate development checkout once. Run the build from this repository.
 
 ```sh
-cd vendor/src/linux-wasm-kernel
-git commit -a          # a new patch, or `git commit --fixup X` and then
-                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 7595a62d45e
-cd ../../..
-kernel/build.sh kernel
-kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
+git clone --branch linux-7.3.4 https://github.com/vproxy-tools/unkernel-linux.git "$HOME/unkernel-linux"
+KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
 ```
 
-- One patch per piece, in this order: generic changes (Joel's two, stock
-  LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
-  with it, percpu-km with it, BPF arena
-  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
-  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
-  device filters only), 9p `metatimeout`, the kthread park
-  points, the random vmfork reseed, the sched, kthread, workqueue and
-  csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
-  configurable default conntrack hash size and number of dummy
-  devices, the switches for
-  DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
-  damage-clip backports and capset wait); the arch (everything in
-  `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
-  ABI, parking and snapshots, pc sampling); each driver, with its SMP
-  part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
-  kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
-- A fix or an extension of a piece is a `git commit --fixup` of its patch,
-  autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
-  add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
-  add kw_defconfig`. A new piece (a driver, a generic change) is a new
-  patch placed with its kind, with a kernel-style subject (`wasm: ...`);
-  its config options go in the `kw_defconfig` patch. Each patch need not
-  build on its own; the whole series must. Keep the commit messages
-  describing what the patch does now, not how it got there.
-- The export is deterministic so that a change shows only in the patch
-  it changes: file names without numbers (the order is `series`), a zero
-  commit hash, no git version signature and no `index` lines, with the
-  diff options fixed whatever the git config says. Rewording a subject
-  renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
-  1 when DIR is not the export.
-- To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
-  built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
+- Commit kernel changes in `unkernel-linux` with a kernel-style subject.
+  Keep the original author and attribution trailers when reworking commits.
+  `arch/wasm` grew from Joel Severin's linux-wasm port. Preserve his
+  `Co-developed-by` trailer and the authorship of the virtio-gpu backports,
+  Greg Bell's BPF arena change and minchenlee's FUSE readdir change.
+- After the commit is available on the branch, update `LINUX_COMMIT` in
+  `kernel/build.sh` to its full ID. Test without `KSRC` to verify the pin.
+  Change `LINUX_BRANCH` when moving to a new Linux version.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
   `REAL_LLVM=` the real tools; toolchain.md).
@@ -106,9 +65,8 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 ## The kwemu contract (`include/kw_emu.h`)
 
 `include/kw_emu.h` is the source of truth; the kernel's copy is
-`arch/wasm/include/asm/kw_emu.h`. build.sh copies the header over it and
-warns if they differed, so a header change also needs a kernel commit and
-a patch re-export.
+`arch/wasm/include/asm/kw_emu.h`. The build checks that they match.
+Update both copies together and advance the kernel pin.
 
 - `KW_ABI_VERSION` is 4. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
@@ -486,8 +444,8 @@ the quick loop and never builds SMP.
   kernel tree's HEAD tree, its uncommitted and untracked changes, the
   repository's `src`, `include`, `build.zig*`, `kernel/patches/llvm` and
   `kernel/tools/fake-llvm`, the zig version and the JIT and stats options)
-  and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
-  am` reproduces), unless the environment sets them. The banner reads
+  and `_TIMESTAMP` (the author date of the checked-out kernel commit),
+  unless the environment sets them. The banner reads
   `Linux version 7.3.4+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
   [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different

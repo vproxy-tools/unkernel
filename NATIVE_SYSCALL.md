@@ -585,7 +585,7 @@ Runtime 创建会话时读取两个十进制环境变量。`UK_NATIVE_TASK_LIMIT
 - [模块](native/module/guest_transport.h)用 XArray 保存绑定，释放后保留最后一次代次。每个绑定自带激活、请求、取消和退出事件节点。普通队列和控制队列交替消费，先到的取消可以把尚未消费的原请求移至控制队列，在原请求之后投递。映射释放事件复用映射对象。
 - [Runtime](native/runtime/native_spawn.c) 按任务上限 T 分配启动索引和描述符队列。接收线程在队列达到 4T 项时等待 Guest 取走描述符，另给启动结果预留 T 项。普通请求每个绑定至多一项，无法单独耗尽接收容量。接收线程分批读取当前就绪的描述符，队列由空变为非空时发出 IRQ。Guest 工作队列连续取出描述符并投递给任务，直到队列为空。整个路径不等待被投递任务的 syscall 返回。
 - [Runtime 主 vCPU](native/runtime/vm.c) 在收发 Native 请求后的空闲点短暂轮询 IRQ，单次最多 64 µs，限于同一次 `uk_resume` 首次轮询起的 500 µs 内。轮询时间计入空闲超时。短间隔往返可减少挂起和重新调度，代价是额外的 CPU 占用。
-- [Guest 实现](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch)按需分配绑定记录。分组信号在锁外分配目标数组，锁内按进程去重并取得引用。`/proc/kw_native_stats` 中的 `slots` 统计绑定。`/proc/kw_native_transport` 分别统计排队、执行、睡眠、等待程序、每个 vCPU 窗口、传输次数、字节、私有缓冲区、用户映射和缺页。
+- [Guest 实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)按需分配绑定记录。分组信号在锁外分配目标数组，锁内按进程去重并取得引用。`/proc/kw_native_stats` 中的 `slots` 统计绑定。`/proc/kw_native_transport` 分别统计排队、执行、睡眠、等待程序、每个 vCPU 窗口、传输次数、字节、私有缓冲区、用户映射和缺页。
 - [模块计数器](native/module/unkernel.c)位于 `/sys/module/unkernel/parameters/`，跨会话统计。会话所有者可用 `UKN_MEMORY` 单独查询本 VM 的共享池大小、活跃请求申请字节数及峰值。Guest 按 VM 统计。计数不包括分配器的对齐、内核栈和页表。消除任务私有临时内核缓冲区后，`/proc/kw_native_stats` 的 `buffers` 与 `/proc/kw_native_transport` 的 `buffer_bytes` 恒为 0，活跃调用持有的 68 KiB 传输帧统一计入 `private_bytes`（不含独立的 exec 参数块）。
 
 ## 14. 验证结果与边界
@@ -1016,7 +1016,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 
 独立进程请求 `CLONE_FILES`、`CLONE_FS`、`CLONE_SIGHAND` 或其他白名单外组合时，在创建阶段拒绝。保留非法参数原有的 `EINVAL` 等错误，合法但不支持的组合返回 `EOPNOTSUPP`。创建前仍须预留绑定，利用 `sched_process_fork` 在唤醒前发布子任务，失败时撤销预留。不能等 `vfork` 在父线程返回后才绑定子进程。
 
-在[共享头文件](include/uk_native.h)中共用一份 clone 标志校验和分类函数。Host 在解析原生 ABI 后调用，[Guest 的 native_clone()](kernel/patches/linux/wasm-mirror-native-fork-and-vfork-in-the-guest.patch) 对收到的标志再次调用。函数把普通 fork、vfork 和创建进程的 spawn 归为进程，pthread 归为线程。两侧按分类决定复制或共享 FD 表。Guest 据此构造本侧的创建标志，保留进程创建权限检查和 `CLONE_SYSVSEM` 对信号量撤销记录的共享语义。
+在[共享头文件](include/uk_native.h)中共用一份 clone 标志校验和分类函数。Host 在解析原生 ABI 后调用，[Guest 的 native_clone()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 对收到的标志再次调用。函数把普通 fork、vfork 和创建进程的 spawn 归为进程，pthread 归为线程。两侧按分类决定复制或共享 FD 表。Guest 据此构造本侧的创建标志，保留进程创建权限检查和 `CLONE_SYSVSEM` 对信号量撤销记录的共享语义。
 
 沿用 `UKN_SYSCALL.result` 中现有的 clone 标志和低位退出信号编码，失败仍传负错误码。分类结果只在本地使用，无需为此增加协议类型或版本分支。保留 `UKN_CREATE_TASK` 的 Host TID、`UKN_HOST_RESULT` 的实际返回值和第 9 节的事件顺序。
 
@@ -1030,7 +1030,7 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 | 进程 | Guest 在 `signal_struct` 中保存唯一一份 `process_id`，生命周期见第 15.9 节。首次启动取 `UKN_EXEC.task`，fork 子进程取自己的 `UKN_CREATE_TASK.task`，线程共享该编号。组长先退出时编号仍有效 | 进程定向信号。Host 保留对 TGID 对象的引用，直至该进程最后一个有效绑定或等待程序退役 |
 | 线程 | 每个绑定各有 `task`，按原协议校验槽位和 generation | 系统调用、取消、退出及绑定清理，继续拒绝迟到事件 |
 
-在 [Guest 信号转发](kernel/patches/linux/wasm-forward-kill-to-active-native-processes.patch)中用进程编号直接请求投递。Host 按会话和进程编号找到仍有效的 TGID，保留权限检查和交接互斥。先验证组长退出、等待程序接管、切换失败及最后一个线程退出期间的投递，再删 Guest 按槽位选择存活线程及遇到 `ESRCH` 逐线程重试的分支。保留模式切换后重新解析目标的逻辑。进程组信号仍按进程去重。
+在 [Guest 信号转发](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)中用进程编号直接请求投递。Host 按会话和进程编号找到仍有效的 TGID，保留权限检查和交接互斥。先验证组长退出、等待程序接管、切换失败及最后一个线程退出期间的投递，再删 Guest 按槽位选择存活线程及遇到 `ESRCH` 逐线程重试的分支。保留模式切换后重新解析目标的逻辑。进程组信号仍按进程去重。
 
 将 `UKN_KILL_SLOT` 与 `UK_YIELD_NATIVE_KILL` 并入 `UKN_SIGNAL` 与 `UK_YIELD_NATIVE_SIGNAL`。复用 `struct ukn_signal` 原有的 `reserved` 字段作为 `flags`（通过 `UK_YIELD_NATIVE_SIGNAL` 的 `a2` 传入），拒绝未知位。`flags == 0` 按进程编号执行普通信号转发；`flags == UKN_SIGNAL_FORCE` 仅允许 `SIGKILL`，按任务或等待程序编号直接 `kill_pid(tgid, SIGKILL, 1)`，用于 Guest 退出、交接失败和等待程序异常时的强制清理。删除 `UKN_KILL_SLOT`、`UK_YIELD_NATIVE_KILL`、`kill_task()` 及 `vm.c` 的对应分支，按第 13.5 节拒绝旧版信号请求。
 
@@ -1054,10 +1054,10 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 
 | 时机 | 可删范围 | 保留边界 |
 | --- | --- | --- |
-| 可直接删，无需收紧行为 | 在 `native_stage_exec()` 中，删除[为 stage.exec.policy 计算标准流](kernel/patches/linux/wasm-replace-a-running-native-image-on-exec.patch#L52)的局部变量与赋值，以及[成功后重算 n->streams](kernel/patches/linux/wasm-split-shared-native-file-tables-on-exec.patch#L43)的赋值 | [Runtime](native/runtime/native_spawn.c) 的 `stage_exec()` 不读取标准流掩码。第 15.10 节删除显式启动后，连同 `n->streams` 及其检查一并删除，仅保留首次启动的 `exec.launch.streams` 与 `native_streams()` |
-| 额外 FD 准入生效后 | 将 [Guest 的 native_inherit()](kernel/patches/linux/wasm-mirror-native-application-file-descriptors.patch) 换成是否存在额外继承项的检查。删除 [Runtime](native/runtime/native_spawn.c) 的 `launch_job.fds`、`submit_exec()` 中 FD 数组分配、复制和排序校验、`inherit_guest()` 与冲突搬移，删除[模块](native/module/unkernel.c)中仅由该路径使用的 `UKN_NEW_PLACEHOLDER` 分支 | 保留 `above_stdio()`、`close_inherited()`、会话和执行 FD 的保护、`install_streams()`、普通打开和复制使用的占位 FD。不能删除通用 `new_placeholder()` |
+| 可直接删，无需收紧行为 | 在 `native_stage_exec()` 中，删除[为 stage.exec.policy 计算标准流](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h)的局部变量与赋值，以及[成功后重算 n->streams](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h)的赋值 | [Runtime](native/runtime/native_spawn.c) 的 `stage_exec()` 不读取标准流掩码。第 15.10 节删除显式启动后，连同 `n->streams` 及其检查一并删除，仅保留首次启动的 `exec.launch.streams` 与 `native_streams()` |
+| 额外 FD 准入生效后 | 将 [Guest 的 native_inherit()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 换成是否存在额外继承项的检查。删除 [Runtime](native/runtime/native_spawn.c) 的 `launch_job.fds`、`submit_exec()` 中 FD 数组分配、复制和排序校验、`inherit_guest()` 与冲突搬移，删除[模块](native/module/unkernel.c)中仅由该路径使用的 `UKN_NEW_PLACEHOLDER` 分支 | 保留 `above_stdio()`、`close_inherited()`、会话和执行 FD 的保护、`install_streams()`、普通打开和复制使用的占位 FD。不能删除通用 `new_placeholder()` |
 | 跨模式已验证独占 FD 表且 Native 独立进程不共享表后 | Guest 删除 EMU → Native 的 `dup_fd`、换表和换回，以及 `native_exec_files()` 中的 `native_split_*` 调用和 `split.runtime` 交接。[Host](native/module/guest_exec.h) 删除 `init_exec_files()`、`shared_exec_available`、`dup_fd` 和 `put_files_struct` 的符号查找与调用封装，以及 `replace_image()` 中为共享表复制登记、换表和换回的分支 | 第 15.16 节将 `exec_private_image()` 并入 `replace_image()`，保留映像固定与校验、`execveat`、`prune_exec_files()`、两侧 CLOEXEC 清理及提交前失败回滚 |
-| exec 和 `close_range` 都不再拆表后 | Guest 删除[拆表逻辑](kernel/patches/linux/wasm-split-shared-native-file-tables-on-exec.patch)中的 `struct native_split`、`native_split_*` 和 `native_swap_files()`。[Host](native/module/guest_fds.h) 删除 `unshare_fd_range()`、构造 `UINT_MAX` 空区间的调用及[模块](native/module/unkernel.c)对 `sys_close_range` 的动态查找 | 保留两侧普通区间操作、Host fork 所需的 `copy_runtime()`、`finish_fd_copy()` 及 FD 发布同步。Guest 复制登记和 `uk_native_restore_fds()` 在第 15.6 节完成占位文件替换后删除 |
+| exec 和 `close_range` 都不再拆表后 | Guest 删除[拆表逻辑](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h)中的 `struct native_split`、`native_split_*` 和 `native_swap_files()`。[Host](native/module/guest_fds.h) 删除 `unshare_fd_range()`、构造 `UINT_MAX` 空区间的调用及[模块](native/module/unkernel.c)对 `sys_close_range` 的动态查找 | 保留两侧普通区间操作、Host fork 所需的 `copy_runtime()`、`finish_fd_copy()` 及 FD 发布同步。Guest 复制登记和 `uk_native_restore_fds()` 在第 15.6 节完成占位文件替换后删除 |
 | Guest 确定最终 ELF 后 | 仅对跨模式交接检查单线程组长资格，Host 在切换时复核 | Native → Native 保留同组 clone 与 exec 互斥、非组长接替和退出通知排空，保留失败后的信号路由恢复 |
 | Guest 的 Native 子进程均已使用独立地址空间后 | 按 Guest 实际共享方式分配参数缓冲区，删除仅为保护 vfork 父进程而在成功 exec 前手动解除子进程临时映射的逻辑 | 保留线程退出、创建失败、exec 回滚时的映射清理。按第 15.15 节先统一旧映射失效处理，避免在新地址空间按旧地址解除映射 |
 | Host 能保证等待程序是该 TGID 唯一活跃绑定后 | 模块处理第 15.15 节的统一切换请求时，在安装等待程序前也验证该条件。可将 [native_family_member()](native/module/guest_process.h) 和 [signal_task()](native/module/unkernel.c) 中的 `group_waiter()` 二次遍历改成检查已命中的绑定，删除该辅助函数 | 仅检查存活线程计数不足以证明旧绑定已撤销。保留 `emu_waiter`、交接与发信号的互斥、失败撤销及启动树校验。验证 vfork 父进程一恢复就发信号的情况 |
@@ -1068,10 +1068,10 @@ Ubuntu-WSL2 x64 和 OrbStack AArch64 的 UP、双核 SMP 分别运行[压力测�
 
 | 路径 | 保留原因 |
 | --- | --- |
-| [fs/exec.c](kernel/patches/linux/wasm-execute-native-ELF-files-from-kwfilefs-exports.patch) 与 [切回 EMU](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) | 最终文件选择、提交前检查、Guest 的地址空间切换和接回 kwemu 都仍需要。按第 15.15 节先取得 Host 确认，根进程在 Guest 提交后退役旧 Host 任务。保留迟到 EXIT 隔离，区分地址空间切换与映像成功提交 |
-| [kernel/exit.c 与父子关系](kernel/patches/linux/wasm-mirror-native-fork-and-vfork-in-the-guest.patch) | Host 父进程负责正常 wait。保留 Guest `CLONE_AUTOREAP`、线程组级等待标记、`uk_native_reparent()` 和 `uk_native_exit()`，覆盖父进程先死、收养、失败创建及线程退出 |
-| [Host 等待程序](native/module/guest_exec.h) 与 [Guest 最终退出通知](kernel/patches/linux/wasm-report-emulated-child-exits-to-native-parents.patch) | Native 父进程 fork 后子进程切到 EMU，仍由原 Host 子进程实际 exec 模块内置只读 `shmem` 等待程序以释放 vfork 父进程并维持 wait 身份。按第 15.15 节统一请求切换。保留 `UKN_EMU_WAIT`、`uk_native_wait_exit()` 和最终状态回传。子进程再切回 Native 时不得提前完成旧等待。线程组的槽位和 generation 校验通过验收后，删除最终退出时遍历全部绑定的循环 |
-| [kernel/signal.c](kernel/patches/linux/wasm-forward-kill-to-active-native-processes.patch) 与 [pidfd](kernel/patches/linux/wasm-deliver-pidfd-signals-to-native-processes.patch) | 父进程仍可在子进程 exec 前后发信号。保留两侧权限检查、组信号、等待程序转发、Guest pidfd 和 Runtime Host pidfd。进入 Native 树的跨域信号仍用 `si_pid = 0`，不引入 PID/TID 数值映射 |
+| [fs/exec.c](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/fs/exec.c) 与 [切回 EMU](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) | 最终文件选择、提交前检查、Guest 的地址空间切换和接回 kwemu 都仍需要。按第 15.15 节先取得 Host 确认，根进程在 Guest 提交后退役旧 Host 任务。保留迟到 EXIT 隔离，区分地址空间切换与映像成功提交 |
+| [kernel/exit.c 与父子关系](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/kernel/exit.c) | Host 父进程负责正常 wait。保留 Guest `CLONE_AUTOREAP`、线程组级等待标记、`uk_native_reparent()` 和 `uk_native_exit()`，覆盖父进程先死、收养、失败创建及线程退出 |
+| [Host 等待程序](native/module/guest_exec.h) 与 [Guest 最终退出通知](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) | Native 父进程 fork 后子进程切到 EMU，仍由原 Host 子进程实际 exec 模块内置只读 `shmem` 等待程序以释放 vfork 父进程并维持 wait 身份。按第 15.15 节统一请求切换。保留 `UKN_EMU_WAIT`、`uk_native_wait_exit()` 和最终状态回传。子进程再切回 Native 时不得提前完成旧等待。线程组的槽位和 generation 校验通过验收后，删除最终退出时遍历全部绑定的循环 |
+| [kernel/signal.c](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/kernel/signal.c) 与 [pidfd](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) | 父进程仍可在子进程 exec 前后发信号。保留两侧权限检查、组信号、等待程序转发、Guest pidfd 和 Runtime Host pidfd。进入 Native 树的跨域信号仍用 `si_pid = 0`，不引入 PID/TID 数值映射 |
 
 不能让原 Host 子进程停在旧映像的阻塞调用里代替 `uk-wait`。`vfork` 父线程要等子进程释放旧地址空间才能恢复，EMU 新程序可能正等父线程写管道，此时双方都会阻塞。
 
@@ -1079,7 +1079,7 @@ Guest 的 `native_waiter` 只保存 TGID 引用、原 Host 启动树的 `family`
 
 #### 取消 Native 代理的 UDS 传 FD
 
-[现有实现](kernel/patches/linux/wasm-proxy-native-Unix-sockets-and-file-passing.patch)在接收时截获文件列表，跨两张表预留任意多个号码，再按用户写回结果提交可安装的前缀。只限制跨模式传递仍需整套机制，发送者也无法预测共享端点最终由谁接收。按执行收发调用的一端判定，无需跟踪对端的模式、连接来源或 exec 历史。
+[现有实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_msg.h)在接收时截获文件列表，跨两张表预留任意多个号码，再按用户写回结果提交可安装的前缀。只限制跨模式传递仍需整套机制，发送者也无法预测共享端点最终由谁接收。按执行收发调用的一端判定，无需跟踪对端的模式、连接来源或 exec 历史。
 
 - **Native 发送。** Host 在私有快照中检查整条控制消息链，Guest 在调用 `kernel_sendmsg()` 前独立校验。格式合法但含 `SCM_RIGHTS` 的条目返回 `EOPNOTSUPP`，不发送该条数据，不按号码查表。保留畸形输入错误和 `sendmmsg` 的成功前缀。
 - **Native 接收。** Guest 对实际持有的 `AF_UNIX` 套接字用 `msg_control = NULL`、`msg_controllen = 0` 接收，直接写回零控制长度，禁止对空指针做减法。保留载荷、地址和内核的截断标志。随附 FD 或凭据时验证 `MSG_CTRUNC`，不得安装文件或 pidfd。`MSG_PEEK` 只释放本次取得的引用，`recvmmsg` 逐条处理。此取舍也放弃 Unix 消息中的 `SCM_CREDENTIALS`，不影响 UDP、Netlink 等其他协议的控制数据。
@@ -1128,7 +1128,7 @@ Guest 的 `native_waiter` 只保存 TGID 引用、原 Host 启动树的 `family`
 
 | 合并位置 | 共用逻辑 | 必须保留的差异 |
 | --- | --- | --- |
-| [Guest 描述符操作](kernel/patches/linux/wasm-duplicate-native-runtime-descriptors.patch) | 将 `native_runtime_call()` 中的 close 和 `F_SETFD` 并入普通 FD 路径。`native_dup()` 对两类源文件都取得引用，再按目标是否已打开执行安装或替换 | 打开运行库时创建匿名文件。修改前核对请求的资源类型与实际对象，保留 Host 结果确认。真实文件关闭时即使 flush 报错，已摘除的 FD 也不能重试关闭 |
+| [Guest 描述符操作](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) | 将 `native_runtime_call()` 中的 close 和 `F_SETFD` 并入普通 FD 路径。`native_dup()` 对两类源文件都取得引用，再按目标是否已打开执行安装或替换 | 打开运行库时创建匿名文件。修改前核对请求的资源类型与实际对象，保留 Host 结果确认。真实文件关闭时即使 flush 报错，已摘除的 FD 也不能重试关闭 |
 | [Host 普通 FD 更新](native/module/guest_fds.h)与[运行库更新](native/module/runtime_files.h) | 合并 `update_guest_fd()` 和 `runtime_update()` 中的 close、`F_SETFD` 分支，共用加锁、身份复核、修改和结果回报。复制请求统一转入 `install_descriptor()` | 普通 FD 核对已固定的会话占位文件。运行库 FD 还须核对原 `runtime_fd` 登记项，避免同一文件的另一个副本覆盖该号码后被旧请求误关。分别保留真实文件一侧的关闭错误和计数 |
 | Host 单个 FD 发布 | 将 `install_library()` 和 `install_descriptor()` 中的号码预留、`UKN_HOST_RESULT`、确认、`finish_install()` 及失败释放收敛到同一流程。每个预留只提交或撤销一次 | 保留运行库路径授权、真实文件打开、源对象和旧目标的校验。`dup2(fd, fd)` 无需发布。`accept` 仍须在地址写回成功后才发布，管道和套接字对保留批量处理 |
 
@@ -1146,16 +1146,16 @@ EMU → Native 和 Native → EMU 在 Guest 共用一个检查函数。按第 15
 
 | 路径 | 目标行为 | 验证后可删范围 |
 | --- | --- | --- |
-| `dup*`、`F_DUPFD*` | 统一复制源文件引用，覆盖普通文件和占位文件相互替换。`dup2(fd, fd)` 保持原标志，`dup3(fd, fd, ...)` 返回 `EINVAL`。新 FD 的 CLOEXEC 按调用设置 | [运行库复制](kernel/patches/linux/wasm-duplicate-native-runtime-descriptors.patch)中的 `uk_native_take_fd()`、空预留位与文件之间的专用转换 |
+| `dup*`、`F_DUPFD*` | 统一复制源文件引用，覆盖普通文件和占位文件相互替换。`dup2(fd, fd)` 保持原标志，`dup3(fd, fd, ...)` 返回 `EINVAL`。新 FD 的 CLOEXEC 按调用设置 | [运行库复制](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)中的 `uk_native_take_fd()`、空预留位与文件之间的专用转换 |
 | `F_GETFD`、`F_SETFD`、close 和 close_range | 每侧以自己的 fdtable 保存逐 FD 的 CLOEXEC。Host 查询已发布的标志，修改在两侧同步。共享表仍按第 15.5 节限制 `CLOSE_RANGE_UNSHARE` | Guest 的 `native_runtime.flags`、`native_runtime_setfd()`、`native_runtime_remove()` 及区间操作后对运行库登记的第二次遍历 |
-| fork、vfork、pthread | Guest 的 `dup_fd()` 自动复制已安装文件并跳过空预留位。线程共享表，子进程获得独立表。`process_id` 只保存在第 15.9 节的 `signal_struct` 中。`native_runtime` 保留启动树、映射归属和同步机制 | [Guest 创建路径](kernel/patches/linux/wasm-mirror-native-fork-and-vfork-in-the-guest.patch)中的 `uk_native_restore_fds()` 和逐项复制 FD 的逻辑。第 15.5 节拆表路径移除后，按第 15.14 节删除整个 `native_copy_runtime()`。Host 仍须复制真实运行库登记 |
+| fork、vfork、pthread | Guest 的 `dup_fd()` 自动复制已安装文件并跳过空预留位。线程共享表，子进程获得独立表。`process_id` 只保存在第 15.9 节的 `signal_struct` 中。`native_runtime` 保留启动树、映射归属和同步机制 | [Guest 创建路径](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)中的 `uk_native_restore_fds()` 和逐项复制 FD 的逻辑。第 15.5 节拆表路径移除后，按第 15.14 节删除整个 `native_copy_runtime()`。Host 仍须复制真实运行库登记 |
 | Native → Native | 两侧按 CLOEXEC 关闭对应文件，其他 FD 保留。Guest 使用 `do_close_on_exec()`，Host 仍用 `prune_exec_files()` 清理已关闭的登记 | Guest 的 `native_exec_close()` 和手动释放空预留号的逻辑 |
 | 跨模式 exec | 按第 15.5 节检查最终要继承的对象。任何编号的运行库占位文件均须关闭或带 CLOEXEC，含 0、1、2。Host 同时核对真实运行库 FD。EMU 拿到的孤立副本也不能作为标准流带进 Native | 用 fdtable 中的对象类型和 CLOEXEC 检查替代 `native_can_emulate()` 对运行库 XArray 的遍历，保留子进程和信号检查 |
 | 最后一个引用释放 | 关闭一个副本不影响其余副本或已建立的映射。匿名对象随 Guest 最后一个引用释放，Host 文件和映射按本侧引用独立回收 | 删除依赖运行库 FD 数组销毁的清理逻辑，保留会话断开和失败创建回滚 |
 
 #### 等待、外部引用与 UDS
 
-**等待。** 当前准入的 Host 运行库资源都是没有 poll 方法的普通文件。Guest 匿名文件也不提供 `.poll`，由 `vfs_poll()` 返回默认就绪掩码，由 epoll 对不可轮询的目标返回 `EPERM`。验证后删除 [Guest 等待实现](kernel/patches/linux/wasm-proxy-native-poll-select-and-epoll-waits.patch)中 `native_ppoll()` 的负 FD 替换和结果合并、`native_pselect()` 的运行库专用位图、强制零超时探测及 epoll 的运行库特判。保留高位无效 FD 校验、事件布局转换、超时写回、临时信号掩码、取消和 `EINTR` 处理。以后若授权其他类型的 Host 文件，先单独验证就绪语义。
+**等待。** 当前准入的 Host 运行库资源都是没有 poll 方法的普通文件。Guest 匿名文件也不提供 `.poll`，由 `vfs_poll()` 返回默认就绪掩码，由 epoll 对不可轮询的目标返回 `EPERM`。验证后删除 [Guest 等待实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_wait.h)中 `native_ppoll()` 的负 FD 替换和结果合并、`native_pselect()` 的运行库专用位图、强制零超时探测及 epoll 的运行库特判。保留高位无效 FD 校验、事件布局转换、超时写回、临时信号掩码、取消和 `EINTR` 处理。以后若授权其他类型的 Host 文件，先单独验证就绪语义。
 
 **外部引用。** `/proc/<pid>/fd`、`fdinfo`、`O_PATH` 和 `pidfd_getfd` 沿用 Guest Linux 的权限检查。第 15.5 节限制 Native 收发 FD。纯 EMU 进程之间可以转发已取得的匿名副本，无需修改 procfs、pidfd 或 `scm_fp_copy()`。副本只能引用 Guest 对象，不能通过重新打开、同号复用或跨模式 exec 取得 Host 数据或登记。按第 15.5 节拒绝将占位文件作为标准流继承。
 
@@ -1208,7 +1208,7 @@ EMU → Native 和 Native → EMU 在 Guest 共用一个检查函数。按第 15
 
 #### Guest 回复直接使用执行中的请求
 
-删除 [Guest 传输实现](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch)的 `native_task.round` 及 `native_pull()` 中的整份复制。让 `native_send()`、`native_reply()` 和续传调用方显式传入当前执行栈上的请求，直接用于 `native_needs_push()` 和 `native_transfer()`。先完成当前轮回复，再用下一轮请求更新局部记录。
+删除 [Guest 传输实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_transfer.h)的 `native_task.round` 及 `native_pull()` 中的整份复制。让 `native_send()`、`native_reply()` 和续传调用方显式传入当前执行栈上的请求，直接用于 `native_needs_push()` 和 `native_transfer()`。先完成当前轮回复，再用下一轮请求更新局部记录。
 
 保留 `native_task.request` 作为异步接收记录。嵌套 `UKN_FAULT` 和 `UKN_STAGED` 使用各自的局部消息，不能覆盖外层请求。`UKN_EMU_WAIT` 延迟回复使用等待程序保存的槽位、代次和请求 ID，不跨调用保存栈指针。取消仍核对本轮 ID、`call_id` 和 syscall 编号。
 
@@ -1289,7 +1289,7 @@ Host 在 `switch_to_emu()` 中确认调用者是唯一线程且为组长，再�
 
 #### 按线程组管理信号路由
 
-在 Guest 的 `signal_struct` 中用 `CONFIG_KW_NATIVE` 保护进程级信号状态。第 15.5 节的 `process_id` 只在这里保存。将[信号转发实现](kernel/patches/linux/wasm-forward-kill-to-active-native-processes.patch)中的 `changing`、`signal_epoch`、`signallers` 和 `host_killed` 从每线程绑定移到同一处。在 `native_lock` 下发布路由、登记投递和更新交接状态，等待与 Host 调用放在锁外。
+在 Guest 的 `signal_struct` 中用 `CONFIG_KW_NATIVE` 保护进程级信号状态。第 15.5 节的 `process_id` 只在这里保存。将[信号转发实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)中的 `changing`、`signal_epoch`、`signallers` 和 `host_killed` 从每线程绑定移到同一处。在 `native_lock` 下发布路由、登记投递和更新交接状态，等待与 Host 调用放在锁外。
 
 | 时机 | 状态和操作 |
 | --- | --- |
@@ -1297,25 +1297,25 @@ Host 在 `switch_to_emu()` 中确认调用者是唯一线程且为组长，再�
 | 发送 | 按目标线程组读取路由。跨越 RCU 读区、等待或 Host 调用时持有稳定的 Guest 任务引用，保证其 `signal_struct` 存活。遇到交接则记录 `signal_epoch`，等待变化后重新解析原 PID 引用和权限。投递前增加一次 `signallers`，所有返回路径都归还计数。成功投递 `SIGKILL` 时先置 `host_killed` 再通知排空 |
 | 切换与退出 | 跨模式交接先暂停新投递，等待本组在途计数归零，复核致命信号及退出状态。提交或回滚后更新路由、递增代次并唤醒等待者。Native → Native 保留编号。组长先退出时保留存活线程的路由。切到 EMU 或最后一个 Native 线程退出时撤销旧路由，防止迟到结果影响新映像。外层等待程序和父子等待标记按第 15.5 节独立维护 |
 
-交接和排空的等待条件绑定到线程组状态，避免在锁外引用可能已退役的 `native_task.wait`。删除 `native_signal_target()` 的全表选线程、`native_signal_pause()` 的逐线程排空及 `SIGKILL` 成功后遍历同组绑定的逻辑。保留组信号按进程去重、原始投递范围、pidfd 权限检查和跨域 `si_pid = 0`。确认[绑定引用](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch)没有其他锁外使用者后，删除 `native_task.refs` 和 `native_put()`。仍须等 Guest 所有者、Host 任务及等待程序均已脱离才可释放绑定。
+交接和排空的等待条件绑定到线程组状态，避免在锁外引用可能已退役的 `native_task.wait`。删除 `native_signal_target()` 的全表选线程、`native_signal_pause()` 的逐线程排空及 `SIGKILL` 成功后遍历同组绑定的逻辑。保留组信号按进程去重、原始投递范围、pidfd 权限检查和跨域 `si_pid = 0`。确认[绑定引用](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)没有其他锁外使用者后，删除 `native_task.refs` 和 `native_put()`。仍须等 Guest 所有者、Host 任务及等待程序均已脱离才可释放绑定。
 
 #### 共用 ELF 校验代码，两侧独立读取映像
 
-将 [Guest 的 native_validate()](kernel/patches/linux/wasm-execute-native-ELF-files-from-kwfilefs-exports.patch#L385) 和 [Host 的 ukn_check_image()](native/module/image.h) 的共同逻辑提取到两侧内核都能包含的头文件。调用者提供本侧文件、ELF 头、目标架构和解释器策略。共用 ELF 类别、字节序、机器类型、文件类型、程序头尺寸和数量校验。读取程序头表及 `PT_INTERP` 前检查偏移加长度是否溢出，拒绝短读、重复解释器、非法长度、内嵌或缺失的 NUL 和白名单外路径。
+将 [Guest 的 native_validate()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 和 [Host 的 ukn_check_image()](native/module/image.h) 的共同逻辑提取到两侧内核都能包含的头文件。调用者提供本侧文件、ELF 头、目标架构和解释器策略。共用 ELF 类别、字节序、机器类型、文件类型、程序头尺寸和数量校验。读取程序头表及 `PT_INTERP` 前检查偏移加长度是否溢出，拒绝短读、重复解释器、非法长度、内嵌或缺失的 NUL 和白名单外路径。
 
 Guest 使用 `bprm` 和最终执行文件做提交前校验。Host 保留只读普通文件检查、`deny_write_access()` 和映像固定，在禁止写入后从该文件重读 ELF 头及程序头，独立执行同一套校验（普通执行允许白名单解释器，等待程序禁止 `PT_INTERP`）。不得缓存或传递 Guest 的授权结果。保留各入口的错误码、写入限制和文件引用释放时机。
 
 #### 当前线程直接取得 Native 绑定
 
-在 [Guest 的 thread_struct](kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch#L2761) 中按 `CONFIG_KW_NATIVE` 增加 `struct native_task *native`。让 [native_current()](kernel/patches/linux/wasm-execute-native-ELF-files-from-kwfilefs-exports.patch#L168) 直接读取 `current->thread.native`，删除全局锁下的 XArray 遍历。指针仅供当前线程使用，生命周期由绑定的 `owner` 保证。异步事件继续按槽位、代次和请求身份核对。
+在 [Guest 的 thread_struct](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/include/asm/processor.h) 中按 `CONFIG_KW_NATIVE` 增加 `struct native_task *native`。让 [native_current()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 直接读取 `current->thread.native`，删除全局锁下的 XArray 遍历。指针仅供当前线程使用，生命周期由绑定的 `owner` 保证。异步事件继续按槽位、代次和请求身份核对。
 
-- [copy_thread()](kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch#L7566) 清空复制来的指针。预留子绑定时不得覆盖创建者的指针。首次激活时在进入 Native 用户循环前建立关联，子任务在唤醒前关联自己的绑定。
+- [copy_thread()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/process.c) 清空复制来的指针。预留子绑定时不得覆盖创建者的指针。首次激活时在进入 Native 用户循环前建立关联，子任务在唤醒前关联自己的绑定。
 - Host 创建失败后若需唤醒 Guest 子任务执行退出清理，也须让它能找到自己的绑定。未创建子任务的回滚只撤销预留。Native → Native 成功或提交前失败均保留原关联。
 - 退出或切回 EMU 时，在清除所有者和释放绑定前解除关联，只清除仍指向本绑定的指针。Host 提前退出时保留 Guest 清理所需的关联。等待程序不得占用该指针。
 
 #### 两个 Guest 统计接口共用采集函数
 
-让 [native_stats_show()](kernel/patches/linux/wasm-pair-native-clone-requests-with-guest-threads.patch#L252) 和 [native_transport_show()](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L1098) 调用同一 `native_collect_stats()`。每次读取在 `native_lock` 下遍历一次绑定并返回计数快照，锁外格式化。除第 15.6 节替换的统计项外，保留 `/proc/kw_native_stats` 和 `/proc/kw_native_transport` 的字段名、单位和输出格式，两次读取各取当时的快照。
+让 [native_stats_show()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 和 [native_transport_show()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 调用同一 `native_collect_stats()`。每次读取在 `native_lock` 下遍历一次绑定并返回计数快照，锁外格式化。除第 15.6 节替换的统计项外，保留 `/proc/kw_native_stats` 和 `/proc/kw_native_transport` 的字段名、单位和输出格式，两次读取各取当时的快照。
 
 统一活跃任务的判断，区分创建者暂持的预留、已关联子任务和脱离所有者的等待程序。`pending` 仍按满足排队、调用中或等待程序任一条件的绑定计一次，传输接口分别报告这些计数。保留 `buffers` 与 `buffer_bytes` 字段名（恒为 0），活跃传输帧计入 `private_bytes`。每 vCPU 指标只在读取传输接口时收集。`runtime_objects` 直接读取第 15.6 节的对象计数。
 
@@ -1386,7 +1386,7 @@ struct ukn_bind {
 同一轮的 `UKN_CANCEL_SYSCALL` 只能在原请求之后交付。取消可以先于 Guest 线程开始执行，但此时接收端已登记原请求。按以下路径验证该保证。
 
 1. [Host 的 publish_locked()](native/module/guest_transport.h) 在会话锁内将仍在普通队列的原请求移到控制队列尾部，再追加取消通知。已在控制队列中的请求保持原位置。请求已进入 `session.peek` 时优先完成该快照，读取失败后重试同一条。
-2. [Runtime 的 receive_events()](native/runtime/native_spawn.c) 保持批内和跨批的 FIFO 顺序。`UK_YIELD_NATIVE_RECV` 依次出队，[Guest 的 receive_work](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch) 串行调用 `native_deliver()`。SMP 下也须先完成上一条登记再投递下一条。
+2. [Runtime 的 receive_events()](native/runtime/native_spawn.c) 保持批内和跨批的 FIFO 顺序。`UK_YIELD_NATIVE_RECV` 依次出队，[Guest 的 receive_work](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 串行调用 `native_deliver()`。SMP 下也须先完成上一条登记再投递下一条。
 3. 验证顺序后删除 `native_task.cancel_id`、`cancel_call` 和新请求到达时补匹配取消的分支。只对已登记且可取消的 `pending` 或 `in_call` 请求置 `cancelled`。核对槽位、代次、任务、架构、syscall 编号、`call_id` 及取消通知 `result` 中的原请求 ID。保留执行中线程的信号唤醒。过期、错配或没有对应请求的取消不得影响后续调用。
 
 #### Guest 启动复用任务等待队列
@@ -1431,9 +1431,9 @@ struct ukn_bind {
 
 #### Guest 共用 syscall 解码入口
 
-按原始 syscall 编号返回 Guest 调用号和分派类别。合并 `native_nr()`、[`native_socket_nr()`](kernel/patches/linux/wasm-proxy-native-TCP-and-UDP-through-guest-sockets.patch)、[`native_wait_nr()`](kernel/patches/linux/wasm-proxy-native-poll-select-and-epoll-waits.patch)、路径编号映射和 `native_is_mmap()` 的识别逻辑。让 `native_call()` 按类别直接分派，取消、预备 I/O 校验和续传共用同一套映射。解码结果只在本地使用，保留线上原始 `nr` 供请求匹配和诊断。
+按原始 syscall 编号返回 Guest 调用号和分派类别。合并 `native_nr()`、[`native_socket_nr()`](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_socket.h)、[`native_wait_nr()`](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_wait.h)、路径编号映射和 `native_is_mmap()` 的识别逻辑。让 `native_call()` 按类别直接分派，取消、预备 I/O 校验和续传共用同一套映射。解码结果只在本地使用，保留线上原始 `nr` 供请求匹配和诊断。
 
-将[旧版 x86-64 路径调用](kernel/patches/linux/wasm-route-native-pathname-operations-through-the-gu.patch)的参数重排与编号识别分开。保留 `open/creat`、`dup2`、`pipe`、旧版等待接口的参数差异及原始输出参数位置。`newfstatat` 仍按路径和 `AT_EMPTY_PATH` 区分处理。保留网络配置及各操作的准入检查。未知调用不得直接按原编号进入 Guest syscall 表。
+将[旧版 x86-64 路径调用](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_paths.h)的参数重排与编号识别分开。保留 `open/creat`、`dup2`、`pipe`、旧版等待接口的参数差异及原始输出参数位置。`newfstatat` 仍按路径和 `AT_EMPTY_PATH` 区分处理。保留网络配置及各操作的准入检查。未知调用不得直接按原编号进入 Guest syscall 表。
 
 #### 按构建目标固定 Native 应用架构
 
@@ -1482,11 +1482,11 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 | pipe、pipe2、socketpair | 首轮 `UKN_REQ_PULL = 1`、`input_len = 0`；第 15.17 节号码回报成功时 `UKN_REQ_PULL = 1`、`input_len = 8`，失败和写回确认 `UKN_REQ_PULL = 0` |
 | exec、消息及套接字选项 | exec 首块与续块 `UKN_REQ_PULL = 1` 取分块长度，最终确认 `UKN_REQ_PULL = 0`。消息 `UKN_MSG_IN` 回报 `UKN_REQ_PULL = 1` 取本轮发送数据长度，`UKN_MSG_OUT` 确认 `UKN_REQ_PULL = 0`。套接字选项按第 15.19 节只使用数据区，`UKN_REQ_PULL = 1`，设置取完整输入长度，查询为零 |
 
-替换 [Guest 的 native_pull_size()](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L1191)，删除按 syscall 猜测长度及默认拉取 64 KiB 的分支。Guest 仅在 `req->flags & UKN_REQ_PULL` 置位时执行 `native_pull()`。Host 在发布前检查长度和初始化范围，[传输层](native/module/guest_transport.h)要求 PULL 长度与已发布值一致。Guest 校验上限、固定结构尺寸、分块边界和变长字段范围后才能使用数据。保留短传输后的窗口清理和跨轮仍需使用的私有数据，禁止读取上轮残留字节。
+替换 [Guest 的 native_pull_size()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c)，删除按 syscall 猜测长度及默认拉取 64 KiB 的分支。Guest 仅在 `req->flags & UKN_REQ_PULL` 置位时执行 `native_pull()`。Host 在发布前检查长度和初始化范围，[传输层](native/module/guest_transport.h)要求 PULL 长度与已发布值一致。Guest 校验上限、固定结构尺寸、分块边界和变长字段范围后才能使用数据。保留短传输后的窗口清理和跨轮仍需使用的私有数据，禁止读取上轮残留字节。
 
 #### Guest 由实际处理函数标记元数据回传
 
-在 Guest 本轮局部结果中增加是否需要回传元数据的标记，每轮初始化为否。处理函数在产生 Host 需要的输出时置位。更新 [native_needs_push()](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L395)，删除按整个 Socket 或等待类别无条件 PUSH 的判断。该标记不进入共享协议，也不跨轮继承。
+在 Guest 本轮局部结果中增加是否需要回传元数据的标记，每轮初始化为否。处理函数在产生 Host 需要的输出时置位。更新 [native_needs_push()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_transfer.h)，删除按整个 Socket 或等待类别无条件 PUSH 的判断。该标记不进入共享协议，也不跨轮继承。
 
 - 普通 `UKN_RETURN` 有数据或标记置位时执行一次 PUSH。只有元数据时长度为零。仅返回整数的 bind、listen、shutdown、epoll_ctl 等操作省去回传。
 - 即使返回零字节或错误，也要检查地址、选项长度、剩余超时、文件偏移、批量部分成功及延迟错误。等待结果和套接字输出按第 15.19 节区分数据、元数据与用户写回。保留零长度数据报、`MSG_TRUNC`、`SIGPIPE` 和信号中断语义。
@@ -1513,19 +1513,19 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 扩展 [input_consumed()](native/module/guest_transport.h)，让预备发送和经 `UKN_COPIED` 续传的 `sendto` 都在最后一次输入 PULL 成功后沿用普通写入的释放逻辑。非预备首轮仍须保留缓冲区供 `UKN_COPY_IN` 使用。Host 将返回值校验所需的可访问长度、标志和参数保存在缓冲区之外，释放后只接受标量结果，禁止再次访问旧 `slot` 或接受 PUSH。
 
-[Guest 发送路径](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L218) 固定套接字，复制目的地址和标志后，直接以 `slot->data` 构造 `ITER_KVEC` 调用 `sock_sendmsg()`（遇到部分可访问故障时仍经临时用户映射回退），不再复制到额外的任务私有内核临时缓冲区；`n->frame` 与套接字引用保留至发送完成并由主循环统一释放（取消、错误和退出同样统一清理）。保持空数据报、TCP 部分发送、数据报完整性、`MSG_NOSIGNAL` 和 `SIGPIPE` 语义。`recvfrom`、消息批次和仍须回传元数据的调用同样直接在 `slot->data` 上操作。
+[Guest 发送路径](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_socket.h) 固定套接字，复制目的地址和标志后，直接以 `slot->data` 构造 `ITER_KVEC` 调用 `sock_sendmsg()`（遇到部分可访问故障时仍经临时用户映射回退），不再复制到额外的任务私有内核临时缓冲区；`n->frame` 与套接字引用保留至发送完成并由主循环统一释放（取消、错误和退出同样统一清理）。保持空数据报、TCP 部分发送、数据报完整性、`MSG_NOSIGNAL` 和 `SIGPIPE` 语义。`recvfrom`、消息批次和仍须回传元数据的调用同样直接在 `slot->data` 上操作。
 
 #### 缺页请求直接携带映射令牌
 
 [mapping_fault()](native/module/guest_mmap.h) 将映射令牌随本轮 `UKN_FAULT` 传给发布函数，写入第 15.12 节请求的 `map_id`，且不置位 `UKN_REQ_PULL`。`result` 继续携带文件绝对字节偏移。保留独立请求 ID、`call_id`、槽位和代次，`UKN_DROP_MAP` 仍用 `result` 传递令牌。直接删除 `binding.map_id` 和 `ukn_slot.map_id`（不保留清零占位，第 15.18 节同步收紧元数据前缀）。
 
 1. 两端先判断事件类型再访问联合体。缺页绕过普通请求的 `prepared`、`input_len`、`ukn_metadata_size()`、输入消费及预备 I/O 判断。令牌的高低位均不得影响传输长度或取消条件。
-2. [Guest 缺页处理](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L60) 直接从请求读取令牌，核对映射归属、偏移与文件引用。删除获取令牌的 PULL、`native_transfer()` 的令牌输出参数及 [transfer_payload()](native/module/guest_transport.h) 的令牌回传分支。文件读取使用独立私有页，阻塞期间不持有共享窗口。
+2. [Guest 缺页处理](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_maps.h) 直接从请求读取令牌，核对映射归属、偏移与文件引用。删除获取令牌的 PULL、`native_transfer()` 的令牌输出参数及 [transfer_payload()](native/module/guest_transport.h) 的令牌回传分支。文件读取使用独立私有页，阻塞期间不持有共享窗口。
 3. 按第 15.11 节的统一传输规则，`UKN_FAULT` 未置位 `UKN_REQ_PULL`，拒绝 PULL，且只有持有本轮缺页目标页的活跃绑定允许从 `NONE` 直接 PUSH 恰好一页，不复制外层元数据。成功回复必须已有一次完整 PUSH，读取失败可以直接回复负错误码。拒绝短页、重复 PUSH 和过早成功回复，错误传输不推进阶段。保留取消、STOP 和在途复制的互斥。
 
 #### 缺页私有页只清零未读取的尾部
 
-将 [native_fault()](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch#L102) 的页分配改为 `native_alloc_frame(PAGE_SIZE, false)`。保留 `native_read_fault()` 循环读取和累计有效长度。完整读取覆盖整页，短读后到达 EOF 时只清零剩余尾部。首字节即 EOF、读取错误或令牌无效时不 PUSH，沿用失败处理。任何成功传回的页面必须已逐字节初始化。其他请求缓冲区及共享窗口的清理规则不变。
+将 [native_fault()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_maps.h) 的页分配改为 `native_alloc_frame(PAGE_SIZE, false)`。保留 `native_read_fault()` 循环读取和累计有效长度。完整读取覆盖整页，短读后到达 EOF 时只清零剩余尾部。首字节即 EOF、读取错误或令牌无效时不 PUSH，沿用失败处理。任何成功传回的页面必须已逐字节初始化。其他请求缓冲区及共享窗口的清理规则不变。
 
 #### Host 用一个状态表示绑定生命周期
 
@@ -1558,7 +1558,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 #### Guest 按创建类型准备 runtime
 
-完成第 15.5 节的创建分类和拆表删除、第 15.6 节的占位文件替换后，[native_clone()](kernel/patches/linux/wasm-mirror-native-fork-and-vfork-in-the-guest.patch) 直接按线程或进程分支，删除独立的 `snapshot` 判断。线程沿用父任务的 runtime 引用。进程在取得父表互斥锁前调用 `native_runtime_alloc(n->runtime->family)`，为独立表分配 runtime 并引用同一启动树。分配失败直接释放预留。
+完成第 15.5 节的创建分类和拆表删除、第 15.6 节的占位文件替换后，[native_clone()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 直接按线程或进程分支，删除独立的 `snapshot` 判断。线程沿用父任务的 runtime 引用。进程在取得父表互斥锁前调用 `native_runtime_alloc(n->runtime->family)`，为独立表分配 runtime 并引用同一启动树。分配失败直接释放预留。
 
 删除 `native_copy_runtime()` 和仅处理 `uk_native_restore_fds()` 失败的 `rollback` 分支。保留 `copy_process()` 失败时的解锁与资源回收。已创建 Guest 子任务但 Host 创建失败时，仍按 `created_tid` 判断，清除创建者关联并唤醒 `TASK_NEW` 子任务一次，让它自行退出。
 
@@ -1569,16 +1569,16 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 将 open、socket、accept 和 epoll 创建中重复的 `UKN_INSTALL_FD` 回报检查合并。负错误码原样返回，超过 `INT_MAX` 返回 `EOVERFLOW`，通过检查后才能缩窄类型。新号码统一由 `uk_native_reserve_fd()` 检查限额并精确预留，禁止改选空号。保留各调用点的顺序和错误语义。
 
 - open 在 `uk_native_openat()` 内校验参数后预留，避免提前改变错误优先级。阻塞的 FIFO 打开和 accept 等待期间释放表互斥锁，最终安装仍与 fork 互斥。
-- [pipe 和 socketpair](kernel/patches/linux/wasm-proxy-native-Unix-sockets-and-file-passing.patch) 按第 15.17 节分别校验两个号码，再共用精确预留。删除 `native_reserve_number()` 的任务参数和 XArray 查询，保留越界、重复号码检查和整对撤销。
+- [pipe 和 socketpair](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_rights.h) 按第 15.17 节分别校验两个号码，再共用精确预留。删除 `native_reserve_number()` 的任务参数和 XArray 查询，保留越界、重复号码检查和整对撤销。
 - `dup*` 保留指定号码、下界及协议错误检查。同号操作和覆盖已打开目标按第 15.6 节处理，不能对已打开目标走空号预留。
 
 #### Guest close_range 复用 FD 回报路径
 
-按第 15.5 节校验区间、标志和两侧 `CLOSE_RANGE_UNSHARE` 准入条件。拆表和运行库索引移除后，[native_close_range()](kernel/patches/linux/wasm-unshare-native-files-in-close_range.patch) 在表互斥锁内调用 `native_fd_report(n, req, UKN_CONTINUE_REPORT)`。仅在 Host 返回零时直接调用 `uk_native_close_range()`，传入 CLOEXEC 选择。删除 `native_apply_range()`、临时表清理及独立的通信失败分支。正常返回由调用方解锁，传输失败由回报函数解锁并执行退出处理，不能重复解锁或重试关闭。
+按第 15.5 节校验区间、标志和两侧 `CLOSE_RANGE_UNSHARE` 准入条件。拆表和运行库索引移除后，[native_close_range()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 在表互斥锁内调用 `native_fd_report(n, req, UKN_CONTINUE_REPORT)`。仅在 Host 返回零时直接调用 `uk_native_close_range()`，传入 CLOEXEC 选择。删除 `native_apply_range()`、临时表清理及独立的通信失败分支。正常返回由调用方解锁，传输失败由回报函数解锁并执行退出处理，不能重复解锁或重试关闭。
 
 #### exec 沿用原有互斥范围
 
-删除拆表和运行库索引后，[native_exec_files()](kernel/patches/linux/wasm-let-native-threads-replace-their-group.patch) 仍在同一临界区内完成继承复核、向 Host 请求提交及 CLOEXEC 清理。保留失败回滚和锁序检查。独占准入无需再派生一套提前解锁规则。
+删除拆表和运行库索引后，[native_exec_files()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) 仍在同一临界区内完成继承复核、向 Host 请求提交及 CLOEXEC 清理。保留失败回滚和锁序检查。独占准入无需再派生一套提前解锁规则。
 
 #### 实施与验收
 
@@ -1593,7 +1593,7 @@ Host 在发布本轮请求时，仅当确实向 `slot` 写入了元数据或数�
 
 Native → Native 继续走映像准备和 `UKN_CONTINUE_REPORT`。Native → EMU 分两步完成，先确认线程组条件，再在提交前确认交接。非根进程仍由原 Host 子进程执行模块内置只读 shmem [等待程序](native/module/guest_exec.h)。
 
-1. Guest 解析脚本并确定最终 ELF 后，只对 EMU 目标发送 `UKN_CHECK_EMU`。Host 拒绝有活跃同组线程的请求，等待正在退出的同组线程完成，并将已排队的 EXIT 排在确认之前。Guest 等待相应代理线程退出，在 [begin_new_exec()](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) 越过不可回退点前暂停本组信号路由，排空在途投递，完成本侧准入和复核。非根进程先固定本次等待所需的 Guest TGID 和原启动树身份，使 vfork 父线程恢复后能立即发信号。不得覆盖外层等待程序。
+1. Guest 解析脚本并确定最终 ELF 后，只对 EMU 目标发送 `UKN_CHECK_EMU`。Host 拒绝有活跃同组线程的请求，等待正在退出的同组线程完成，并将已排队的 EXIT 排在确认之前。Guest 等待相应代理线程退出，在 [begin_new_exec()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/fs/exec.c) 越过不可回退点前暂停本组信号路由，排空在途投递，完成本侧准入和复核。非根进程先固定本次等待所需的 Guest TGID 和原启动树身份，使 vfork 父线程恢复后能立即发信号。不得覆盖外层等待程序。
 2. Guest 用成功预检的请求 ID 回复 `UKN_SWITCH_EMU`。[Host](native/module/unkernel.c) 仅在本轮 exec 输入完整且没有已准备的 Native 映像时接受，拒绝错序、重复和携带额外数据的响应。由 [Host 执行 exec 的线程](native/module/guest_exec.h) 复核组长与线程数、FD 表独占、预留及继承限制、子进程、线程和共享 pending 集合。按本会话的 `process_id == family_id` 判断启动树根，Guest 不指定 Host 的处置方式。
 3. 按下表交接。Guest 核对绑定、代次、调用和本轮请求 ID，按本侧启动树身份验证结果。任何旧绑定的 EXIT 均不能影响新映像。
 
@@ -1615,15 +1615,15 @@ Native → Native 继续走映像准备和 `UKN_CONTINUE_REPORT`。Native → EM
 
 [signal_member()](native/module/guest_process.h) 在锁内从已命中的同树等待绑定一次取出目标 `slot`、`generation` 和完整 `task`，锁外发送。沿用转发 kill 的元数据，`args[0]` 和 `args[2]` 分别携带目标槽位和代次，`args[1]` 保留信号，`result` 保留目标任务编号。请求头的槽位及代次仍属于发送者。普通 Host 本地投递不变。
 
-[native_waiter_kill()](kernel/patches/linux/wasm-report-emulated-child-exits-to-native-parents.patch) 在缩窄字段前检查范围，按槽位查找并核对代次、任务、等待目标和发送者所属启动树，删除全表扫描。允许目标已发布但尚未收到等待请求 ID 的交接窗口。锁内取得稳定的 TGID 引用，锁外沿用 Guest 权限检查和信号路由。过期或跨树目标返回 `ESRCH`，禁止按数值 PID 重查。保留信号零检查和跨域 `si_pid = 0`。
+[native_waiter_kill()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) 在缩窄字段前检查范围，按槽位查找并核对代次、任务、等待目标和发送者所属启动树，删除全表扫描。允许目标已发布但尚未收到等待请求 ID 的交接窗口。锁内取得稳定的 TGID 引用，锁外沿用 Guest 权限检查和信号路由。过期或跨树目标返回 `ESRCH`，禁止按数值 PID 重查。保留信号零检查和跨域 `si_pid = 0`。
 
 #### 进程组投递沿用原有快照
 
-[进程组投递](kernel/patches/linux/wasm-forward-group-kill-to-native-processes.patch) 保留现有快照、进程去重和错误合并顺序。按第 15.9 节从线程组取得路由。保持本地投递相对 fork 的顺序，跨域投递与交接等待仍在 `tasklist_lock` 外执行。
+[进程组投递](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 保留现有快照、进程去重和错误合并顺序。按第 15.9 节从线程组取得路由。保持本地投递相对 fork 的顺序，跨域投递与交接等待仍在 `tasklist_lock` 外执行。
 
 #### 集中处理 exec 旧映射失效
 
-先统一 [native_reexec_call()](kernel/patches/linux/wasm-resume-emulation-after-a-native-exec.patch) 与退出路径对旧地址空间的判断，再删除为 Guest vfork 共享地址空间而提前执行的 `native_unmap()`。区分映像提交结果和映射归属。`current->mm` 改变只说明旧地址已经失效，不能单凭它认定 exec 成功。
+先统一 [native_reexec_call()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) 与退出路径对旧地址空间的判断，再删除为 Guest vfork 共享地址空间而提前执行的 `native_unmap()`。区分映像提交结果和映射归属。`current->mm` 改变只说明旧地址已经失效，不能单凭它认定 exec 成功。
 
 - 仍在原地址空间且可回退时，只用 `kvfree()` 释放本次内核参数块 `ctx.map`。
 - 地址空间替换后，`ctx.map` 与 exec 地址空间无关，在各出口统一由 `kvfree()` 释放（任务已不再持有持久的 `n->buffer`）。成功返回、部分安装失败及致命退出均不得按旧地址执行 munmap。保留成功 exec 的入口寄存器，避免走普通 syscall 重启处理。
@@ -1641,7 +1641,7 @@ Native → Native 继续走映像准备和 `UKN_CONTINUE_REPORT`。Native → EM
 
 第 15.8 节的原始参数快照、两侧各 68 KiB 的传输缓冲区和已准备的映像分别管理。首块和 `UKN_EXEC_MORE` 请求的续块仍按第 15.12 节传输，核对总长、偏移和实际分块长度。最后一块仍需完整交付。
 
-- [Guest](kernel/patches/linux/wasm-replace-a-running-native-image-on-exec.patch) 在 `native_exec_read()` 完成、输入已复制到独立内存后释放并清空 `n->frame`，后续解析不得再引用原槽位。保留局部请求、调用编号和映像准备所需的请求 ID。
+- [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_reexec.h) 在 `native_exec_read()` 完成、输入已复制到独立内存后释放并清空 `n->frame`，后续解析不得再引用原槽位。保留局部请求、调用编号和映像准备所需的请求 ID。
 - [Host](native/module/guest_exec.h) 在最后一块的 `exchange()` 收到合法的提交或切换动作、确认没有在途传输后调用 `release_private()`，在替换映像或等待 Guest 提交前清空 `b->data`。删除等待程序路径的重复释放。提前失败、取消、断连和 STOP 仍由持有者清理一次。
 - Native → Native 和第 15.15 节的 Native → EMU 最终 `UKN_HOST_RESULT` 只携带成功或错误结果，`UKN_REQ_PULL = 0`、`input_len = 0`。按第 15.17 节统一规则，Guest 跳过 PULL，Host 拒绝该轮 PULL（且 `b->data` 已释放，亦拒绝 PUSH）。继续检查预期动作、结果、槽位、代次、调用及请求 ID。参数续块则置位 `UKN_REQ_PULL = 1` 并填写 `input_len`。
 
@@ -1690,7 +1690,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 #### 按 `UKN_REQ_PULL` 统一决定本轮是否 PULL
 
-用第 15.12 节的 `UKN_REQ_PULL` 替代两侧按 syscall 和上一轮动作拼凑的 PULL 判定表。Host 在实际向 `slot` 写入元数据或数据的调用点置位 `UKN_REQ_PULL`，其余轮次清零；[Guest](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch) 在 `native_wait_request()` 中仅检查 `req->flags & UKN_REQ_PULL` 决定是否调用 `native_pull()`，无需保存上轮动作或按 syscall 分类跳过 PULL。[Host 传输层](native/module/guest_transport.h)按同一位检查阶段转换：`UKN_REQ_PULL = 1` 须先 PULL 后可选 PUSH；`UKN_REQ_PULL = 0` 禁止 PULL，允许有输出的轮次直接从 `NONE` 进入 `PUSHED`。
+用第 15.12 节的 `UKN_REQ_PULL` 替代两侧按 syscall 和上一轮动作拼凑的 PULL 判定表。Host 在实际向 `slot` 写入元数据或数据的调用点置位 `UKN_REQ_PULL`，其余轮次清零；[Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 在 `native_wait_request()` 中仅检查 `req->flags & UKN_REQ_PULL` 决定是否调用 `native_pull()`，无需保存上轮动作或按 syscall 分类跳过 PULL。[Host 传输层](native/module/guest_transport.h)按同一位检查阶段转换：`UKN_REQ_PULL = 1` 须先 PULL 后可选 PUSH；`UKN_REQ_PULL = 0` 禁止 PULL，允许有输出的轮次直接从 `NONE` 进入 `PUSHED`。
 
 | 轮次来源 | `UKN_REQ_PULL` | 说明 |
 | --- | --- | --- |
@@ -1705,7 +1705,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 第 15.5 节生效后，只有 pipe、pipe2 和 socketpair 一次创建多个 FD，结果始终为两个或失败。删除 [Host](native/module/guest_rights.h) 的 `fd_batch`、动态分配、可发布前缀及 `reserve_fd_batch()/finish_fd_batch()`。`guest_pair()` 用两个局部 `guest_install`，只记录本次成功预留的项数供失败清理。两端都从私有记录提交和撤销。
 
-1. [Guest](kernel/patches/linux/wasm-proxy-native-Unix-sockets-and-file-passing.patch) 首次 PULL 取得参数，校验后沿用 `UKN_INSTALL_FD` 请求预留，`arg`、`len` 和 `result` 均为零。由原调用号确定数量，删除 `UKN_RESERVE_FDS`，不允许消息调用发起安装。
+1. [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_rights.h) 首次 PULL 取得参数，校验后沿用 `UKN_INSTALL_FD` 请求预留，`arg`、`len` 和 `result` 均为零。由原调用号确定数量，删除 `UKN_RESERVE_FDS`，不允许消息调用发起安装。
 2. Host 在同一次加锁内按第 15.6、15.14 节预留两个空号（占位文件统一为 `O_RDWR`，仅保留 `O_CLOEXEC`）。成功时 `UKN_HOST_RESULT.result = 2`，将两个 `__u32` 号码写入 `slot->data`，置位 `UKN_REQ_PULL = 1`、`input_len = 8`。Guest 第二次 PULL 后核对长度、号码范围和互异性，精确预留并创建两个文件。任一侧失败则返回负错误（失败回报 `UKN_REQ_PULL = 0`）并撤销已取得的资源，禁止部分成功。
 3. 仅在两项都准备好后允许 `UKN_PAIR_OUT`。Host 核对上一轮结果及两份私有记录，从记录写回号码，回报零或负错误码（`UKN_REQ_PULL = 0`）。两个动作均无需 PUSH，最后的确认无需 PULL。写回期间不持有阻碍缺页、取消或其他 FD 操作的锁。
 4. Guest 收到零才安装两项并回复成功，Host 收到成功才整对发布。失败时不得留下半对。Guest 的安装与 fork 快照互斥，禁止子进程只继承一端。提交后失联按第 15.6 节处理。
@@ -1723,7 +1723,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 第 15.17 节的号码改走数据区。删除[共享头](include/uk_native.h)中的 `UKN_FD_MAX`、`ukn_slot.fd_count`、`fds[]` 以及第 15.13 节已废弃的 `ukn_slot.map_id`，释放的空间归入 `reserved`。第 15.19 节移除 `sock.copied` 和 `sock.extra` 后，普通元数据由 `args[6]`（48 字节）和以 `ukn_msg`（2232 字节）为最大成员的联合体组成。`ukn_metadata_size()` 取 `offsetof(struct ukn_slot, reserved)`，即 48 + 2232 = 2280 字节（`msg.control` 偏移 232，保持 8 字节对齐）。预备 I/O 取 `offsetof(struct ukn_slot, sock) + sizeof(struct ukn_sock)`，即 48 + 132 = 180 字节。缺页只复制页面。
 
-[Host](native/module/guest_transport.h) 和 [Guest](kernel/patches/linux/wasm-lend-a-native-transfer-window-per-vCPU.patch) 共用同一长度计算复制量和 `transfer_bytes`。保持窗口布局、`xfer` 与 `data` 偏移、传输描述符隔离和窗口清零规则。两端不得读取未传输的预留字节，也不得把旧数据带入下一轮。
+[Host](native/module/guest_transport.h) 和 [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 共用同一长度计算复制量和 `transfer_bytes`。保持窗口布局、`xfer` 与 `data` 偏移、传输描述符隔离和窗口清零规则。两端不得读取未传输的预留字节，也不得把旧数据带入下一轮。
 
 #### 控制消息只处理值数据
 
@@ -1731,7 +1731,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 #### 每条消息只确认一次
 
-[Host](native/module/guest_message.h) 和 [Guest](kernel/patches/linux/wasm-proxy-native-socket-messages-and-route-netlink.patch) 沿用同一循环。单条调用的上限为一。整个批次固定同一套接字，逐条取得用户头部和 iovec。只保留 `prepared` 区分本条输入是否已准备，删除 `message_entry.rights`、`reserved`、`pending` 和 [valid_message_reply()](native/module/unkernel.c) 中允许回退最后一条的分支。
+[Host](native/module/guest_message.h) 和 [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_msg.h) 沿用同一循环。单条调用的上限为一。整个批次固定同一套接字，逐条取得用户头部和 iovec。只保留 `prepared` 区分本条输入是否已准备，删除 `message_entry.rights`、`reserved`、`pending` 和 [valid_message_reply()](native/module/unkernel.c) 中允许回退最后一条的分支。
 
 1. `UKN_MSG_IN.arg` 必须等于 `done` 且小于 `limit`。Host 只在上一条已结束时准备本条输入。输入失败不能继续输出或取下一条。
 2. `UKN_MSG_OUT` 传回本条结果。Host 核对已准备的输入、索引和实际可访问长度后，完成必要的数据、地址、控制信息及批量 `msg_len` 写回。写回全部成功才递增 `done` 并确认。保留单条发送的相同确认流程。
@@ -1748,14 +1748,14 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 #### 等待保留一种结果布局
 
-[Host](native/module/guest_wait.h) 和 [Guest](kernel/patches/linux/wasm-proxy-native-poll-select-and-epoll-waits.patch) 共用按项数计算长度的纯函数，乘法前检查范围。poll 每项 8 字节，最多 8192 项。select 每组向上取整到 64 位字，三组位置固定，最多 65536 位。epoll 等待没有输入数据，返回事件的传输步长为 16 字节。
+[Host](native/module/guest_wait.h) 和 [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_wait.h) 共用按项数计算长度的纯函数，乘法前检查范围。poll 每项 8 字节，最多 8192 项。select 每组向上取整到 64 位字，三组位置固定，最多 65536 位。epoll 等待没有输入数据，返回事件的传输步长为 16 字节。
 
 - poll 和 select 只要成功就返回同样大小的结果区，包括零就绪。Guest 负责生成完整结果，Host 只写回 `revents` 或非空集合。保留 poll 中断清除 `revents`、select 中断不写集合、epoll 只返回实际事件的差异。
 - 沿用 `ukn_wait.timed` 的 0/1 语义。第 15.6 节删除运行库就绪合并后，去掉 `native_wait_run()` 的 `ready` 分支。Guest 保留剩余时间和取消补偿，Host 按原调用、超时指针和 `STICKY_TIMEOUTS` 判断用户写回。保留临时信号掩码恢复、select 微秒规范化和只读超时指针的错误语义。
 
 #### 套接字只保留一份实际数据长度
 
-同步修改 [Host](native/module/guest_socket.h)、[Guest](kernel/patches/linux/wasm-proxy-native-TCP-and-UDP-through-guest-sockets.patch) 和[协议](include/uk_native.h)。`resp.len` 表示实际输出字节，`resp.result` 保留系统调用返回值。Host 仍用私有请求容量、实际可访问长度和本轮已完成的 PUSH 独立校验，任何不一致均在用户写回前拒绝。
+同步修改 [Host](native/module/guest_socket.h)、[Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_socket.h) 和[协议](include/uk_native.h)。`resp.len` 表示实际输出字节，`resp.result` 保留系统调用返回值。Host 仍用私有请求容量、实际可访问长度和本轮已完成的 PUSH 独立校验，任何不一致均在用户写回前拒绝。
 
 - `recvfrom` 直接删除 `ukn_sock.copied`（不保留预留填充），`struct ukn_sock` 缩为 132 字节（`addrlen` 与 `addr[128]`）。收到数据时要求 `arg == 1`，长度不得超过请求、可写范围或非负返回值。没有 `MSG_TRUNC` 时长度必须等于成功返回值。保留 UDP 截断时返回完整包长及 TCP 丢弃数据的情况。无数据且无地址时省去 PUSH。空数据报仍须实际接收，要求来源地址时仍传回地址和真实长度。`UKN_MSG_OUT` 的 `ukn_msg.copied` 仍用于区分消息数据、返回值和控制信息。
 - 单个选项只使用 `slot->data`，删除 `ukn_sock.extra[2048]`、两端分段复制、扩展区清理和长度特判。`setsockopt` 对负长度或超过 `UKN_DATA_SIZE` 的输入返回 `EINVAL`，禁止截短执行。`getsockopt` 对负容量返回 `EINVAL`，有效容量取用户容量和 65536 的较小值。`sock.addrlen` 只传请求容量，实际输出只认 `resp.len`，不得超过有效容量和已传回的字节数。非空要求 `arg == 3`，成功时包括零长度都要写回实际 `optlen`。
@@ -1764,7 +1764,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 #### 文件偏移使用固定输入布局
 
-[Host 文件操作](native/module/guest_fds.h)和 [Guest](kernel/patches/linux/wasm-proxy-native-sendfile-and-splice.patch) 沿用固定偏移布局。sendfile 为 8 字节，splice 和 copy_file_range 为 16 字节。缺少指针时对应位置填零，不读取用户地址。输出仍由原始指针和实际结果决定，无偏移指针时禁止回传偏移。
+[Host 文件操作](native/module/guest_fds.h)和 [Guest](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 沿用固定偏移布局。sendfile 为 8 字节，splice 和 copy_file_range 为 16 字节。缺少指针时对应位置填零，不读取用户地址。输出仍由原始指针和实际结果决定，无偏移指针时禁止回传偏移。
 
 | 调用 | 必须保留的写回与错误顺序 |
 | --- | --- |
@@ -1792,7 +1792,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 #### 保留现有文件引用规则
 
-第 15.6 节完成后，[native_pselect()](kernel/patches/linux/wasm-proxy-native-poll-select-and-epoll-waits.patch) 可逐字合并三个集合以检查号码，每个选中号码只查一次，实际等待仍使用原集合。保留高位无效 FD 和预留未安装号码的 `EBADF`。dup 和 `F_SETFD` 只在最终检查覆盖相同错误和顺序时删除重复预查。
+第 15.6 节完成后，[native_pselect()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_wait.h) 可逐字合并三个集合以检查号码，每个选中号码只查一次，实际等待仍使用原集合。保留高位无效 FD 和预留未安装号码的 `EBADF`。dup 和 `F_SETFD` 只在最终检查覆盖相同错误和顺序时删除重复预查。
 
 [Host](native/module/guest_fds.h) 沿用 `fget()/fput()` 及原有锁内身份复核。`published_file()` 返回的文件和运行库登记各自持有引用，所有路径由同一入口释放。保留 `O_PATH` 过滤、同号替换、fork 复制和 exec 后的登记清理。无需引入裸指针 RCU 查表或按来源区分借用与持有。
 
@@ -1839,7 +1839,7 @@ Guest 接收线程持续取到 `EAGAIN`。最后一次判空与生产者入队�
 
 1. [runtime_open()](native/module/runtime_files.h) 直接把路径复制到 Host 私有的 `slot->data + prefix`。`openat2` 的 `prefix` 为已校验的 24 字节 `open_how`，其余为零。保留用户提供的原始结构长度、扩展字节检查、高位标志、`RESOLVE_IN_ROOT` 与目录引用。删除 `strndup_user()`、`strlen()`、第二次复制及文件名释放。
 2. 准备成功时 `result = 0`，`input_len = prefix + 含 NUL 的路径长度`。准备失败时 `result` 保留负错误码，`input_len = 0`，不得触发安装或授权。同步修改 `valid_transition()` 中原来依赖 `req->result > 0` 的 open 判断，不改变运行库 FD 操作、clone 或普通 I/O 对 `result` 的解释。
-3. [native_open()](kernel/patches/linux/wasm-proxy-native-range-and-positioned-file-I-O.patch) 先处理准备错误，再核对 `prefix < input_len <= prefix + PATH_MAX` 和实际 PULL 长度，之后才能读取结构并相减。要求第一个 NUL 恰好在末尾。保留 Guest 对调用号、原始标志、解释器及运行库名称的独立校验，空串仍交由相应文件系统语义处理。
+3. [native_open()](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_user.c) 先处理准备错误，再核对 `prefix < input_len <= prefix + PATH_MAX` 和实际 PULL 长度，之后才能读取结构并相减。要求第一个 NUL 恰好在末尾。保留 Guest 对调用号、原始标志、解释器及运行库名称的独立校验，空串仍交由相应文件系统语义处理。
 4. 收到运行库授权请求后，`open_library()` 使用本次调用独占的同一快照。保留原名和解析后路径两次授权、属主、权限、符号链接和同一固定路径上的打开检查。`d_path()` 继续使用独立的临时区，避免将传输页尾部兼作工作区。
 5. 两端沿用调用结束时的统一释放路径。覆盖阻塞 FIFO 和失败退出，禁止在首次 PULL 时释放仍可能用于授权的快照。
 
@@ -2243,7 +2243,7 @@ struct ukn_exchange {
 #### 15.25.1 阶段 1：热路径微优化与 Arena 零拷贝预拉取
 
 1. **放宽 `UKN_EXCHANGE` 组合切片上限至 `UKN_SLOT_SIZE`（68 KiB）**：
-   - 将 [unkernel.c](native/module/unkernel.c) 与 [native_spawn.c](native/runtime/native_spawn.c) 中 `UKN_EX_PULL_INLINE` 的 `pull_cap` 及 `UKN_EX_PUSH_DATA` 的 `push_len` 上限由 `UKN_DATA_SIZE`（64 KiB）放宽至 `UKN_SLOT_SIZE`（68 KiB），并在 [native_transfer.h](kernel/patches/linux/wasm-use-kernel-buffers-for-native-syscall-forwardin.patch) 中放宽组合推送判断条件；`copy_transfer_user()` 仍只拷贝 `[0, meta)` 与 `[UKN_PAGE_SIZE, UKN_PAGE_SIZE + data_len)`（`data_len <= UKN_DATA_SIZE`），不传输预留空隙。由此 **64 KiB `write`/`pwrite`/`sendto` 全部一次内联拉取**，彻底消除溢出的二次 `UKN_TRANSFER` ioctl。同步更新 [exchange-session.c](native/tests/native-proxy/exchange-session.c) 边界校验。
+   - 将 [unkernel.c](native/module/unkernel.c) 与 [native_spawn.c](native/runtime/native_spawn.c) 中 `UKN_EX_PULL_INLINE` 的 `pull_cap` 及 `UKN_EX_PUSH_DATA` 的 `push_len` 上限由 `UKN_DATA_SIZE`（64 KiB）放宽至 `UKN_SLOT_SIZE`（68 KiB），并在 [native_transfer.h](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native_transfer.h) 中放宽组合推送判断条件；`copy_transfer_user()` 仍只拷贝 `[0, meta)` 与 `[UKN_PAGE_SIZE, UKN_PAGE_SIZE + data_len)`（`data_len <= UKN_DATA_SIZE`），不传输预留空隙。由此 **64 KiB `write`/`pwrite`/`sendto` 全部一次内联拉取**，彻底消除溢出的二次 `UKN_TRANSFER` ioctl。同步更新 [exchange-session.c](native/tests/native-proxy/exchange-session.c) 边界校验。
 2. **消除 `uk_raise_irq_mask()` 的无条件 `futex_wake` 系统调用**：
    - 在 `uk_vm_t` 中维护 `cpu0_sleeping`（及次级 vCPU 休眠标记）原子计数，进入 `uk_futex_wait_*` 前置 1 + 全内存屏障重查 `host_irqs` / `stop_requested`；[uk_raise_irq_mask()](native/runtime/vm.c) 在置位中断位后仅当存在休眠中的 vCPU 时才执行 `uk_futex_wake_all(word)`，彻底消除活跃期的无效 `SYS_futex(FUTEX_WAKE)`。
 3. **Host `alloc_private()` 仅清零有效元数据前缀**：
@@ -2295,8 +2295,8 @@ struct ukn_exchange {
 
 ## 源码参考
 
-- [Unkernel arch/wasm patch：`__ret_from_fork()`、`copy_thread()` 与 Task 用户态入口](https://github.com/vproxy-tools/unkernel/blob/native/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch#L7519-L7612)
-- [Unkernel arch/wasm patch：`do_syscall()`](https://github.com/vproxy-tools/unkernel/blob/native/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch#L9216-L9245)
+- [Unkernel arch/wasm：`__ret_from_fork()`、`copy_thread()` 与 Task 用户态入口](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/process.c)
+- [Unkernel arch/wasm：`do_syscall()`](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/traps.c)
 - [Unkernel Native Runtime：`secondary_cpu_run()`](https://github.com/vproxy-tools/unkernel/blob/native/native/runtime/vm.c#L474-L585)
 - [Unkernel Native Runtime：`uk_resume()`](https://github.com/vproxy-tools/unkernel/blob/native/native/runtime/vm.c#L948)
 - [Linux 进程创建：kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)

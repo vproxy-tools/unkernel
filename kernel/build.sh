@@ -11,11 +11,10 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|source|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|all]  (default: all)
 #
-# `patches` exports the commits of the kernel tree ($KSRC, what it has
-# checked out) on $LINUX_BASE to kernel/patches/linux
-# (kernel/tools/export-patches.sh).
+# `source` prepares the same external Linux checkout used by all kernel builds
+# and prints its absolute path. Set KSRC to use an existing development tree.
 #
 # `all` is idempotent: finished steps are skipped or rebuilt incrementally.
 # It builds both kernels (KW_SMP=0: the UP kernel only), the data disk
@@ -48,15 +47,13 @@
 # "number" (#<12 hex digits>: a hash of the kernel tree with its uncommitted
 # changes, the kwemu sources, the wasm-ld patches and the zig version, so
 # every other build of the kernel module has another banner, which is what a
-# snapshot is matched against), and the date of the newest commit (author
-# date) on the kernel tree. KBUILD_BUILD_USER, _HOST, _VERSION and
+# snapshot is matched against), and the author date of the checked-out
+# kernel commit. KBUILD_BUILD_USER, _HOST, _VERSION and
 # _TIMESTAMP in the environment take precedence.
 #
-# Everything large lives under vendor/ (gitignored):
+# Linux lives outside this checkout. Other large downloads and builds use vendor/
 #   vendor/src/llvm22               llvm-project llvmorg-22.1.8 (sparse: llvm, lld)
 #   vendor/build/lld22              wasm-ld with kernel/patches/llvm applied
-#   vendor/src/linux-wasm-kernel    Linux at $LINUX_BASE (kernel.org) + kernel/patches/linux
-#                                   (branch kw-arm64-user)
 #   vendor/build/kernel             UP kernel build output (vmlinux = the wasm64 module,
 #                                   vmlinux32.wasm = the same lowered to a 32-bit memory/table,
 #                                   the default for the browser page)
@@ -104,10 +101,12 @@
 #   KWEMU_STATS=1  build the UP library with -Dkwemu-stats into vendor/build/kwemu-stats
 #                  (what `stats` sets; ignored with KWEMU=)
 #   JOBS=n         parallelism (default: nproc)
-#   KSRC=dir       kernel source tree, e.g. a git worktree (default: vendor/src/linux-wasm-kernel)
+#   KSRC=dir       existing external unkernel-linux checkout, used as-is
+#                  (default: $XDG_CACHE_HOME/unkernel/src/unkernel-linux,
+#                  with XDG_CACHE_HOME defaulting to $HOME/.cache)
 #   KOUT=dir       UP kernel build output (default: vendor/build/kernel)
 #   KOUT_SMP=dir   SMP kernel build output (default: vendor/build/kernel-smp)
-#   LINUX_REPO=url where a fresh kernel tree fetches $LINUX_BASE from (default: kernel.org)
+#   LINUX_REPO=url mirror of vproxy-tools/unkernel-linux for the managed checkout
 #   WASM_OPT=path  wasm-opt for the 32-bit lowering (default: vendor/toolchain/binaryen,
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
 set -euo pipefail
@@ -115,13 +114,15 @@ set -euo pipefail
 . "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
 jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
-if [ "$what" != native ] && [ "$what" != native-smp ]; then use_real_host_tools; fi
+case "$what" in
+native|native-smp|source) ;;
+*) use_real_host_tools ;;
+esac
 
-# Kernel base: Linux v7.3.4 from kernel.org, fetched by exact commit (shallow).
-# arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
-# wasm-7.0); see .agents/kernel.md.
-LINUX_REPO="${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}"
-LINUX_BASE=7595a62d45ee1a2297eafa5f2ef5d0a45142d84d
+# Keep the exact kernel revision in step with the host ABI.
+LINUX_REPO="${LINUX_REPO:-https://github.com/vproxy-tools/unkernel-linux.git}"
+LINUX_BRANCH=linux-7.3.4
+LINUX_COMMIT=48988b37114260025899eda3a4a51c5923481cdf
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
@@ -129,7 +130,8 @@ BINARYEN_VERSION=133
 BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
 BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
 
-ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/unkernel"
+ksrc="${KSRC:-$cache/src/unkernel-linux}"
 kout="${KOUT:-$build/kernel}"
 # The base initramfs and its bundle (guest/lib/env.sh), the distro images.
 base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
@@ -189,39 +191,61 @@ build_toolchain() {
 	ln -sf "$out/bin/lld" "$toolchain/wasm-ld"
 }
 
+# Publish a complete checkout only after the pinned revision is available.
+clone_kernel_tree() (
+	local tmp
+	tmp=$(mktemp -d "$ksrc.tmp.XXXXXXXX")
+	trap 'rm -rf -- "$tmp"' EXIT
+	git clone --no-checkout --single-branch --branch "$LINUX_BRANCH" --no-tags -- "$LINUX_REPO" "$tmp"
+	git -C "$tmp" checkout -q --detach "$LINUX_COMMIT"
+	mv -T "$tmp" "$ksrc"
+)
+
 prepare_kernel_tree() {
-	if [ ! -e "$ksrc/.git" ]; then  # -e: a worktree has a .git file
-		# Only the base commit (shallow); `git fetch --deepen N` adds history.
-		rm -rf "$ksrc.tmp"
-		mkdir -p "$ksrc.tmp"
-		git -C "$ksrc.tmp" init -q
-		git -C "$ksrc.tmp" remote add origin "$LINUX_REPO"
-		git -C "$ksrc.tmp" fetch --depth 1 origin "$LINUX_BASE"
-		git -C "$ksrc.tmp" checkout -q --detach FETCH_HEAD
-		mv "$ksrc.tmp" "$ksrc"
+	local changes
+	ksrc=$(realpath -m "$ksrc")
+	if [[ "$ksrc/" == "$(realpath "$root")/"* ]]; then
+		echo "Linux sources must be outside $root (got $ksrc)" >&2
+		return 1
 	fi
-	if ! git -C "$ksrc" rev-parse -q --verify kw-arm64-user >/dev/null; then
-		git -C "$ksrc" checkout -q --detach "$LINUX_BASE"
-		git_am "$ksrc" $(sed "s|^|$root/kernel/patches/linux/|" "$root/kernel/patches/linux/series")
-		git -C "$ksrc" checkout -q -b kw-arm64-user
+	if [ -z "${KSRC:-}" ]; then
+		# Hold a shared lock through Kbuild. Only a clone or pin change
+		# needs exclusive access, including across different project trees.
+		mkdir -p "$(dirname "$ksrc")"
+		exec 9>>"$ksrc.lock"
+		flock -s 9
+		if [ ! -e "$ksrc/.git" ] || [ "$(git -C "$ksrc" rev-parse HEAD)" != "$LINUX_COMMIT" ]; then
+			flock -x 9
+			if [ ! -e "$ksrc" ]; then
+				clone_kernel_tree
+			fi
+		fi
 	fi
-	# An existing branch is never re-applied: say so when what is checked
-	# out (kw-arm64-user, or the branch of a KSRC worktree) no longer
-	# matches the series (an older series, or commits not yet exported).
-	local npatch ncommit
-	npatch=$(wc -l <"$root/kernel/patches/linux/series")
-	ncommit=$(git -C "$ksrc" rev-list --count "$LINUX_BASE..HEAD" 2>/dev/null || echo "?")
-	if [ "$npatch" != "$ncommit" ]; then
-		echo "warning: $ksrc has $ncommit commits on $LINUX_BASE, kernel/patches/linux has $npatch patches;" >&2
-		echo "  export your commits (kernel/build.sh patches), or rename the branch (git -C $ksrc branch -m kw-arm64-user old) to re-apply the series" >&2
+	if [ ! -e "$ksrc/.git" ] || [ "$(git -C "$ksrc" rev-parse --show-toplevel)" != "$ksrc" ]; then
+		echo "Expected an unkernel-linux Git checkout at $ksrc" >&2
+		return 1
 	fi
-	# The emulator contract (include/kw_emu.h) is the source of truth; the
-	# kernel tree has a copy (arch/wasm/include/asm/kw_emu.h). Keep the build consistent if they
-	# drift, and say so: the kernel patch needs updating.
+	if [ -z "${KSRC:-}" ]; then
+		changes=$(git -C "$ksrc" --no-optional-locks status --porcelain --untracked-files=normal)
+		if [ -n "$changes" ] || git -C "$ksrc" symbolic-ref -q HEAD >/dev/null; then
+			echo "Refusing to change $ksrc. Set KSRC to build a development tree." >&2
+			return 1
+		fi
+		if [ "$(git -C "$ksrc" rev-parse HEAD)" != "$LINUX_COMMIT" ]; then
+			if ! git -C "$ksrc" cat-file -e "$LINUX_COMMIT^{commit}" 2>/dev/null; then
+				git -C "$ksrc" fetch --no-tags -- "$LINUX_REPO" "$LINUX_BRANCH"
+			fi
+			git -C "$ksrc" checkout -q --detach "$LINUX_COMMIT"
+		fi
+		flock -s 9
+		if [ "$(git -C "$ksrc" rev-parse HEAD)" != "$LINUX_COMMIT" ]; then
+			echo "Expected $ksrc at $LINUX_COMMIT. Retry after the other kernel build finishes." >&2
+			return 1
+		fi
+	fi
 	if ! cmp -s "$root/include/kw_emu.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"; then
-		echo "warning: include/kw_emu.h differs from the kernel tree's arch/wasm/include/asm/kw_emu.h;" >&2
-		echo "  copying it (commit it on kw-arm64-user and run kernel/build.sh patches)" >&2
-		cp "$root/include/kw_emu.h" "$ksrc/arch/wasm/include/asm/kw_emu.h"
+		echo "include/kw_emu.h differs from $ksrc/arch/wasm/include/asm/kw_emu.h. Update both copies." >&2
+		return 1
 	fi
 }
 
@@ -294,10 +318,7 @@ kernel_stamps() {
 			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
 		} | sha256sum | cut -c1-12
 	)"
-	when="$({
-		git -C "$ksrc" log -1 --format=%at "$LINUX_BASE"
-		git -C "$ksrc" log --format=%at "$LINUX_BASE..HEAD"
-	} | sort -n | tail -1)"
+	when=$(git -C "$ksrc" log -1 --format=%at HEAD)
 	export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-unkernel}"
 	export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-unkernel}"
 	export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-$id}"
@@ -354,8 +375,6 @@ build_native() {
 		*) echo "unsupported native variant=$variant" >&2; return 1 ;;
 	esac
 	if [[ "$root" == /mnt/[a-z]/* ]]; then
-		local cache="${XDG_CACHE_HOME:-$HOME/.cache}/unkernel"
-		ksrc="${KSRC:-$cache/src/linux-wasm-kernel}"
 		case "$variant" in
 			up) out="${KW_BUILD:-$cache/build}/native" ;;
 			smp) out="${KW_BUILD:-$cache/build}/native-smp" ;;
@@ -632,7 +651,7 @@ refresh_index() {
 }
 
 case "$what" in
-patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
+source) prepare_kernel_tree; echo "$ksrc" ;;
 toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
 native) build_native up ;;
@@ -664,5 +683,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|source|kernel|native|native-smp|smp|lower|datadisk|base|distro|stats|all]" >&2; exit 2 ;;
 esac

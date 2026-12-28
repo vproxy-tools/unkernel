@@ -5,7 +5,7 @@ RUN test "$(dpkg --print-architecture)" = arm64 && apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bc bison build-essential ca-certificates clang cmake cpio curl e2fsprogs \
       erofs-utils file flex git iproute2 libelf-dev libssl-dev lld llvm perl \
-      python3 qemu-user rsync xz-utils zstd && rm -rf /var/lib/apt/lists/*
+      python3 qemu-user rsync util-linux xz-utils zstd && rm -rf /var/lib/apt/lists/*
 
 # Keep tools independent of the checkout and of the persistent Kbuild volume.
 RUN curl -fsSL --retry 4 https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz -o /tmp/zig.tar.xz && \
@@ -18,6 +18,6 @@ RUN curl -fsSL --retry 4 https://go.dev/dl/go1.26.0.linux-arm64.tar.gz -o /tmp/g
     echo "bd03b743eb6eb4193ea3c3fd3956546bf0e3ca5b7076c8226334afe6b75704cd  /tmp/go.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/go.tar.gz -C /opt && rm /tmp/go.tar.gz
 ENV PATH="/opt/zig:/opt/go/bin:${PATH}" HOME=/work/home \
-    KSRC=/work/src/linux-wasm-kernel KW_BUILD=/work/build
+    KW_BUILD=/work/build
 WORKDIR /src
 CMD ["node", "native/build.mjs", "all"]

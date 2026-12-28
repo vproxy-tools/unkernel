@@ -5,7 +5,7 @@
 
 **使用入口。** Native Go CLI 用 `--syscall-netns=NAME` 自动创建指定名称的网络命名空间，用 `--syscall-mount` 导出指定的 host 目录。两者可独立启用或组合使用。普通 guest 用户通过标准 Linux 网络命名空间和文件路径使用 host 服务。`--mount` 继续走社区的 9P 实现。
 
-**实现与验收。** [网络补丁](kernel/patches/linux/wasm-route-user-INET-sockets-in-marked-network-names.patch)和[文件补丁](kernel/patches/linux/wasm-mount-native-file-exports-with-kwfilefs.patch)使用 Linux 的网络命名空间、挂载和 fd。启动配置见[第 3 节](#3-通过-netns-选择-host-网络)和[第 8 节](#8-host-文件与目录)，测试入口见[第 9 节](#9-实施顺序与验收)。
+**实现与验收。** [网络实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/net/kwsock.c)和[文件实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/fs/kwfile.c)使用 Linux 的网络命名空间、挂载和 fd。启动配置见[第 3 节](#3-通过-netns-选择-host-网络)和[第 8 节](#8-host-文件与目录)，测试入口见[第 9 节](#9-实施顺序与验收)。
 
 **host 直连默认关闭。** [libunkernel](native/CMakeLists.txt) 同时提供 VM 运行时和 [C11 预置实现](hosts/syscall/)。桌面只需分发一个动态库。host 在创建 VM 时注册函数表，可整组关闭网络或文件，也可把单项业务函数置为 `NULL`。现有 Node host 继续使用 `uk_create`，无需修改插件。第 5 节给出 C 接口和注册示例。
 
@@ -31,27 +31,27 @@ AArch64 应用 → KW_EV_SYSCALL → do_syscall → sys_call_table
 文件操作完成（IOCP 或文件工作线程） → 文件共享完成环 → CPU 0 IRQ 16 → 内核工作项 → 唤醒原任务
 ```
 
-现有 [kwnet](kernel/patches/linux/wasm-kwnet-an-Ethernet-device-backed-by-the-JavaScri.patch) 传的是帧。这条路径上的连接状态、监听端口和 fd 由 guest 协议栈管理。新路径下，guest `bind(127.0.0.1, 0)` 成功后，`getsockname` 返回 host 分配的端口，host 进程可直接连接，无需端口转发。即使没有 kwnet 网卡，这条路径也要能工作。
+现有 [kwnet](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/drivers/net/kwnet.c) 传的是帧。这条路径上的连接状态、监听端口和 fd 由 guest 协议栈管理。新路径下，guest `bind(127.0.0.1, 0)` 成功后，`getsockname` 返回 host 分配的端口，host 进程可直接连接，无需端口转发。即使没有 kwnet 网卡，这条路径也要能工作。
 
 范围限于 `CONFIG_KW_NATIVE`。支持 TCP/UDP、普通文件和目录，不把任意系统调用号或原生 host 句柄暴露给 guest。Wasm、浏览器、host 程序执行和活句柄快照不纳入。
 
 ### 代码核对依据
 
-下文的 Linux 路径相对 `$KSRC`。已核对 Linux 7.3.4 的通用源码与仓库 [补丁序列](kernel/patches/linux/series)。接口定义见 [注册表](include/uk_syscall.h)、[请求类型](include/uk_syscall_types.h) 和 [host 库](include/uk_host_syscall.h)。内核模块参照 `kwnet` 和 [kwvsock](kernel/patches/linux/wasm-kwvsock-an-AF_VSOCK-transport-to-the-JavaScript.patch) 命名为 `kwsock`，专指 host TCP/UDP 后端。`kwvsock` 继续负责 `AF_VSOCK`。文件与目录用 `kwfile_*`。
+下文的 Linux 路径相对 `$KSRC`。内核源码见 [unkernel-linux](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4)。接口定义见 [注册表](include/uk_syscall.h)、[请求类型](include/uk_syscall_types.h) 和 [host 库](include/uk_host_syscall.h)。内核模块参照 `kwnet` 和 [kwvsock](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/net/vmw_vsock/kwvsock.c) 命名为 `kwsock`，专指 host TCP/UDP 后端。`kwvsock` 继续负责 `AF_VSOCK`。文件与目录用 `kwfile_*`。
 
 | 代码入口 | 对设计的约束 |
 | --- | --- |
-| [arch/wasm](kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch) 的 `kernel/traps.c`、`syscall_table.c` 和 Linux `scripts/syscall.tbl` | 入口已执行 arm64 系统调用分发。应用的 `send/recv`、`poll/select/epoll_wait` 要覆盖实际的 `sendto/recvfrom`、`ppoll/pselect6/epoll_pwait` 等入口。保留系统调用分发，另修正 Native UP 的 IRQ 读取，见第 6 节。 |
+| [arch/wasm](https://github.com/vproxy-tools/unkernel-linux/tree/linux-7.3.4/arch/wasm) 的 `kernel/traps.c`、`syscall_table.c` 和 Linux `scripts/syscall.tbl` | 入口已执行 arm64 系统调用分发。应用的 `send/recv`、`poll/select/epoll_wait` 要覆盖实际的 `sendto/recvfrom`、`ppoll/pselect6/epoll_pwait` 等入口。保留系统调用分发，另修正 Native UP 的 IRQ 读取，见第 6 节。 |
 | `net/socket.c` 的 `sock_from_file`、`sock_read_iter`、`sock_write_iter`、`sock_poll` | `sock_from_file` 校验 `file->f_op == &socket_file_ops`。自制普通文件会在 socket 系统调用处得到 `ENOTSOCK`。保留 socket 文件即可复用向量读写和 poll 分发。 |
 | `net/socket.c` 的 `__sys_listen_socket`、`do_accept`、`do_sock_{get,set}sockopt`，`net/core/sock.c` | 通用路径访问 `sock->sk`、网络命名空间和 `sk_prot_creator`。只存 handle 或只替换收发函数都不够。 |
-| [Native SMP 补丁](kernel/patches/linux/wasm-add-native-x86-64-SMP-support.patch) 和 [vm.c](native/runtime/vm.c) | `uk_host_device` 会把从核的普通设备调用转给 CPU 0。`UK_YIELD_DEVICE` 进入公开的 `device_call`。独立的 C socket 后端可以像 [空闲页报告](kernel/patches/linux/wasm-support-native-AArch64-UP-and-SMP-kernels.patch) 一样从当前 vCPU 切回其 host 栈。 |
+| [Native SMP 实现](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native.c) 和 [vm.c](native/runtime/vm.c) | `uk_host_device` 会把从核的普通设备调用转给 CPU 0。`UK_YIELD_DEVICE` 进入公开的 `device_call`。独立的 C socket 后端可以像 [空闲页报告](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native.c) 一样从当前 vCPU 切回其 host 栈。 |
 | [内部 ABI](include/uk_runtime_abi.h) 和 [公开 ABI](include/unkernel.h) | 已有 `uk_boot_info.yield_entry` 与 `uk_host_ops_t`。后者属于 SDK 与库之间的公开接口。直接在内核任务栈调用 libc、Winsock 或 SDK 回调会破坏栈和调用约定，尤其是 Windows x64 上的 SysV 与 MS ABI 边界。 |
 
 ## 2. 阻塞点与解除条件
 
 | 优先级 | 问题与后果 | 解除条件 |
 | --- | --- | --- |
-| P0 构建基线 | 2026-12-19 本机 WSL2 的 `kw-arm64-user` 有 44 个基线后提交，仓库有 45 个补丁。缓存树停在 x86-64 SMP，缺末项 AArch64 和页回收支持。仅用缓存树推断当前 ABI 会出错。 | H0.1 使用独立的 `KSRC` 和输出目录构建 UP/SMP，并核对完整补丁导出内容。 |
+| P0 构建基线 | 不同版本的内核缓存可能缺少 AArch64 或页回收支持。 | 运行 `kernel/build.sh source` 核对实际源码位置和版本，使用独立输出目录验证 UP/SMP。 |
 | P0 验证环境 | Windows x64 无法运行会阻塞当前子步骤。其他目标缺少构建环境、设备、签名或测试入口会阻塞阶段验收。 | H0.1 在 Windows x64 构建并启动基线。H0 结束时在五个目标上分别完成基线及本阶段全部验证，后续各阶段按第 9 节验收。 |
 | P0 能力协商 | 向未启用对应组的 Runtime 发送请求可能导致未知 yield。 | 启动取镜像、Runtime 和本 VM 注册表的能力交集。缺少支持时切换到 host 返回错误，不发送未知 yield，普通网络照常工作。见第 3、5 节。 |
 | P0 授权与分发 | 只检查 netns 或挂载点 或只禁用单个 Linux 入口，可能经已有 fd、别名或组合操作访问未授权功能。 | H0.2 验证默认空表、每 VM 独立复制和分发前判空。F1、F2 验证组合操作在任何 host 副作用前完成全部检查。 |
@@ -377,7 +377,7 @@ guest 内核为每个 Native VM 静态预留[两个独立的环](include/uk_sysc
 
 ### 首次 ARM 启动网络监视
 
-[内核启动代码](kernel/patches/linux/wasm-add-native-x86-64-SMP-support.patch) 在 `uk_start` 中先发 `UK_YIELD_REGISTER`，再调 `start_kernel()`。注册时校验 IRQ 字的 4 字节对齐和 RW 范围，用 release 语义发布 `host_irqs_gpa`，并发读取方用 acquire 取一次局部快照。此时只登记地址，不启动线程。
+[内核启动代码](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/kernel/native.c) 在 `uk_start` 中先发 `UK_YIELD_REGISTER`，再调 `start_kernel()`。注册时校验 IRQ 字的 4 字节对齐和 RW 范围，用 release 语义发布 `host_irqs_gpa`，并发读取方用 acquire 取一次局部快照。此时只登记地址，不启动线程。
 
 1. 内核用 `device_initcall(kwsock_init)` 注册初始化函数。它用 `alloc_workqueue("kwsock", WQ_UNBOUND, 0)` 创建专用队列 `kwsock_wq`，调用 `request_irq(WASM_IRQ_SOCK, kwsock_irq, 0, "kwsock", ...)`。成功并绑定 socket 环后才允许 host 创建路径进入事件监视。若安装失败，显式请求 host 的创建操作报错，不回退。
 2. 内核登记新 token 后、发布 fd 前发送首次 `ARM`。Runtime 校验协议和 IRQ 地址，host 库核对 token，串行化每 VM 的首次网络初始化。POSIX 此时启动事件线程，Windows 取得第 7 节的共享 IOCP，按需创建。没有 host socket 时不初始化网络监视。`ARM` 快速登记关注方向、返回当前快照，不等待网络。异步提交或修改订阅时必须复查已经就绪的条件，覆盖线程启动前已经到达的数据。
@@ -449,7 +449,7 @@ Runtime 用独立于 Arena 的通知对象管理 cookie，关停时先禁止取�
 | TCP | IPv4 客户端和服务端，`bind/listen/accept4/connect`、本地与对端地址、短读写、EOF、半关闭和 RST。按调用或 socket 抑制 host SIGPIPE，禁止在库内更改进程全局信号处理器。发送错误映射为 `EPIPE` 且未指定 `MSG_NOSIGNAL` 时，按 Linux 规则向 guest 发送 SIGPIPE。 |
 | UDP | 有连接与无连接收发、`connect(AF_UNSPEC)` 解除关联、源地址、零长度报文、`MSG_PEEK`、`MSG_TRUNC`。带 `MSG_MORE` 的发送合并到下一次不带该标志的发送，形成一个数据报。超限返回 `EMSGSIZE`，不能按 TCP 分块。零长度报文与 TCP EOF 分开处理。 |
 | 通用 I/O | `read/write/readv/writev`、`sendto/recvfrom/sendmsg/recvmsg`、`MSG_DONTWAIT`、超时和信号中断。检查 `sendmmsg/recvmmsg` 复用消息路径时的部分成功与错误。首版拒绝未支持的控制消息、带外数据和用户 `MSG_ZEROCOPY`，允许内核 `MSG_SPLICE_PAGES` 走复制路径。没有排队错误时，`MSG_ERRQUEUE` 返回 `EAGAIN`，不能消费普通数据。 |
-| 等待与状态 | select、poll、epoll 及其带信号掩码的变体。覆盖 `fcntl`、`FIONBIO`、`FIONREAD`、第 4 节选项和 `SO_ERROR`。现有 [kw_defconfig](kernel/patches/linux/wasm-add-kw_defconfig.patch) 关闭 io_uring，暂不扩展。 |
+| 等待与状态 | select、poll、epoll 及其带信号掩码的变体。覆盖 `fcntl`、`FIONBIO`、`FIONREAD`、第 4 节选项和 `SO_ERROR`。现有 [kw_defconfig](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/arch/wasm/configs/kw_defconfig) 关闭 io_uring，暂不扩展。 |
 | IPv6 | 支持 TCP 和 UDP，`IPV6_V6ONLY` 默认为 0。验证双栈绑定、映射地址、scope 与权限。同一 host 应用不会因地址族无声切到另一条网络路径。 |
 
 每个阶段结束时，五个目标均运行截至该阶段的全部通用 guest 用例。下表列出各平台还需验证的实现细节。共享代码的目标分别运行、分别记录结果。
@@ -583,7 +583,7 @@ unkernel --syscall-mount ./work:/work --syscall-mount ./refs:/refs:ro --mount ./
 
 在 `CONFIG_KW_NATIVE` 下注册无块设备的 `kwfilefs`。每次挂载建立独立 superblock 和根目录 inode/dentry，私有数据保存内部目录对象，其中包含根目录 token 和只读属性。根目录提供挂载和遍历所需的最小操作。挂载点下不维护 host 目录树的 dentry 或 inode 缓存。仅为打开的对象分配独立 inode，私有映射按需缓存文件页，不实现第二套 `.lookup/.create/.getattr/.setattr/.rename` 来执行 host 业务。
 
-[kwfile_route](kernel/patches/linux/wasm-mount-native-file-exports-with-kwfilefs.patch) 固定显式 dirfd，标明哪些用户请求允许在路径查找时转交 host。普通路径由 guest VFS 确定经过哪个挂载。
+[kwfile_route](https://github.com/vproxy-tools/unkernel-linux/blob/linux-7.3.4/fs/kwfile.c) 固定显式 dirfd，标明哪些用户请求允许在路径查找时转交 host。普通路径由 guest VFS 确定经过哪个挂载。
 
 1. **沿用一次 Linux 路径查找。** `struct filename` 保存本次查找的目录引用、挂载根和后缀。`fs/namei.c::kwfile_boundary` 按实际 `struct path` 识别挂载。未命中继续 guest 查找，命中后由对应操作消费结果，失败返回原错误。
 2. **在边界取走剩余路径。** `link_path_walk` 开始处理下一个分量前检查当前目录。命中时固定挂载根、基准目录引用及剩余路径，保留尾部斜杠和未展开完的 guest 链接后缀。RCU 遍历先转为有引用的遍历，无法固定时按原流程重试。在 `terminate_walk` 前保全结果。解析父目录和链接时可以在退出 RCU 后提交目录或链接查询，最终操作在结束遍历后提交。把分流结果传回原调用，不用通用 errno 猜测是否命中。
@@ -820,7 +820,7 @@ Windows 后端按 [WSL 文件权限文档](https://learn.microsoft.com/en-us/win
 ### 验收顺序
 
 1. **子步骤验收。** 按编号依次执行。每一步在 Windows x64 上构建并运行当步用例、Windows 专项和相关回归。通过后可继续同阶段下一步。其他平台可以提前验证，结果不影响阶段内推进。
-2. **阶段全量验收。** 在同一份源码和内核补丁上，五个平台分别构建并运行截至当前阶段的全部适用用例、平台专项和回归。Windows x64 也要参加全量验收。五列均为 `PASS` 后才可进入下一阶段，H5 通过后才可交付。
+2. **阶段全量验收。** 五个平台使用同一版主仓库和内核源码，分别构建并运行截至当前阶段的全部适用用例、平台专项和回归。Windows x64 也要参加全量验收。五列均为 `PASS` 后才可进入下一阶段，H5 通过后才可交付。
 3. **失败处理。** 子步骤失败时修复并重跑 Windows 验收。阶段验收失败时留在当前阶段，修复后用更新后的同一版本重新完成五平台全量验收。跳过、缺设备、缺签名、仅交叉编译或缺少运行结果均不得计为通过。
 
 桌面目标核对 Windows 的 AFD Poll + IOCP、两种 Linux 架构的 epoll 和 macOS 的 kqueue。iOS 使用 kqueue，在签名应用中直接注册网络组和文件导出，复用 guest 的标记网卡、挂载和系统调用探针。
@@ -856,7 +856,7 @@ Windows 使用 `native/build/unkernel.exe` 和 `native/build/win64/Release/libun
 - [路径探针](guest/src/test/kwfile_paths.h)在 `openat(dir, "sub/../same", ...)` 的父目录解析阶段注入一次 `ESTALE`。VFS 从原始 dirfd 重试，确认临时目录引用全部释放。另核对 `sub/./.` 整个后缀仅提交一次 `OPEN`，对挂载根执行 `utimensat` 返回 `EOPNOTSUPP`。
 - 四个桌面目标均只使用一个 `libunkernel`，通过 C 注册表、FFI 与 host 接口测试。[FFI 测试](native/tests/syscall_ffi.py) 核对 `uk_host_syscalls_init_all` 填入的生命周期函数、15 个网络回调和 21 个文件回调，并确认初始化时无目录导出和存活上下文。iOS 真机测试包仅嵌入内核框架。应用版 `UKHost.framework` 已核对预置函数的链接和唯一公开符号 `_uk_ios_api`。
 - Windows 和 Linux x64 通过 Go 测试与 `go vet`。Linux x64 在 WSL2 内使用 `GODEBUG=netdns=cgo` 和 `UK_TEST_ALPINE_HOST=mirrors.tuna.tsinghua.edu.cn` 验证外网访问。Windows 还通过完整的 [check-syscalls.mjs](native/tests/check-syscalls.mjs)，包括 WSL 双向 EA、AFD、6 项 IRQ、两组 Node 插件的 M2、M5 共 14 项及 M3 直连网络。
-- 内核补丁序列经 `export-patches.sh --check` 校验。Wasm 和关闭 INET 的 Native 配置另对涉及的通用内核对象做了编译检查。
+- Wasm 和关闭 INET 的 Native 配置另对涉及的通用内核对象做了编译检查。
 
 ### Windows UDP 端口不可达测试
 
@@ -864,7 +864,7 @@ Windows 使用 `native/build/unkernel.exe` 和 `native/build/win64/Release/libun
 
 ### H0.1 基线记录（2026-12-20）
 
-源码为本次 H0.1 测试入口及同版 Runtime。Linux 7.3.4 的 45 份补丁在两种架构上均通过 `kernel/tools/export-patches.sh --check`。分别运行 `kernel/build.sh native` 和 `kernel/build.sh native-smp`，两种架构的 UP、SMP 配置 SHA-256 前缀分别为 `5928a3442a2b`、`4cbc6ef52b8c`，均启用 KW_NATIVE、INET 和 PAGE_REPORTING。下表列出 UP、SMP 产物的 SHA-256 前缀。
+源码为本次 H0.1 测试入口及同版 Runtime。两种架构均使用同一份 Linux 7.3.4 源码。分别运行 `kernel/build.sh native` 和 `kernel/build.sh native-smp`，两种架构的 UP、SMP 配置 SHA-256 前缀分别为 `5928a3442a2b`、`4cbc6ef52b8c`，均启用 KW_NATIVE、INET 和 PAGE_REPORTING。下表列出 UP、SMP 产物的 SHA-256 前缀。
 
 | host | 产物 | H0.1 结果 |
 | --- | --- | --- |
@@ -1130,8 +1130,8 @@ H5.2 首轮 Windows 通过，iPhone 双核 `mix-close` 在第一道屏障发现�
 
 ### 开发与验证入口
 
-- **macOS 与 iOS 共用远程 Mac。** 每个阶段全量验收前，在本地基于 Mac 上的当前代码生成阶段增量补丁，包含新增文件和本阶段导出的内核补丁。用 `scp kwsock.patch mac:~/kwsock.patch` 上传，再用 `ssh mac` 登录并执行 `cd /Users/wkgcass/OpenSource/unkernel`。在该目录执行 `git apply --check ~/kwsock.patch && git apply ~/kwsock.patch`。同一份补丁只应用一次，检查或应用失败时先核对两端差异，保留远端已有改动。应用成功后，从该目录分别执行 macOS 构建与测试、iOS 签名构建与真机验证，分开记录结果。
-- [kernel/build.sh](kernel/build.sh) 的 `build_native` 在 WSL 挂载盘下默认用 `~/.cache/unkernel/src/linux-wasm-kernel`，已有分支不会自动重放补丁。按 [内核工作流](.agents/kernel.md) 在 `kw-arm64-user` 上按组件提交，用同一 `KSRC` 执行 `kernel/build.sh patches` 导出。核对 UP/SMP 实际 `.config`，共享代码用配置隔离并回归 Wasm。
+- **macOS 与 iOS 共用远程 Mac。** 每个阶段全量验收前，在本地基于 Mac 上的当前代码生成阶段增量补丁，包含新增文件和 `kernel/build.sh` 中的内核版本更新。用 `scp kwsock.patch mac:~/kwsock.patch` 上传，再用 `ssh mac` 登录并执行 `cd /Users/wkgcass/OpenSource/unkernel`。在该目录执行 `git apply --check ~/kwsock.patch && git apply ~/kwsock.patch`。同一份补丁只应用一次，检查或应用失败时先核对两端差异，保留远端已有改动。应用成功后，从该目录分别执行 macOS 构建与测试、iOS 签名构建与真机验证，分开记录结果。
+- [kernel/build.sh](kernel/build.sh) 默认在 `~/.cache/unkernel/src/unkernel-linux` 检出锁定版本。开发时用 `KSRC` 指向项目外的源码仓库，按[内核工作流](.agents/kernel.md)提交修改并更新 `LINUX_COMMIT`。核对 UP/SMP 实际 `.config`，共享代码用配置隔离并回归 Wasm。
 - H0.3 修改 kwemu 后按 [快速检查](.agents/testing.md) 运行 `zig build test`，另验 Native UP/SMP 的 IRQ 读取和 Wasm 回归。
 - **四个桌面目标。** 用 `cmake -S native -B vendor/build/host-socket` 和 `cmake --build vendor/build/host-socket --config Release` 构建 [核心库与基线测试](native/CMakeLists.txt)。先运行 [M0](native/tests/uk_m0_test.c) 和 [M1](native/tests/uk_m1_test.c)。socket、文件和停止测试直接链接主库，通过 [FFI 测试](native/tests/syscall_ffi.py) 核对初始化函数及 36 个业务函数地址。完整回归使用 `node native/tests/check-syscalls.mjs ORIGINAL_ADDON_DIR BASELINE_IMAGE_DIR`，脚本从构建目录定位主库。
 - **iOS 真机。** 在 macOS 用 [build.sh](hosts/ios/build.sh) 的 `up`、`smp` 变体构建签名测试包。检查应用签名和依赖清单，确认测试包只嵌入内核框架。真机检查内置函数地址、启动位与回调结果。扩展 [boot.c](hosts/ios/boot.c) 和 [device.sh](hosts/ios/device.sh) 按阶段运行累计用例并逐项断言结果。沿用 `TEAM` 签名、`UDID` 选机、设备日志和产物哈希。现有 I1/I2 可作启动基线，各阶段还须核对全部适用用例的通过标记。测试 host 默认按镜像选择 1 或 2 个 vCPU。SMP 包另用 `kwsock-smp4`、`kwsock-order4` 请求 4 个 vCPU，核对 guest 实际在线核数。
