@@ -346,10 +346,16 @@ function runCTests(extendedBpf = false) {
 	if (extendedBpf) {
 		run(path.join(host, "uk_bpf_pool_test" + exe), [path.join(out, prefix + ".elf")]);
 	}
+	const modes = extendedBpf ? ["ebpf-ring", "ebpf-pool"] : ["ebpf"];
+	if (extendedBpf && process.arch === "x64") modes.push("ebpf-jit");
 	for (const smp of [false, true]) {
 		const kernel = path.join(out, prefix + (smp ? "-smp.elf" : ".elf"));
-		for (const mode of ["abi", "shell", ...(extendedBpf ? ["ebpf-ring", "ebpf-pool"] : ["ebpf"])]) {
+		for (const mode of ["abi", "shell", ...modes]) {
 			run(path.join(host, "uk_m1_test" + exe), [kernel, path.join(out, "base.cpio"), mode, ...(smp ? ["--smp"] : [])]);
+		}
+		if (extendedBpf && process.arch === "x64") {
+			run(path.join(host, "uk_m1_test" + exe), [path.join(out, smp ? "vmlinux-smp.elf" : "vmlinux.elf"),
+				path.join(out, "base.cpio"), "ebpf-core", ...(smp ? ["--smp"] : [])]);
 		}
 	}
 	run(path.join(host, "uk_irq_test" + exe), ["syscall.elf", prefix + ".elf", prefix + "-smp.elf", "base.cpio"].map(name => path.join(out, name)));

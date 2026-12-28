@@ -124,13 +124,16 @@ int main(int argc, char **argv)
     int smp = argc == 5 && !strcmp(argv[4], "--smp");
     if ((argc != 4 && !smp) || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
                                strcmp(argv[3], "ebpf") && strcmp(argv[3], "ebpf-ring") && strcmp(argv[3], "ebpf-pool") &&
+                               strcmp(argv[3], "ebpf-core") && strcmp(argv[3], "ebpf-jit") &&
                                strcmp(argv[3], "interactive"))) {
         fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
-                "abi|shell|ebpf|ebpf-ring|ebpf-pool|interactive [--smp]\n");
+                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
-    int pool = !strcmp(argv[3], "ebpf-pool");
+    int core = !strcmp(argv[3], "ebpf-core");
+    int jit = !strcmp(argv[3], "ebpf-jit");
+    int pool = core || jit || !strcmp(argv[3], "ebpf-pool");
     int ring = pool || !strcmp(argv[3], "ebpf-ring");
     int ebpf = ring || !strcmp(argv[3], "ebpf");
     int interactive = !strcmp(argv[3], "interactive");
@@ -151,6 +154,16 @@ int main(int argc, char **argv)
     cfg.flags = UK_CFG_FLAG_FORCE_HIGH_ARENA;
     if (pool)
         cfg.flags |= UK_CFG_FLAG_BPF_JIT;
+    if (core) {
+        cfg.flags |= UK_CFG_FLAG_NATIVE_ONLY;
+        cfg.cmdline = "console=hvc0 kw.bpf_jit_test=1";
+    } else if (jit) {
+        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 kw.bpf_jit_test=1 rdinit=/usr/bin/kwtest -- ebpf-jit";
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (ring && !pool)
+        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
+#endif
     cfg.ops = &ops;
     char error[512];
     uk_vm_t *vm = uk_create(&cfg, error, sizeof(error));
@@ -171,10 +184,17 @@ int main(int argc, char **argv)
                  uk_irq_word_offset(vm) >= console.rw && uk_linux_banner(vm) &&
                  strstr(console.log, "canary OK") &&
                  (!smp || strstr(console.log, "Brought up 1 node, 2 CPUs"));
+            if (core || jit)
+                ok = ok && strstr(console.log, smp ? "BPF x86 JIT rel32/alignment/args/timed OK cpus=2" :
+                                                      "BPF x86 JIT rel32/alignment/args/timed OK cpus=1");
+            if (jit)
+                ok = ok && strstr(console.log, smp ? "ebpf indirect tail calls cpus=2" : "ebpf indirect tail calls cpus=1");
+            if (core)
+                break;
             if (abi)
                 ok = ok && strstr(console.log, "abitest: 0 failure(s)") && !strstr(console.log, "FAIL ");
             else if (ebpf)
-                ok = ok && strstr(console.log, "ok   ebpf interpreter") && strstr(console.log, "ok   seccomp:") &&
+                ok = ok && strstr(console.log, jit ? "ok   ebpf JIT" : "ok   ebpf interpreter") && strstr(console.log, "ok   seccomp:") &&
                      (!ring || strstr(console.log, "ok   ebpf ring buffer")) &&
                      (!ring || strstr(console.log, pool ? (smp ? "BPF code pool publish/execute/free OK cpus=2" :
                                                                 "BPF code pool publish/execute/free OK cpus=1") :

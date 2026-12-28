@@ -45,7 +45,7 @@ int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count)
 	return fd;
 }
 
-static int interpreted(int fd, enum bpf_prog_type type)
+int execution_mode(int fd, enum bpf_prog_type type, int jit)
 {
 	struct bpf_prog_info info = {};
 	union bpf_attr attr = { .info = {
@@ -55,7 +55,7 @@ static int interpreted(int fd, enum bpf_prog_type type)
 	CHECK(!bpf(BPF_OBJ_GET_INFO_BY_FD, &attr));
 	printf("ebpf type=%u id=%u xlated=%u jited=%u\n", info.type, info.id,
 	       info.xlated_prog_len, info.jited_prog_len);
-	CHECK(info.id && info.type == type && info.xlated_prog_len && !info.jited_prog_len);
+	CHECK(info.id && info.type == type && info.xlated_prog_len && !!info.jited_prog_len == jit);
 	return 0;
 }
 
@@ -81,7 +81,7 @@ static int map_check(enum bpf_map_type type)
 	return fd;
 }
 
-static int socket_check(int map)
+static int socket_check(int map, int jit)
 {
 	/* Return array[0] as the allowed length, or zero on a missing key. */
 	const struct bpf_insn filter[] = {
@@ -100,7 +100,7 @@ static int socket_check(int map)
 	union bpf_attr attr = { .map_fd = map, .key = (uintptr_t)&key, .value = (uintptr_t)&value };
 	char buf[8];
 
-	CHECK(fd >= 0 && !interpreted(fd, BPF_PROG_TYPE_SOCKET_FILTER));
+	CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_SOCKET_FILTER, jit));
 	CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
 	CHECK(!setsockopt(pair[1], SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)));
 	close(fd);
@@ -118,14 +118,14 @@ static int socket_check(int map)
 	return 0;
 }
 
-static int device_check(void)
+static int device_check(int jit)
 {
 	const struct bpf_insn deny[] = {
 		INSN(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
 		EXIT_INSN,
 	};
 	int fd = load(BPF_PROG_TYPE_CGROUP_DEVICE, deny, COUNT(deny));
-	CHECK(fd >= 0 && !interpreted(fd, BPF_PROG_TYPE_CGROUP_DEVICE));
+	CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_CGROUP_DEVICE, jit));
 	CHECK(!mkdir("/tmp/cg", 0700));
 	CHECK(!mount("none", "/tmp/cg", "cgroup2", 0, NULL));
 	int cg = open("/tmp/cg", O_DIRECTORY | O_RDONLY);
@@ -149,7 +149,7 @@ static int device_check(void)
 	return 0;
 }
 
-int kwbpf_checks(void)
+int kwbpf_checks(int jit)
 {
 	const struct bpf_insn invalid[] = { EXIT_INSN };
 	CHECK(getpid() == 1);
@@ -160,8 +160,8 @@ int kwbpf_checks(void)
 	close(hash);
 	int array = map_check(BPF_MAP_TYPE_ARRAY);
 	CHECK(array >= 0);
-	CHECK(!socket_check(array));
+	CHECK(!socket_check(array, jit));
 	close(array);
-	CHECK(!device_check());
+	CHECK(!device_check(jit));
 	return 0;
 }
