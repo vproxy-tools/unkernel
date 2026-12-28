@@ -179,7 +179,7 @@ for t in kwtest kwbench kwrec kwcap; do
 		# headers local to libbpf and link only the ring consumer's code.
 		tools="${KSRC:?Native guest tests require a kernel checkout}/tools"
 		extra=(-DKW_NATIVE_TESTS -I"$tools/lib/bpf" "$guest/src/test/kwbpf.c"
-		       "$guest/src/test/kwring.c" -Wl,--gc-sections)
+		       "$guest/src/test/kwring.c" "$guest/src/test/kwjit.c" -Wl,--gc-sections)
 		mkdir -p "$out/libbpf"
 		for unit in bpf ringbuf libbpf libbpf_utils; do
 			"${cc_guest[@]}" -ffunction-sections -fdata-sections \

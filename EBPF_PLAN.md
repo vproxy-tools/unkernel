@@ -15,7 +15,7 @@
 
 JIT 跟随内核的机器码目标。x86-64 Hybrid 即使运行 AArch64 用户程序，也应选择 x86-64 JIT。避免用 guest ELF、`uname` 或 `CONFIG_KW_X64_ABI` 推断 JIT 目标。
 
-Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`，保留 seccomp。架构尚未选择 `HAVE_EBPF_JIT`。Wasm 继续使用原始配置，SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。
+Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`，保留 seccomp。P2 的 x86-64 后端选择 `HAVE_EBPF_JIT`，默认编译 JIT，运行时默认关闭。AArch64 后端随 P3 接入。Wasm 继续使用原始配置，SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。
 
 ### 首版交付后的能力边界
 
@@ -544,6 +544,27 @@ P7a–P7d 根据依赖提前实施，编号用于跟踪验收，均无需等待 
 **实测（2026-12-28）**　同 P0 平台和编译器。运行 `test-ebpf`，桌面四端各通过 UP、双核 SMP 的允许及禁用路径，共 16 组。每个允许路径通过 `kw.bpf_pool_test=1` 在同一地址发布、执行、释放 32 次，各 CPU 均读到当轮预期返回值。[宿主测试](native/tests/uk_bpf_pool_test.c) 同时创建两个启用 VM 和一个禁用 VM，检查宿主实际页权限、配额耗尽、跨 VM 操作拒绝、错误地址与长度、重复发布和释放、64 次复用清零、保留 RAM 引用时销毁 VM。
 
 iOS 真机 UP、SMP 均主动请求该能力，Runtime 仍未创建代码池，内核验证禁用路径。全部 18 组同时通过 P0 与 P0a 回归。WSL2 另通过 Native-Only 启动与 ABI 回归。AArch64 三端输入 ELF 的 SHA-256 为 UP `38cbbc53ddd551a1decd928f41eab05288316c40e9358a47bdc0552fafa3de93`、SMP `17131289b5639342f54aab90df842a02e93498d914e3f950b5cbc9c29c9f241c`。P1 只执行固定测试指令。BPF 程序仍为解释执行，上游二进制分配、发布和 RCU 释放接口随 P2、P3 接入。
+
+### P2　x86-64 JIT 验收
+
+独立内核树的 `arch/wasm/kernel/bpf_jit_x86.c` 和 `bpf_timed_x86.S` 分别包含上游 x86 编译器和计时循环汇编。按 `KW_NATIVE` 选后端。Native 适配保留上游指令生成、分支收敛和子程序重定位。首次估算只计算调用长度，拿到镜像地址后检查有符号 32 位相对距离。根据保存寄存器和栈上传参数量在 BPF 栈下方补齐到 16 字节，间接尾调用使用相同深度恢复栈。
+
+`bpf_memory.c` 接入 P1 的独占页，编译结束后一次性发布，随上游程序引用和 RCU 生命周期释放。关闭直接尾调用修补、私有栈、GS 寻址、Arena、trampoline 和 dispatcher，拒绝需要故障恢复的程序。计时循环的专用汇编调用只在请求 JIT 时生成，该形式要求编译成功。解释器使用普通循环计数。kfunc 按 P7d 单独开放和验收。
+
+x86-64 构建 Hybrid 和 Native-Only 两套 UP/SMP ELF 后运行 `node native/build.mjs test-ebpf`。测试分两层。
+
+- `uk_m1_test … ebpf-core` 在 Native-Only 内核启动时运行 `kw.bpf_jit_test=1`，完成后直接关机。每个在线 CPU 执行 15 个编译后的程序，覆盖保存 0–4 个寄存器的 helper 入口栈对齐、第六和第七个参数及 `arch_bpf_timed_may_goto`。另检查相对位移上下界和越界值。原生用户进程发起的 `bpf()` 仍由 P4 验收。
+- Hybrid 的 `ebpf-jit` 同时执行内核自测和 [guest 测试](guest/src/test/kwjit.c)。关闭 JIT 后原有子程序继续执行，随后新加载的过滤器走解释器，重新开启 JIT 后该过滤器仍走解释器。先核对尾调用命中、替换和空槽的截包长度，再由一个进程收包，另一个进程反复加载、替换和关闭目标 FD。双核时分别绑定 CPU 1、CPU 0。对 socket、cgroup device 和每次 RB-01 至 RB-04 挂载读取 `jited_prog_len`。另跑宿主禁用和宿主允许但 sysctl 关闭两组对照。
+
+**实测（2026-12-28）**　Linux 7.3.4、Clang 21.1.8 和 Zig 0.16。四份 x86-64 ELF 的 `bpf_int_jit_compile` 均为后端强符号，未启用 `BPF_JIT_ALWAYS_ON`、`BPF_JIT_DEFAULT_ON` 和通用 `EXECMEM`。各 ELF 均无未解析符号。
+
+| 宿主 | UP 和双核 SMP 验收结果 |
+| --- | --- |
+| WSL2、Windows x64 | Hybrid 的宿主拒绝、sysctl 关闭和 JIT 开启三组均通过。子程序、尾调用、Map 过滤和 cgroup device 的 JIT 长度分别为 53、103、85、21 字节。每次 JIT 启动的 37 次 ring buffer 挂载都得到非零 JIT 长度。Native-Only 内核自测均通过，WSL2 另通过原生 ABI、多线程 exec 与 exit_group 回归 |
+| OrbStack Linux、macOS arm64 | 宿主拒绝、宿主允许两组均通过解释器、代码池和 RB-01 至 RB-04 回归 |
+| iOS 真机 | 使用相同的 AArch64 输入 ELF，拒绝代码池并通过解释器、seccomp、RB-01 至 RB-04 回归。输入 SHA-256 为 UP `84af0f5de398d41bfd5fa9a9375fc50418609cc88550e0f6a28516979d350a02`、SMP `92930bef4317c6220439d795682df24da9555b7ee549ea4da48108314250fbcf` |
+
+另在 WSL2 和 Windows 的 Hybrid UP、SMP 各独立启动 5 次。20 次均通过，每次更新程序数组 128 次、删除 32 次。双核并发窗口内 WSL2 每次收到 5,037–9,649 个包，Windows 收到 2,970–3,776 个包。该数据用于确认并发执行，窗口长度随调度变化。
 
 ### 构建与测试方法
 

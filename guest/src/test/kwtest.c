@@ -5074,15 +5074,23 @@ int main(int argc, char **argv)
 	if (getpid() == 1)
 		mkdir("/tmp", 01777);
 #ifdef KW_NATIVE_TESTS
-	if (argc > 1 && (!strcmp(argv[1], "ebpf") || !strcmp(argv[1], "ebpf-ring"))) {
-		extern int kwbpf_checks(void);
-		extern int kwring_checks(void);
+	if (argc > 1 && (!strcmp(argv[1], "ebpf") || !strcmp(argv[1], "ebpf-ring") ||
+			 !strcmp(argv[1], "ebpf-jit") || !strcmp(argv[1], "ebpf-denied"))) {
+		extern int kwbpf_checks(int jit);
+		extern int kwjit_checks(int denied);
+		extern int kwring_checks(int jit);
+		int jit = !strcmp(argv[1], "ebpf-jit");
 
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "ebpf mount proc");
-		CHECK(!kwbpf_checks(), "ebpf interpreter");
-		if (!strcmp(argv[1], "ebpf-ring"))
-			CHECK(!kwring_checks(), "ebpf ring buffer");
+		if (jit || !strcmp(argv[1], "ebpf-denied"))
+			CHECK(!kwjit_checks(!jit), "ebpf JIT policy");
+		if (jit)
+			CHECK(!kwbpf_checks(1), "ebpf JIT");
+		else
+			CHECK(!kwbpf_checks(0), "ebpf interpreter");
+		if (strcmp(argv[1], "ebpf"))
+			CHECK(!kwring_checks(jit), "ebpf ring buffer");
 		seccomp_checks();
 		goto done;
 	}

@@ -16,6 +16,7 @@
 #include "libbpf.h"
 
 enum action { OUTPUT, RESERVE, DISCARD, PAIR, DYNPTR };
+static int expect_jit;
 
 struct fixture {
 	int map, errors, sock[2];
@@ -181,7 +182,7 @@ static int attach(struct fixture *f, enum action action, unsigned len, unsigned 
 	MOV(0, -1);
 	prog[n++] = (struct bpf_insn)EXIT_INSN;
 	int fd = load(BPF_PROG_TYPE_SOCKET_FILTER, prog, n);
-	CHECK(fd >= 0);
+	CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_SOCKET_FILTER, expect_jit));
 	CHECK(!setsockopt(f->sock[1], SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)));
 	close(fd);
 	return 0;
@@ -383,8 +384,9 @@ static int lifetime_check(void)
 	return 0;
 }
 
-int kwring_checks(void)
+int kwring_checks(int jit)
 {
+	expect_jit = jit;
 	CHECK(!output_check(65536));
 	CHECK(!output_check(262144));
 	CHECK(!wrap_check());
