@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 int tutorial_lessons(int idx, int src, int jit);
+int core_checks(int jit);
 
 #define BYTES (16UL << 20)
 
@@ -365,6 +366,7 @@ static int checks(int jit, int guest)
 	int a, b;
 	CHECK(!named_pair(&a, &b, "veth-adv03", "veth-peer"));
 	CHECK(!tutorial_lessons(a, b, jit));
+	CHECK(!core_checks(jit));
 	CHECK(!trial(jit, a, b, ORIGINAL, 0, 0, 0));
 	CHECK(!trial(jit, a, b, PRELOAD, 0, 0, 0));
 	CHECK(!trial(jit, a, b, PRELOAD, 1, 0, 0));

@@ -180,7 +180,7 @@ so the helper starts and stops automatically.
   - Go (`GOTOOLCHAIN=auto`, builds with `CGO_ENABLED=0`, no `gcc`/MinGW required; needed for Go and to build the WebTransport test server)
 - **Linux or WSL2 (for `dll`, `node`, `go`, and `kernel`)**:
   - For host binaries (`dll`, `node`, `go`): GCC/Clang, CMake >= 3.24, Node.js >= 24 (headers from `<node-prefix>/include/node` or `~/.cache/node-gyp/<version>/include/node`), and Go (`GOTOOLCHAIN=auto`).
-  - For `kernel` / `kernel-smp`: Zig 0.16, Clang >= 21, LLD, `llvm-nm`/`llvm-ar`/`llvm-objcopy`, `make`, `gcc`, `flex`, `bison`, `bc`, `perl`, `e2fsprogs` (`mke2fs`). On Windows, install a **WSL2** distro (auto-detected; override with `WSL_DISTRO`).
+  - For `kernel` / `kernel-smp` install Zig 0.16, Clang >= 21, LLD, `llvm-nm`/`llvm-ar`/`llvm-objcopy`, `make`, `gcc`, `flex`, `bison`, `bc`, `perl`, `e2fsprogs` (`mke2fs`), `pahole` >= 1.22, `libelf-dev` and `zlib1g-dev`. On Windows, install these in **WSL2** (auto-detected, override with `WSL_DISTRO`).
   - Keep the Linux kernel source tree and Kbuild output on WSL2's native `ext4` filesystem (not `/mnt/c` or `/mnt/d`): `kernel/build.sh native` automatically uses `~/.cache/unkernel` when invoked from `/mnt/*`, or honors `KSRC=` and `KW_BUILD=`.
 
 Check prerequisites from the repository root.

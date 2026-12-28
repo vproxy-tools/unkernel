@@ -4,7 +4,7 @@ FROM ubuntu:26.04
 RUN test "$(dpkg --print-architecture)" = arm64 && apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       bc bison build-essential ca-certificates clang cmake cpio curl e2fsprogs \
-      erofs-utils file flex git iproute2 libelf-dev libssl-dev lld llvm perl \
+      erofs-utils file flex git iproute2 libelf-dev libssl-dev lld llvm pahole perl \
       python3 qemu-user rsync util-linux xz-utils zstd && rm -rf /var/lib/apt/lists/*
 
 # Keep tools independent of the checkout and of the persistent Kbuild volume.

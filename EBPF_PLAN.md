@@ -580,7 +580,7 @@ iPhone 真机 UP、SMP 使用相同输入 ELF 签名。主动请求代码池仍�
 
 [宿主模块](native/module/guest_bpf.h) 复制原生进程的属性和嵌套数据。Map 操作先向 guest 查询键值长度，复制后由 guest 在持锁期间复核并执行。guest 在临时用户映射中重建指针，调用 Linux 的 BPF 系统调用实现。新建 Map 和程序先保留私有文件引用，日志写回成功、两侧预留同号 FD 后才发布。guest 本地 socket 接受 `SO_ATTACH_BPF`。宿主直连仍拒绝使用 guest BPF FD。
 
-支持 Map 创建、冻结、单项读写、删除和下一键，程序加载、挂载、卸载及零初始化的基础对象信息查询。单帧有效数据为 65,256 字节。指令和许可证合计、键值输入合计及单次输出分别受此限制。应用可提供更大的日志缓冲区，实际日志超出一帧时按截断处理。暂不转发二次查询数组、BTF 行号和函数信息、CO-RE 重定位数组以及批量命令。Go 的 `AllowBPFJIT` 和 CLI 的 `--allow-bpf-jit` 只授予桌面 guest 开启 JIT 的权限，默认关闭。
+支持 Map 创建、冻结、单项读写、删除和下一键，程序加载、挂载、卸载及零初始化的基础对象信息查询。单帧有效数据为 65,248 字节。指令、许可证和函数及行号记录合计、键值输入合计及单次输出分别受此限制。应用可提供更大的日志缓冲区，实际日志超出一帧时按截断处理。程序 Map ID 和 BTF 字节支持二次查询，批量命令见 P7a。CO-RE 由用户态 libbpf 完成，代理不转发 `core_relos` 和 `fd_array`。Go 的 `AllowBPFJIT` 和 CLI 的 `--allow-bpf-jit` 只授予桌面 guest 开启 JIT 的权限，默认关闭。
 
 **实测（2026-12-28）**　在匹配的 Linux 宿主模块、动态库和 Go CLI 构建后运行 `bash native/tests/native-proxy/ebpf.sh`。WSL2 的 Native-Only 和 Hybrid 共 8 组，OrbStack AArch64 共 4 组，均覆盖 UP、双核 SMP 和解释器、JIT 两种模式。OrbStack 一次性容器需要允许加载模块并放行 guest 启动所需的 mount 等系统调用。测试后卸载模块。
 
@@ -618,7 +618,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 - TC ingress 和 egress 各测 cls_bpf、act_bpf 和 TCX，检查 mark、实际接收接口、丢弃、程序顺序、错误旧 FD、短数组、替换、删除 qdisc 和释放。桥接单独验证 ingress ifindex。路由测试分离桥接、IPv4 和 IPv6 命名空间，先用独立以太类型确认 veth 收发。Netfilter 三个优先级在 DROP 时计数为 1/1/0，解除中间 link 后累计 2/1/1。xtables BPF match 未启用。
 - [XDP 串联测试](guest/src/test/kwxdp.c)在 XDP、TC ingress、Netfilter LOCAL_IN 和 UDP socket 逐层计数。全部放行时收到标记数据，逐一丢弃时只命中丢弃点及其上游。每组桌面和手机完整测试共收 7918 帧，宿主核对 1100 次 TX 或重定向、64 帧批次和 128 帧并行发送。Linux 原生进程另用 [Go 设备](hosts/go/xdp_linux_test.go) 验证 13 帧、link 替换及串联路径。
 - 在 `--syscall-netns=worknet` 实测 IPv4 TCP、UDP。直连的 cgroup setsockopt 和 getsockopt 分别命中 3 次和 1 次。创建、bind、connect、UDP sendmsg/recvmsg、SKB 双向和释放计数为零。`SO_ATTACH_BPF` 和 `SO_ATTACH_REUSEPORT_EBPF` 均返回 `ENOPROTOOPT`，原 socket 仍可收发。B11 的 guest seccomp 覆盖 errno、fork 后 exec 继承、终止和严格模式。两套 Linux 环境均通过 interfaces、sockets 和 compat 的 UP/SMP 回归，包括 seccomp 跨执行模式限制。
-- 四个桌面环境各通过 Go NAT 和 WebTransport 的实际 ARP 放行、丢弃和解绑，另用 Go Device 与 [Node NetDevice](test/native-xdp.test.ts) 的三组能力位验证 VLAN、IP、校验和与 TX。Node 同时运行两台 VM，以相同 Map ID 写入不同值并独立读回。当前无 BPF_EVENTS、内核 BTF、BPF LSM 和 io_uring。kprobe、tracepoint、perf、tracing、LSM 和无目标的 freplace 探测返回 EINVAL，struct_ops 探测返回 524。未据此认定支持跟踪、Arena 或 io_uring。
+- 四个桌面环境各通过 Go NAT 和 WebTransport 的实际 ARP 放行、丢弃和解绑，另用 Go Device 与 [Node NetDevice](test/native-xdp.test.ts) 的三组能力位验证 VLAN、IP、校验和与 TX。Node 同时运行两台 VM，以相同 Map ID 写入不同值并独立读回。当前无 BPF_EVENTS、BPF LSM 和 io_uring。kprobe、tracepoint、perf、tracing、LSM 和无目标的 freplace 探测返回 EINVAL，struct_ops 探测返回 524。未据此认定支持跟踪、Arena 或 io_uring。
 
 **XDP-10 测量**　隔离二层设备每组 32 批，每批 32 个 64 字节帧，合计复制进入 guest 65536 字节。每次记录加载耗时、pps、最慢批次、宿主进程 CPU、批次结束时 VM 代码池占用、驱动 skb 分配和策略丢弃数。Windows CPU 使用进程周期，其余平台使用微秒。已挂载的 DRV PASS、Map 计数及 Generic 各分配 1024 个 skb，DROP、TX、REDIRECT 在 kwnet RX 各分配 0 个。DROP 准确丢弃 1024 帧。接收路径等用户态读完，DROP 和 TX 等驱动计数，不同完成条件的吞吐不宜直接比较。
 
@@ -661,7 +661,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 
 2026-12-28，WSL2 和 Windows x86-64、OrbStack Linux 和 macOS AArch64 使用 AArch64 用户程序，各跑 UP/SMP 和解释器/JIT 四组。iPhone SE 真机用相同的 AArch64 内核和教程归档，跑 UP/SMP 解释器两组。Linux 原生代理在 WSL2 的 Native-Only、Hybrid 和 OrbStack 上分别跑四组。每组对 20 个程序检查实际执行模式，真机同时检查无代码池。
 
-**运行条件**　[构建脚本](native/tests/xdp-tutorial/build.sh) 接收已构建的教程目录和专用输出根目录。两套 Ubuntu 26.04 使用 clang 21、GCC、libelf、zlib、libpcap、多架构开发头、iproute2、ethtool、iputils-ping。内核样例从 `KSRC` 读取。先在教程目录初始化递归子模块并执行以下命令。
+**运行条件**　[构建脚本](native/tests/xdp-tutorial/build.sh) 接收已构建的教程目录和专用输出根目录。两套 Ubuntu 26.04 使用 clang 21、GCC、libelf、zlib、libpcap、多架构开发头、iproute2、ethtool、iputils-ping 和支持生成 skeleton 的 bpftool（或提供 P7b 的预生成头文件）。内核样例从 `KSRC` 读取。先在教程目录初始化递归子模块并执行以下命令。
 
 ```sh
 ./configure
@@ -680,7 +680,7 @@ make -C advanced03-AF_XDP EXTRA_CFLAGS="-I/usr/include/$(gcc -print-multiarch)"
 | T02 | 查询程序引用的 XSKMAP 和 Per-CPU Array。每批 8 帧在一个 CPU 上计数 8，奇数序号的 4 帧 PASS，另外 4 帧由教程接收。veth 使用忙轮询，eth0 使用队列 0、copy 和 poll。各组另由 kwnet 接收 3 个课程测试帧，宿主核对总计 27 帧 |
 | T03 | 用 netlink 读回程序 ID 和实际模式，4 次 DRV、1 次 Generic。每次发送 SIGINT，检查退出码、统计、卸载和下次重绑。预加载版本显式设置 `LIBXDP_SKIP_DISPATCHER=1`、`LIBXDP_OBJECT_PATH=/tutorial`。重新链接版本用 `--wrap` 包装分配和释放，未指定跳过 dispatcher，单程序回退可用。多程序 dispatcher 未通过验收 |
 | T04 basic01–04 | [课程加载器](native/tests/xdp-tutorial/lessons.c) 用教程 libbpf 加载原始对象，按函数名选择。验证放行、丢弃、计数和关闭加载器对象后从 bpffs 重开 Map，读回 1 包 64 字节 |
-| T04 packet01–03 | packet01 原练习只检查 1 字节，验证器拒绝。用 packet02 提供的解析解答检查 ICMP 偶数丢弃、奇数放行。端口改写练习仅放行，另用 packet-solutions 实测 UDP 目的端口减 1 和校验和加 1。packet03 的 Map 重定向在另一对 veth 收到改写目标 MAC 的帧。依赖 `bpf_printk` 的入口留给 D04 |
+| T04 packet01–03 | packet01 原练习只检查 1 字节，验证器拒绝。用 packet02 提供的解析解答检查 ICMP 偶数丢弃、奇数放行。端口改写练习仅放行，另用 packet-solutions 实测 UDP 目的端口减 1 和校验和加 1。packet03 的 Map 重定向在另一对 veth 收到改写目标 MAC 的帧。`xdp_icmp_echo_func` 实测返回 `XDP_TX` 并打印 `echo_reply: 0`，交换地址和改写 ICMP 的练习函数未填，报文保持原样 |
 | T04 experiment01、advanced01 | 以 XDP 类型加载旧节名的 `tailgrow_pass`，kwnet 收到 74 字节，输入 64 字节。advanced01 引用的 Linux 样例使用 `BPF_F_ANY_ALIGNMENT` 加载，TCX ingress 无 XDP 时写入 mark 41，有元数据时写入 42，接收端逐帧核验 |
 | T04 tracing01–04 | 跟踪事件和 perf 输出尚不支持。调试打印单列 D04，不能代替完整跟踪 |
 
@@ -695,6 +695,38 @@ libxdp 的默认对象依赖可映射的 Array 全局数据。flat 内核为其�
 - **M07–M08**　显式运行 XDP、TC、socket filter 和 sleepable syscall 程序，检查报文、上下文回写、重复执行、副作用及短缓冲区。原生路径不接受 `BPF_F_TEST_XDP_LIVE_FRAMES`。两个统计 FD 依次关闭，三次读数为 64、128、128，运行时间先增长再保持不变。降权后无法启用统计。
 - **D01、D06**　共享 Array 第二页由用户写入 17，程序读出后写回 23，只读别名在冻结、关闭 FD 后保持可读。验证初始清零、越界、写入和执行权限。加载整型 BTF，按 ID 重开并比对原始字节。分别用 socket 两端、父子进程 pidfd、两个 cgroup FD 更新和删除本地存储，检查缺失 BTF、错误 FD 和编号复用。Native 的普通 slab 缓存不支持双字比较交换，本地存储在非 NMI 路径使用计入 Map 的非睡眠分配。程序侧存储 helper 见 P7b。
 - **兼容性回归**　原生加载同时传递 BTF 函数和行记录。教程测试在两个网络命名空间分别等待 IPv6 地址完成重复地址检测后才发包，避免把初始化期间的丢包计入结果。
+
+### P7b　内核 BTF、CO-RE、调试和存储 helper
+
+Native Kbuild 使用 DWARF5、pahole 和内核树内的 resolve_btfids 生成并修补 BTF。工具链要求见 [Native 构建说明](native/README.md)。实测 pahole 1.31。构建目录保留 DWARF，交付 ELF 使用 `llvm-objcopy --strip-debug`，保留 `.BTF`、`.BTF_ids` 和符号表。验证器的特殊 kfunc 列表沿用 Arena 的编译条件，在 flat 构建中保留两个空槽，避免解析未编入的函数。
+
+[D02–D07 测试](native/tests/xdp-tutorial/core.c) 随 P6c 教程运行。使用内核自带的 bpftool 生成 [CO-RE 程序](native/tests/xdp-tutorial/kwcore.bpf.c) 的 skeleton。`OUT` 为独立的绝对路径，`ROOT` 为 P6c 教程输出根目录。另一架构构建时设置 `KW_CORE_SKEL` 指向同一份 `kwcore.skel.h`，保证嵌入的程序及重定位数据完全一致。
+
+```sh
+mkdir -p "$OUT"
+make -C "$KSRC/tools/bpf/bpftool" OUTPUT="$OUT/" bootstrap
+BPFTOOL="$OUT/bootstrap/bpftool" bash native/tests/xdp-tutorial/build.sh "$TUTORIAL" "$ROOT"
+# Copy "$ROOT/tutorial/kwcore.skel.h" to the second build host.
+bash native/tests/xdp-tutorial/verify-btf.sh "$KOUT" "$ELF" "$TUTORIAL_LOG"
+```
+
+- **D02**　从 guest 的 `/sys/kernel/btf/vmlinux` 解析 `task_struct`、`stack`、`pid` 和函数 `bpf_map_get`。用 [核验脚本](native/tests/xdp-tutorial/verify-btf.sh) 对照 DWARF、Kbuild 的 `TASK_STRUCT_STACK`、ELF 的 BTF 长度和 `btf_tracing_ids` 中修补的任务类型 ID。两架构栈指针偏移为 32，长度为 8。PID 字段长 4 字节，UP 偏移 1048，SMP 偏移 1112。
+- **D03、D05**　对象自带 BTF，CO-RE 只重定位布局常量。自定义 BTF 中栈指针移到偏移 16，缺失可选 PID 字段时写回 −1，缺失 `struct file` 时类型存在性为 0。缺失必需字段时核对验证日志中的 `task_struct.stack` 和 `EINVAL`。libbpf skeleton 装载前设置只读增量 11，检查三种全局数据映射地址稳定、初值 3、零初始化、程序更新到 14、用户写入 30 后程序再更新到 41。冻结后拒绝写入、可写重映射和升权。子进程保留已修改的映射退出，重新加载后检查初值。
+- **D04、T04**　未启用 `BPF_EVENTS` 时使用 Native helper，保留上游的格式检查和返回值。两个打印入口共用每 5 秒 10 条的限制。通过 `/dev/kmsg` 检查教程程序输出、短参数 37、变参 1/2/3/4 和非法格式返回 `-EINVAL`。并发显式运行 XDP 共 257 次，检查放行和限速。非 GPL 打印程序被拒。撤销有效的 `CAP_PERFMON` 和 `CAP_SYS_ADMIN` 后普通 XDP 仍可加载，打印和当前任务 BTF helper 被拒。未启用 `trace_pipe`。
+- **D06、D07**　SOCK_OPS 用完整 socket 的存储记录主动和被动建连事件，分别通过客户端、已接受连接和监听 FD 检查隔离。sleepable syscall 程序用可信当前任务指针创建、更新和删除任务存储，通过 pidfd 读回 34 和 56。子进程独立写入 78，退出前从父进程交叉读回。宿主 `waitpid` 和 guest 处理 `UKN_EXIT` 是异步的，等 guest pidfd 报告 `POLLHUP` 后检查旧任务已不可查，父进程仍读回 56。
+
+2026-12-28，D02–D07 与 T04 共 30 组通过。Windows、WSL2、OrbStack Linux 和 macOS 的模拟用户程序各 4 组，iPhone SE 真机 2 组，WSL2 Native-Only、Hybrid 和 OrbStack Linux 原生进程各 4 组。每组核对 26 个程序的实际执行模式，覆盖 UP、SMP、解释器和 JIT，iOS 仅用解释器。WSL2 Native-Only UP 的 JIT 模式另连续复跑 4 次，检查退出同步。真机应用的基础归档和教程归档与 Linux 构建逐字节相同，两个内核的类型 ID、BTF 长度和字段布局都与转换前一致。
+
+2026-12-28，与 P7a 的同配置镜像比较。统计交付 ELF 的文件字节数，启动时取 WSL2 和 OrbStack 上 512 MiB VM 的 `Memory: … available`，使用同一份基础归档，未附加教程。增量包含本阶段新增的 helper 和对齐开销。AArch64 的 ELF 在 Linux、macOS 和 iOS 打包入口复用。
+
+| 内核 | ELF 增量（字节） | 启动可用内存（KiB，前 → 后） | 减少（KiB） |
+| --- | ---: | ---: | ---: |
+| x86-64 Hybrid UP | 3,312,768 | 489,152 → 485,888 | 3,264 |
+| x86-64 Hybrid SMP | 3,443,960 | 475,300 → 471,908 | 3,392 |
+| x86-64 Native-Only UP | 3,312,752 | 491,720 → 488,456 | 3,264 |
+| x86-64 Native-Only SMP | 3,378,416 | 477,804 → 474,476 | 3,328 |
+| AArch64 UP | 3,314,032 | 489,984 → 486,720 | 3,264 |
+| AArch64 SMP | 3,379,800 | 476,068 → 472,740 | 3,328 |
 
 ### 构建与测试方法
 

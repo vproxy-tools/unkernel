@@ -8,7 +8,7 @@
 /* Keep the exercise objects intact, including incomplete functions. Load
  * only the selected entry point so an unrelated exercise cannot mask it.
  */
-enum effect { PASS, DROP, COUNT_PASS, PIN, BAD_PARSE, ICMP, REWRITE, REDIRECT, GROW };
+enum effect { PASS, DROP, COUNT_PASS, PIN, BAD_PARSE, ICMP, REWRITE, REDIRECT, GROW, ECHO };
 static const struct lesson {
 	const char *file, *entry;
 	enum effect effect;
@@ -23,6 +23,7 @@ static const struct lesson {
 	{"packet02", "xdp_port_rewrite_func", PASS},
 	{"solution02", "xdp_patch_ports_func", REWRITE},
 	{"packet03", "xdp_redirect_map_func", REDIRECT},
+	{"packet03", "xdp_icmp_echo_func", ECHO},
 	{"experiment01", "tailgrow_pass", GROW},
 };
 
@@ -69,6 +70,21 @@ static int run_lesson(const struct lesson *l, int idx, int src, int jit)
 	CHECK(!err);
 	fd = bpf_program__fd(prog);
 	CHECK(fd >= 0 && !execution_mode(fd, BPF_PROG_TYPE_XDP, jit));
+	if (effect == ECHO) {
+		pkt[12] = 8;
+		pkt[13] = 0;
+		pkt[14] = 0x45;
+		pkt[17] = 50;
+		pkt[23] = IPPROTO_ICMP;
+		pkt[34] = 8;
+		LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = pkt, .data_size_in = sizeof(pkt),
+			    .data_out = data, .data_size_out = sizeof(data));
+		CHECK(!bpf_prog_test_run_opts(fd, &opts) && opts.retval == XDP_TX);
+		/* The unmodified exercise leaves the address swaps empty. */
+		CHECK(opts.data_size_out == 64 && !memcmp(data, pkt, 64));
+		bpf_object__close(obj);
+		return 0;
+	}
 	map = bpf_object__find_map_fd_by_name(obj, "xdp_stats_map");
 	if (effect == PIN)
 		CHECK(!bpf_obj_pin(map, "/sys/fs/bpf/lesson"));
