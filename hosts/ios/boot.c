@@ -370,7 +370,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                               strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
             if (tutorial) {
-                REQUIRE(!vm->bpf_pool && !peer.bad && !peer.count && peer.received == 27 && !peer.sent &&
+                REQUIRE(!vm->bpf_pool && !peer.bad && !peer.count && peer.received == 30 && !peer.sent &&
                         strstr(c.log, "PASS xdp-tutorial advanced03"));
             } else if (xsk) {
                 REQUIRE(!vm->bpf_pool && xsk_peer_ok() && strstr(c.log, "ok   AF_XDP"));

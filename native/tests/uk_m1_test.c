@@ -229,7 +229,7 @@ int main(int argc, char **argv)
             if (core)
                 break;
             if (tutorial) {
-                ok = ok && !peer.bad && !peer.count && peer.received == 27 && !peer.sent &&
+                ok = ok && !peer.bad && !peer.count && peer.received == 30 && !peer.sent &&
                      strstr(console.log, "PASS xdp-tutorial advanced03");
             } else if (xsk) {
                 ok = ok && xsk_peer_ok() && strstr(console.log, "ok   AF_XDP") &&

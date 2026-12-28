@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 20U
+#define UKN_VERSION 21U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {

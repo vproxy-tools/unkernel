@@ -18,6 +18,7 @@
 #include <linux/futex.h>
 #include <linux/hashtable.h>
 #include <linux/if.h>
+#include <uapi/linux/if_tun.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/kref.h>
@@ -2750,6 +2751,8 @@ static unsigned int ioctl_input_size(u32 cmd)
 		return sizeof(struct termios2);
 	case TIOCSWINSZ:
 		return sizeof(struct winsize);
+	case TUNSETFILTEREBPF:
+	case TUNSETSTEERINGEBPF:
 	case FIOASYNC:
 	case FIONBIO:
 	case TIOCSPTLCK:

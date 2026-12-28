@@ -68,7 +68,7 @@ func testNativeNetwork(t *testing.T, test, marker string) {
 						t.Fatalf("%v %+v\n%s\n%s\n%s", err, r, out.Bytes(), errout.Bytes(), console.Bytes())
 					}
 					if test == "tutorial" {
-						if stats.RxFrames != 27 || stats.RxDropped != 0 || len(dev.Sent) != 0 {
+						if stats.RxFrames != 30 || stats.RxDropped != 0 || len(dev.Sent) != 0 {
 							t.Fatalf("stats %+v, TX %x", stats, dev.Sent)
 						}
 					} else if test == "xsk" {

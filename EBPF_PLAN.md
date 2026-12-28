@@ -649,7 +649,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 
 原生应用先在 guest 打开 `/dev/kwumem`，使用 `O_RDWR | O_CLOEXEC`。第一次以偏移 0 调用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`，分配一个按页清零的连续区间。一个打开的文件描述对应一块内存，可再映射其中的页对齐子区间。设备节点权限为 0600。默认伙伴分配上限是 4 MiB，碎片化时更小的申请也可能失败。16 MiB 另见 P6c。
 
-注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 20，需要匹配的模块、运行库与内核。
+注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 21，需要匹配的模块、运行库与内核。
 
 2026-12-28，运行 [原生代理测试](native/tests/native-proxy/ebpf.sh)。[Go 对端](hosts/go/xdp_linux_test.go)在 WSL2 x86-64 的 Native-Only 和 Hybrid 各跑 4 组，OrbStack Linux AArch64 跑 4 组，均包含 UP、双核 SMP、解释器和实际 JIT。每组独立通过 XSK-01 至 XSK-06，设备注入 112 帧，逐字节验证 90 个 TX，覆盖 Generic、DRV、poll、epoll 和 sendto。
 
@@ -677,7 +677,7 @@ make -C advanced03-AF_XDP EXTRA_CFLAGS="-I/usr/include/$(gcc -print-multiarch)"
 | 用例 | 结果与条件 |
 | --- | --- |
 | T01 | 原程序使用普通分配器时，模拟路径本轮注册返回 `ENOMEM`，原生堆返回 `EOPNOTSUPP`。对原 glibc 二进制单独指定 `LD_PRELOAD=/tutorial/umem.so` 后默认程序在 veth 和 eth0 各收 8 帧。保持原有帧数、环大小和 memlock 调用。额外验证先解除映射再关 socket，固定期间不能复用，释放后逐页检查清零 |
-| T02 | 查询程序引用的 XSKMAP 和 Per-CPU Array。每批 8 帧在一个 CPU 上计数 8，奇数序号的 4 帧 PASS，另外 4 帧由教程接收。veth 使用忙轮询，eth0 使用队列 0、copy 和 poll。各组另由 kwnet 接收 3 个课程测试帧，宿主核对总计 27 帧 |
+| T02 | 查询程序引用的 XSKMAP 和 Per-CPU Array。每批 8 帧在一个 CPU 上计数 8，奇数序号的 4 帧 PASS，另外 4 帧由教程接收。veth 使用忙轮询，eth0 使用队列 0、copy 和 poll。各组另由 kwnet 接收 3 个课程测试帧，加上 N10 的 3 帧，宿主核对总计 30 帧 |
 | T03 | 用 netlink 读回程序 ID 和实际模式，4 次 DRV、1 次 Generic。每次发送 SIGINT，检查退出码、统计、卸载和下次重绑。预加载版本显式设置 `LIBXDP_SKIP_DISPATCHER=1`、`LIBXDP_OBJECT_PATH=/tutorial`。重新链接版本用 `--wrap` 包装分配和释放，未指定跳过 dispatcher，单程序回退可用。多程序 dispatcher 未通过验收 |
 | T04 basic01–04 | [课程加载器](native/tests/xdp-tutorial/lessons.c) 用教程 libbpf 加载原始对象，按函数名选择。验证放行、丢弃、计数和关闭加载器对象后从 bpffs 重开 Map，读回 1 包 64 字节 |
 | T04 packet01–03 | packet01 原练习只检查 1 字节，验证器拒绝。用 packet02 提供的解析解答检查 ICMP 偶数丢弃、奇数放行。端口改写练习仅放行，另用 packet-solutions 实测 UDP 目的端口减 1 和校验和加 1。packet03 的 Map 重定向在另一对 veth 收到改写目标 MAC 的帧。`xdp_icmp_echo_func` 实测返回 `XDP_TX` 并打印 `echo_reply: 0`，交换地址和改写 ICMP 的练习函数未填，报文保持原样 |
@@ -727,6 +727,21 @@ bash native/tests/xdp-tutorial/verify-btf.sh "$KOUT" "$ELF" "$TUTORIAL_LOG"
 | x86-64 Native-Only SMP | 3,378,416 | 477,804 → 474,476 | 3,328 |
 | AArch64 UP | 3,314,032 | 489,984 → 486,720 | 3,264 |
 | AArch64 SMP | 3,379,800 | 476,068 → 472,740 | 3,328 |
+
+### P7c　网络程序和辅助函数
+
+2026-12-29，[测试驱动](native/tests/xdp-tutorial/network.c) 和 [BPF 程序](native/tests/xdp-tutorial/network.bpf.c) 随教程归档运行。两架构共用一份 `network.skel.h`，可通过 `KW_NETWORK_SKEL` 指向预生成文件。Linux 原生代理增加 netkit 和 AF_UNIX 的 link 类型，支持 TUN/TAP 建队列、设置过滤和选队列程序，以及 IPv4 `IPT_SO_SET_REPLACE` 的旧计数器回传。后者使用独立的 guest 缓冲区，规则和计数器分别受单帧容量限制。
+
+| 编号 | 实测结果 |
+| --- | --- |
+| N01、N02 | SOCKMAP 和 SOCKHASH 各跑 SK_MSG、stream parser/verdict 和独立 skb verdict。用拆开的长度前缀消息和粘包验证两次判决，检查互斥挂载、放行、拒绝、重定向、删除目标、替换和解绑。限制 TCP 缓冲区直至非阻塞发送返回 `EAGAIN`，恢复后逐字节核对顺序，关闭后查不到条目 |
+| N03 | 六个输入覆盖 IPv4、IPv6、VLAN、首片、后续片和回退。验证初始与子 netns 挂载冲突。TC 请求重新计算哈希期间恰好命中一次，解绑后为零 |
+| N04、N05 | 文件路径和抽象地址各一轮，connect、sendmsg、recvmsg、getsockname、getpeername 分别命中 4、4、2、2、2 次，对照 cgroup 无增量。TUN 和 TAP 各用两条队列，读到 64、32、0、64 字节，核对队列、程序类型和解绑 |
+| N06、N07 | 更具体的本地路由触发 IN、OUT、XMIT 各一次，收到 `Xbc`，无关路由和删路由后收到 `abc`。三个程序 ID 在撤销后均失效。End.BPF 推进到最后一段，下一跳 MAC、目标 IPv6、跳数 63 和标签 `0x7711` 正确。剩余段数为零或删除路由后无转发 |
+| N08、N09 | netkit L2 和 L3 双向验证执行顺序、更新 link 后丢弃、解绑和删除设备。xt_bpf 按 FD 和固定路径分别得到 DROP 1 包 29 字节、ACCEPT 1 包 30 字节，检查非法路径、程序类型和规则释放 |
+| N10 | kwnet 三帧同时经过驱动 XDP 和 TCX ingress。两处均核对 FIB 出口及下一跳、无路由、MTU 1500 和超限、TCP/UDP 端口 9002 命中及 9003 未命中，释放查询所得引用。TC 修改 TTL 和 UDP 目的端口。静态邻居和跨 netns peer 的接收端逐字节核对含校验和的报文，未解析邻居仅收到 ARP 请求 |
+
+模拟用户程序在 Windows、WSL2、OrbStack Linux 和 macOS 各 4 组，iPhone SE 真机 2 组。Linux 原生进程在 WSL2 Native-Only、Hybrid 和 OrbStack 各 4 组。共 30 组覆盖 UP、SMP 和可用的执行模式，每组核对 73 次程序执行模式和 30 个 kwnet 入站帧。iOS 仅用解释器，签名包内的基础归档、教程归档与 Linux 构建逐字节相同。 netkit 等待两端报告 `IF_OPER_UP` 后才发送首帧，跨 netns 的 IPv4 接收端按协议监听。WSL2 Hybrid 双核 JIT 在此条件下另连续通过 5 轮。
 
 ### 构建与测试方法
 

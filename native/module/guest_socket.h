@@ -6,6 +6,7 @@
 #include <linux/ethtool.h>
 #include <linux/filter.h>
 #include <uapi/linux/if_xdp.h>
+#include <uapi/linux/netfilter_ipv4/ip_tables.h>
 
 /* Only GSTATS has a nested buffer. Marshal it separately and never
  * issue an ioctl against a host interface.
@@ -13,6 +14,7 @@
 static bool ifreq_command(u32 cmd)
 {
 	switch (cmd) {
+	case TUNSETIFF:
 	case SIOCGIFINDEX:
 	case SIOCETHTOOL:
 	case SIOCGIFNAME:
@@ -345,6 +347,8 @@ static long guest_socket(struct binding *b, struct ukn_slot *slot, u32 nr,
 {
 	struct ukn_response resp;
 	u32 in_len = 0, prepared = 0;
+	struct xt_counters __user *counters = NULL;
+	u32 counter_bytes = 0;
 	int capacity, err;
 	struct file *umem = NULL;
 
@@ -357,6 +361,18 @@ static long guest_socket(struct binding *b, struct ukn_slot *slot, u32 nr,
 	if (err)
 		return err;
 	capacity = slot->sock.addrlen;
+	if (nr == __NR_setsockopt && (int)args[1] == SOL_IP && (int)args[2] == IPT_SO_SET_REPLACE) {
+		struct ipt_replace *r = (void *)slot->data;
+
+		if (in_len < sizeof(*r) || !r->num_counters ||
+		    r->num_counters > UKN_DATA_SIZE / sizeof(*counters))
+			return -EINVAL;
+		counter_bytes = r->num_counters * sizeof(*counters);
+		counters = r->counters;
+		if (!access_ok(counters, counter_bytes) || !counters)
+			return -EFAULT;
+		r->counters = NULL;
+	}
 	if (nr == __NR_sendto || nr == __NR_recvfrom) {
 		prepared = prepare_resident_io(slot, args, nr == __NR_sendto);
 		if (nr == __NR_sendto)
@@ -382,6 +398,11 @@ static long guest_socket(struct binding *b, struct ukn_slot *slot, u32 nr,
 	if ((nr == __NR_sendto || nr == __NR_recvfrom) &&
 	    (prepared || resp.action != UKN_RETURN))
 		return socket_io(b, slot, nr, args, &resp, prepared);
+	if (counter_bytes && !resp.result) {
+		if (resp.action != UKN_RETURN || resp.arg != 3 || resp.len != counter_bytes)
+			return -EPROTO;
+		return copy_to_user(counters, slot->data, counter_bytes) ? -EFAULT : 0;
+	}
 	if (resp.action != UKN_RETURN || (resp.len && nr != __NR_getsockopt))
 		return -EPROTO;
 	if (resp.result < 0)

@@ -24,17 +24,28 @@ trap 'rm -f "$uapi/uapi"; rmdir "$uapi"' EXIT
 ln -s /usr/include "$uapi/uapi"
 clang -O2 -g -target bpf -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
       -I"$uapi" -c "${KSRC:-$HOME/unkernel-linux}/samples/bpf/xdp2skb_meta_kern.c" -o "$d/meta.o"
-# A prebuilt skeleton lets both Linux ABIs exercise byte-identical CO-RE relocations.
-if [[ -n ${KW_CORE_SKEL:-} ]]; then
-    cp "$KW_CORE_SKEL" "$d/kwcore.skel.h"
-else
-    clang -O2 -g -target bpfel -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
-          -c "$here/kwcore.bpf.c" -o "$d/kwcore.bpf.o"
-    "${BPFTOOL:-bpftool}" gen skeleton "$d/kwcore.bpf.o" name kwcore > "$d/kwcore.skel.h"
-fi
-cc -O2 -I"$src/lib/install/include" -ffunction-sections -Wall -Wextra -Wno-unused-function -Werror \
-   -Iguest/src/test -I"$d" -Wl,--gc-sections "$here/runner.c" "$here/lessons.c" "$here/core.c" guest/src/test/kwbpf.c \
-   -L"$src/lib/install/lib" -l:libbpf.a -lelf -lz -o "$d/check"
+# Share the generated headers to run identical BPF bytecode on both Linux ABIs.
+skeleton() {
+    local name=$1 header=$2
+    if [[ -n $header ]]; then
+        cp "$header" "$d/$name.skel.h"
+    else
+        clang -O2 -g -target bpfel -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
+              -c "$here/$name.bpf.c" -o "$d/$name.bpf.o"
+        "${BPFTOOL:-bpftool}" gen skeleton "$d/$name.bpf.o" name "$name" > "$d/$name.skel.h"
+    fi
+}
+skeleton kwcore "${KW_CORE_SKEL:-}"
+skeleton network "${KW_NETWORK_SKEL:-}"
+build_test() {
+    local target=$1
+    shift
+    cc -O2 -I"$src/lib/install/include" -ffunction-sections -Wall -Wextra -Wno-unused-function -Werror \
+       -Iguest/src/test -I"$d" -Wl,--gc-sections "$@" guest/src/test/kwbpf.c \
+       -L"$src/lib/install/lib" -l:libbpf.a -lelf -lz -o "$d/$target"
+}
+build_test check "$here/runner.c" "$here/lessons.c" "$here/core.c"
+build_test network "$here/network.c"
 cc -O2 -shared -fPIC -Wall -Wextra -Werror "$here/umem.c" -ldl -o "$d/umem.so"
 cp "$src/advanced03-AF_XDP/"{af_xdp_user,af_xdp_kern.o} "$d/"
 cp "$src"/lib/install/lib/bpf/*.o "$d/"
@@ -50,4 +61,4 @@ for path in $(ldd "$d"/{af_xdp_user,ip,tc,ethtool,ping} | awk '/=> \// {print $3
 done
 mkdir -p "$out/lib/$(gcc -print-multiarch)"
 cp -L /usr/lib/"$(gcc -print-multiarch)"/{libelf.so.1,libz.so.1,libc.so.6,libzstd.so.1} "$out/lib/$(gcc -print-multiarch)/"
-sha256sum "$d"/{af_xdp_user,af_xdp_kern.o,wrapped,umem.so,check}
+sha256sum "$d"/{af_xdp_user,af_xdp_kern.o,wrapped,umem.so,check,network}
