@@ -191,6 +191,7 @@ typedef struct uk_arena {
     uint64_t         size;
     uint64_t         rw_start;
     uint64_t         alignment;
+    size_t           code_prefix;
 #ifdef UK_IOS
     uk_mutex_t       report_lock;
     struct uk_view  *views;
@@ -228,8 +229,16 @@ typedef enum uk_vm_state {
     UK_STATE_DESTROYING  = 4,
 } uk_vm_state_t;
 
+struct uk_bpf_pool;
+#ifndef UK_IOS
+struct uk_bpf_pool *uk_bpf_pool_create(const uk_arena_t *arena, uint64_t page);
+void uk_bpf_pool_destroy(struct uk_bpf_pool *pool);
+int64_t uk_bpf_code(struct uk_bpf_pool *pool, uint64_t op, uint64_t address, uint64_t bytes);
+#endif
+
 struct uk_vm {
     uk_arena_t      *arena;
+    struct uk_bpf_pool *bpf_pool;
 #ifdef __linux__
     struct uk_native *native;
     void            *native_ring_ctrl;
@@ -302,7 +311,7 @@ int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len);
 void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...);
 
 /* Arena helpers (native/memory/arena.c) */
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
+uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, int want_code,
                            char *err, uint64_t err_cap);
 void        uk_arena_ref(uk_arena_t *arena);
 void        uk_arena_unref(uk_arena_t *arena);

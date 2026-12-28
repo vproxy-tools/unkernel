@@ -92,6 +92,7 @@ type Options struct {
 	MemoryBytes          uint64
 	CPUs                 uint32
 	ForceHighArena       bool
+	AllowBPFJIT          bool
 	DisablePageReporting bool
 	NativeOnly           bool
 	ConsoleOut           io.Writer
@@ -216,6 +217,9 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	var flags uint32 = abi.CfgFlagCIdleWait
 	if opts.ForceHighArena {
 		flags |= abi.CfgFlagForceHighArena
+	}
+	if opts.AllowBPFJIT {
+		flags |= abi.CfgFlagBPFJIT
 	}
 
 	if opts.DisablePageReporting {

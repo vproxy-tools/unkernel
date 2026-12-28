@@ -278,8 +278,10 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                                      "console=hvc0 rdinit=/init"};
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
-    if (ebpf)
-        cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf-ring";
+    if (ebpf) {
+        cfg.flags |= UK_CFG_FLAG_BPF_JIT; /* never granted on iOS */
+        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-ring";
+    }
     if (probe) {
         if (!strcmp(probe, "smp4") || !strcmp(probe, "order4")) {
             REQUIRE(UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP);
@@ -315,6 +317,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     if (!vm)
         fprintf(stderr, "uk_create failed %s\n", error);
     REQUIRE(vm);
+    REQUIRE(!vm->bpf_pool);
     c.base = uk_arena_retain(vm, &c.size, &c.rw);
     printf("VM ram=%u cpus=%u test=%s base=%p residue=%lu\n", mib, cfg.nr_cpus, test,
            c.base, (uintptr_t)c.base % 65536);
@@ -341,7 +344,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
             REQUIRE(cfg.nr_cpus == 1 || strstr(c.log, cfg.nr_cpus == 4 ? "Brought up 1 node, 4 CPUs" :
                                                                          "Brought up 1 node, 2 CPUs"));
             REQUIRE(!pressure || strstr(c.log, "MEMORY_OK"));
-            REQUIRE(!ebpf || (strstr(c.log, "ok   ebpf interpreter") &&
+            REQUIRE(!ebpf || (strstr(c.log, "BPF code pool disabled OK") &&
+                              strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
             REQUIRE(pressure || probe || (smp || ebpf ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :

@@ -306,6 +306,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		MemoryBytes:          cfg.MemoryMiB * 1024 * 1024,
 		CPUs:                 cpus,
 		ForceHighArena:       cfg.ForceHighArena,
+		AllowBPFJIT:          cfg.AllowBPFJIT,
 		DisablePageReporting: cfg.DisablePageReporting,
 		NativeOnly:           nativeOnly,
 		ConsoleOut:           cfg.ConsoleOut,
