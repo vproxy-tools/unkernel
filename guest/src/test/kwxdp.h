@@ -124,4 +124,30 @@ static int element(int cmd, int fd, unsigned key, void *value)
 	return bpf(cmd, &a);
 }
 
+static int tagged_redirect(int map, unsigned tag)
+{
+	struct bpf_insn ins[] = {
+		INSN(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, XDP_PASS),
+		INSN(BPF_LDX | BPF_MEM | BPF_W, 2, 1, __builtin_offsetof(struct xdp_md, data), 0),
+		INSN(BPF_LDX | BPF_MEM | BPF_W, 3, 1, __builtin_offsetof(struct xdp_md, data_end), 0),
+		INSN(BPF_ALU64 | BPF_MOV | BPF_X, 4, 2, 0, 0),
+		INSN(BPF_ALU64 | BPF_ADD | BPF_K, 4, 0, 0, 19),
+		INSN(BPF_JMP | BPF_JGT | BPF_X, 4, 3, 9, 0),
+		INSN(BPF_LDX | BPF_MEM | BPF_H, 3, 2, 12, 0),
+		INSN(BPF_JMP | BPF_JNE | BPF_K, 3, 0, 7, 0xb688),
+		INSN(BPF_LDX | BPF_MEM | BPF_B, 3, 2, 18, 0),
+		INSN(BPF_JMP | BPF_JNE | BPF_K, 3, 0, 5, tag),
+		INSN(BPF_LDX | BPF_MEM | BPF_W, 2, 1, __builtin_offsetof(struct xdp_md, rx_queue_index), 0),
+		INSN(BPF_LD | BPF_DW | BPF_IMM, 1, map >= 0 ? BPF_PSEUDO_MAP_FD : 0, 0,
+		     map >= 0 ? map : index0),
+		INSN(0, 0, 0, 0, 0),
+		INSN(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, XDP_PASS),
+		INSN(BPF_JMP | BPF_CALL, 0, 0, 0, map >= 0 ? BPF_FUNC_redirect_map : BPF_FUNC_redirect),
+		EXIT_INSN,
+	};
+	if (map < 0)
+		ins[10] = (struct bpf_insn)INSN(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0);
+	return load(BPF_PROG_TYPE_XDP, ins, COUNT(ins));
+}
+
 #endif

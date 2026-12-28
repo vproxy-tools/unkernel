@@ -5095,10 +5095,10 @@ int main(int argc, char **argv)
 		goto done;
 	}
 	if (argc > 1 && (!strcmp(argv[1], "xsk") || !strcmp(argv[1], "xsk-jit"))) {
-		extern int kwxsk_checks(int jit);
+		extern int kwxsk_checks(int jit, int native);
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xsk mount proc");
-		CHECK(!kwxsk_checks(!strcmp(argv[1], "xsk-jit")), "AF_XDP");
+		CHECK(!kwxsk_checks(!strcmp(argv[1], "xsk-jit"), 0), "AF_XDP");
 		goto done;
 	}
 	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-jit") ||

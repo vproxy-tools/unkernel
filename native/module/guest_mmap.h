@@ -31,7 +31,7 @@ static int mapping_release(struct inode *inode, struct file *file)
 	struct guest_mapping *map = file->private_data;
 
 	if (map->ring) {
-		unpin_user_pages(map->ring, map->ring_pages + 2);
+		unpin_user_pages(map->ring, map->pinned_pages);
 		kvfree(map->ring);
 	}
 	if (map->session)
@@ -100,17 +100,24 @@ static int mapping_mmap(struct file *file, struct vm_area_struct *vma)
 		unsigned long off = vma->vm_pgoff, addr;
 		unsigned long limit = 2 + 2UL * map->ring_pages;
 
+		if (map->linear) {
+			if (off < map->first_pgoff)
+				return -EINVAL;
+			off -= map->first_pgoff;
+			limit = map->ring_pages;
+		}
 		if (!(vma->vm_flags & VM_MAYSHARE) || (vma->vm_flags & VM_EXEC) ||
 		    off >= limit || vma_pages(vma) > limit - off)
 			return -EINVAL;
-		if ((vma->vm_flags & VM_WRITE) && (off || vma_pages(vma) != 1))
+		if (!map->linear && (vma->vm_flags & VM_WRITE) && (off || vma_pages(vma) != 1))
 			return -EPERM;
 		if (!(vma->vm_flags & VM_WRITE))
 			vm_flags_clear(vma, VM_MAYWRITE);
 		vm_flags_clear(vma, VM_MAYEXEC);
 		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 		for (addr = vma->vm_start; addr < vma->vm_end; addr += PAGE_SIZE, off++) {
-			unsigned long idx = off >= 2 + map->ring_pages ? off - map->ring_pages : off;
+			unsigned long idx = !map->linear && off >= 2 + map->ring_pages ?
+					    off - map->ring_pages : off;
 			int err = vm_insert_page(vma, addr, map->ring[idx]);
 
 			if (err)
@@ -216,8 +223,8 @@ static struct file *alloc_mapping_file(struct guest_mapping *map)
 }
 #endif
 
-/* Never give the application a file for VM RAM. Pin just the two position
- * pages and the single data extent. The VMA file owns these references.
+/* Never give the application a file for VM RAM. Pin just the requested linear
+ * span, or the two position pages and a single BPF data extent. The VMA file owns these references.
  */
 static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __user *arg)
 {
@@ -225,21 +232,26 @@ static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __use
 	struct guest_mapping *map;
 	struct binding *b;
 	struct file *file;
-	unsigned int nr;
+	unsigned int nr, kind;
 	int err, pinned;
 
 	if (copy_from_user(&sm, arg, sizeof(sm)))
 		return -EFAULT;
+	kind = sm.flags & ~(UKN_MMAP_F_SHARED_WRITE | UKN_MMAP_F_NOEXEC);
 	if (!sm.id || !sm.task || !sm.generation || sm.slot >= s->task_limit ||
 	    !PAGE_ALIGNED(sm.positions) || !PAGE_ALIGNED(sm.ring_size) ||
-	    !is_power_of_2(sm.ring_size) || PAGE_SIZE != UKN_PAGE_SIZE ||
-	    (sm.flags & ~UKN_MMAP_F_SHARED_WRITE) != (UKN_MMAP_F_RING | UKN_MMAP_F_NOEXEC))
+	    !sm.ring_size || PAGE_SIZE != UKN_PAGE_SIZE || !(sm.flags & UKN_MMAP_F_NOEXEC) ||
+	    (kind != UKN_MMAP_F_RING && kind != UKN_MMAP_F_XSK && kind != UKN_MMAP_F_UMEM) ||
+	    (kind == UKN_MMAP_F_RING && !is_power_of_2(sm.ring_size)))
 		return -EINVAL;
 	map = kzalloc(sizeof(*map), GFP_KERNEL);
 	if (!map)
 		return -ENOMEM;
 	map->ring_pages = sm.ring_size >> PAGE_SHIFT;
-	nr = map->ring_pages + 2;
+	map->linear = kind != UKN_MMAP_F_RING;
+	map->umem = kind == UKN_MMAP_F_UMEM;
+	nr = map->ring_pages + (map->linear ? 0 : 2);
+	map->pinned_pages = nr;
 	map->ring = kvmalloc_array(nr, sizeof(*map->ring), GFP_KERNEL);
 	if (!map->ring) {
 		err = -ENOMEM;
@@ -354,6 +366,7 @@ static long guest_mmap(struct binding *b, const unsigned long *args)
 		map = staged->private_data;
 		map->session = b->session;
 		map->token = resp.result;
+		map->first_pgoff = args[5] >> PAGE_SHIFT;
 		kref_get(&map->session->refs);
 		atomic_inc(&nr_guest_maps);
 		atomic_inc(&nr_active_maps);

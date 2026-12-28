@@ -216,8 +216,11 @@ static int redirects(int pass)
 		CHECK(!receive(target, 0, 0, 0));
 	}
 	CHECK(!stats(&b) && b.flush >= a.flush + 6 && b.budget >= a.budget + 2);
-	CHECK(!changed(second, redirect_prog(index0, -1, 0, 0)));
+	/* Exclude background veth traffic from the kwnet TX count. */
+	CHECK(!changed(second, tagged_redirect(-1, 36)));
 	unsigned char packet[64] = {2,0,0,0,0,1, 2,0,0,0,0,2, 0x88,0xb6};
+	packet[18] = 35;
+	CHECK(!transmit(first, packet, sizeof(packet)) && !receive(target, 35, 0, 64));
 	packet[18] = 36;
 	CHECK(!transmit(first, packet, sizeof(packet)) && !sent(b.sent + 1));
 	CHECK(!receive(target, 0, 0, 0));

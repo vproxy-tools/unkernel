@@ -16,10 +16,19 @@ for unit in bpf ringbuf libbpf libbpf_utils; do
 done
 cc -static -O2 -Wall -Wextra -Werror -Iguest/src/test -I"$tools/lib/bpf" \
     -I"$tools/include/uapi" -idirafter "$tools/include" native/tests/native-proxy/ebpf.c guest/src/test/kwbpf.c \
-    guest/src/test/kwring.c guest/src/test/kwhooks.c guest/src/test/kwxdp.c \
+    guest/src/test/kwring.c guest/src/test/kwhooks.c guest/src/test/kwxdp.c guest/src/test/kwxsk.c \
     -Wl,--gc-sections "${objects[@]}" -o "$tmp/ebpf"
+maps=/sys/module/unkernel/parameters/active_maps
+before=$(<"$maps")
 UK_XDP_BUILD="$PWD/native/build" UK_XDP_ROOT="$tmp" UNKERNEL_SO="$PWD/native/build/unix/Release/libunkernel.so" \
-    go -C hosts/go test -count=1 -v -run '^TestNativeXDP$' .
+    go -C hosts/go test -count=1 -v -run '^TestNative(XDP|XSK)$' .
+# The XSK process intentionally leaves a socket and five VMAs at exit.
+for i in {1..100}; do
+    if [[ $(<"$maps") == "$before" ]]; then break; fi
+    sleep 0.02
+done
+test "$(<"$maps")" = "$before"
+echo "PASS native XSK VM teardown"
 images=(vmlinux)
 if [[ $(uname -m) == x86_64 ]]; then images+=(vmlinux-hybrid); fi
 for image in "${images[@]}"; do

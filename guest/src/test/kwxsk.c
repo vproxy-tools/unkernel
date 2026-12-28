@@ -5,6 +5,7 @@
 #include <linux/capability.h>
 #include <linux/if_xdp.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 
@@ -102,8 +103,48 @@ static int pages(unsigned char **contiguous, unsigned char **scattered)
 	return 0;
 }
 
+static int shared_pages(unsigned char **p, unsigned char **bad)
+{
+	int fd = open("/dev/kwumem", O_RDWR | O_CLOEXEC);
+	CHECK(fd >= 0);
+	CHECK(mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) == MAP_FAILED);
+	*p = mmap(NULL, 6 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(*p != MAP_FAILED);
+	unsigned char *alias = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+	CHECK(alias != MAP_FAILED && !close(fd));
+	for (int i = 0; i < 6 * PAGE; i++)
+		CHECK(!(*p)[i]);
+	(*p)[PAGE] = 29;
+	CHECK(alias[0] == 29);
+	alias[8] = 37;
+	CHECK((*p)[PAGE + 8] == 37);
+	CHECK(mprotect(alias, PAGE, PROT_READ | PROT_EXEC) < 0 && errno == EACCES);
+	int sock = socket(AF_XDP, SOCK_RAW, 0);
+	CHECK(sock >= 0 && !mprotect(alias, PAGE, PROT_READ));
+	CHECK(reg_umem(sock, alias, PAGE, PAGE, 0) < 0 && errno == EFAULT);
+	CHECK(!mprotect(alias, PAGE, PROT_READ | PROT_WRITE));
+	CHECK(!reg_umem(sock, alias, PAGE, PAGE, 0));
+	CHECK(!munmap(alias, PAGE) && !close(sock));
+	*bad = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(*bad != MAP_FAILED);
+	return 0;
+}
+
+static int maps_released(void)
+{
+	for (int retry = 0; retry < 500; retry++) {
+		char line[32] = {};
+		int fd = open("/proc/kw_native_maps", O_RDONLY);
+		CHECK(fd >= 0 && read(fd, line, sizeof(line) - 1) > 0 && !close(fd));
+		if (!strcmp(line, "0\n"))
+			return 0;
+		usleep(1000);
+	}
+	return -1;
+}
+
 /* An exact two-page limit catches both full and partial GUP rollback leaks. */
-static int limits(unsigned char *good, unsigned char *bad)
+static int limits(unsigned char *good, unsigned char *bad, int native)
 {
 	struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
 	struct __user_cap_data_struct caps[2];
@@ -119,14 +160,21 @@ static int limits(unsigned char *good, unsigned char *bad)
 	CHECK(reg_umem(fd, good + 1, PAGE, PAGE, 0) < 0 && errno == EINVAL);
 	CHECK(reg_umem(fd, good, PAGE, 1024, 0) < 0 && errno == EINVAL);
 	CHECK(reg_umem(fd, good, PAGE, PAGE, XDP_UMEM_UNALIGNED_CHUNK_FLAG) < 0 && errno == EOPNOTSUPP);
-	CHECK(!mprotect(good + 3 * PAGE, PAGE, PROT_NONE));
+	if (!native)
+		CHECK(!mprotect(good + 3 * PAGE, PAGE, PROT_NONE));
 	for (int i = 0; i < 16; i++) {
-		CHECK(reg_umem(fd, bad, 2 * PAGE, PAGE, 0) < 0 && errno == ENOMEM);
-		CHECK(reg_umem(fd, good + 2 * PAGE, 2 * PAGE, PAGE, 0) < 0 && errno == ENOMEM);
+		if (native) {
+			CHECK(reg_umem(fd, bad, 2 * PAGE, PAGE, 0) < 0 && errno == EOPNOTSUPP);
+			CHECK(reg_umem(fd, good + 5 * PAGE, 2 * PAGE, PAGE, 0) < 0 && errno == EFAULT);
+		} else {
+			CHECK(reg_umem(fd, bad, 2 * PAGE, PAGE, 0) < 0 && errno == ENOMEM);
+			CHECK(reg_umem(fd, good + 2 * PAGE, 2 * PAGE, PAGE, 0) < 0 && errno == ENOMEM);
+		}
 	}
 	CHECK(!reg_umem(fd, good, 2 * PAGE, PAGE, 0));
 	caps[0].effective |= 1U << CAP_IPC_LOCK;
-	CHECK(!mprotect(good + 3 * PAGE, PAGE, PROT_READ | PROT_WRITE));
+	if (!native)
+		CHECK(!mprotect(good + 3 * PAGE, PAGE, PROT_READ | PROT_WRITE));
 	CHECK(!syscall(SYS_capset, &h, caps) && !setrlimit(RLIMIT_MEMLOCK, &orig));
 	return close(fd);
 }
@@ -157,7 +205,7 @@ static int map_ring(int fd, int opt, unsigned count, off_t off,
 	return 0;
 }
 
-static int pins_released(void)
+static int pins_released(unsigned min)
 {
 	for (int retry = 0; retry < 50; retry++) {
 		/* Flush per-CPU vmstat deltas on SMP before reading the counters. */
@@ -177,7 +225,7 @@ static int pins_released(void)
 			sscanf(line, "nr_foll_pin_released %lu", &released);
 		}
 		fclose(f);
-		if (pinned >= 50 && pinned == released) {
+		if (pinned >= min && pinned == released) {
 			printf("XSK pins acquired=%lu released=%lu\n", pinned, released);
 			return 0;
 		}
@@ -257,29 +305,6 @@ static int finish(struct xsk *x)
 		}
 	}
 	return 0;
-}
-
-static int redirect(int map)
-{
-	const struct bpf_insn ins[] = {
-		INSN(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, XDP_PASS),
-		INSN(BPF_LDX | BPF_MEM | BPF_W, 2, 1, __builtin_offsetof(struct xdp_md, data), 0),
-		INSN(BPF_LDX | BPF_MEM | BPF_W, 3, 1, __builtin_offsetof(struct xdp_md, data_end), 0),
-		INSN(BPF_ALU64 | BPF_MOV | BPF_X, 4, 2, 0, 0),
-		INSN(BPF_ALU64 | BPF_ADD | BPF_K, 4, 0, 0, 19),
-		INSN(BPF_JMP | BPF_JGT | BPF_X, 4, 3, 9, 0),
-		INSN(BPF_LDX | BPF_MEM | BPF_H, 3, 2, 12, 0),
-		INSN(BPF_JMP | BPF_JNE | BPF_K, 3, 0, 7, 0xb688),
-		INSN(BPF_LDX | BPF_MEM | BPF_B, 3, 2, 18, 0),
-		INSN(BPF_JMP | BPF_JNE | BPF_K, 3, 0, 5, TAG),
-		INSN(BPF_LDX | BPF_MEM | BPF_W, 2, 1, __builtin_offsetof(struct xdp_md, rx_queue_index), 0),
-		INSN(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map),
-		INSN(0, 0, 0, 0, 0),
-		INSN(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, XDP_PASS),
-		INSN(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_redirect_map),
-		EXIT_INSN,
-	};
-	return load(BPF_PROG_TYPE_XDP, ins, COUNT(ins));
 }
 
 static int event(int fd, int mask, int timeout)
@@ -380,9 +405,14 @@ static int pressure(struct xsk *x)
 	struct xdp_statistics stats;
 	socklen_t len = sizeof(stats);
 	int fd = x->fd;
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+	CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
 	CHECK(!inject(1, 64, 0, TAG) && !wait_drop(fd, 0) && !event(fd, POLLIN, 0));
 	CHECK(!fill(x, x->size) && !fill(x, 0) && !fill(x, x->chunk) && !fill(x, 2 * x->chunk));
-	CHECK(!inject(3, 64, 0, TAG) && !wait_drop(fd, 1));
+	CHECK(!inject(3, 64, 0, TAG));
+	CHECK(epoll_wait(ep, &ev, 1, 1000) == 1 && (ev.events & EPOLLIN) && ev.data.fd == fd);
+	CHECK(!close(ep) && !wait_drop(fd, 1));
 	CHECK(!receive(rx, 0, 0, 0));
 	CHECK(!consume(x, 0, 3, 0, 64) && !consume(x, x->chunk, 3, 1, 64));
 	/* RX full leaves the last frame on the pool's free list. */
@@ -435,9 +465,9 @@ static int exchange(struct xsk *x, int map, int direction)
 	return 0;
 }
 
-static int run_mode(unsigned char *p, unsigned char *other, int jit, int mode)
+static int run_mode(unsigned char *p, unsigned char *other, int jit, int mode, int native)
 {
-	int map = array(BPF_MAP_TYPE_XSKMAP, 4), prog = redirect(map);
+	int map = array(BPF_MAP_TYPE_XSKMAP, 4), prog = tagged_redirect(map, TAG);
 	int kind = mode == XDP_FLAGS_DRV_MODE ? XDP_ATTACHED_DRV : XDP_ATTACHED_SKB;
 	CHECK(map >= 0 && prog >= 0 && !execution_mode(prog, BPF_PROG_TYPE_XDP, jit));
 	CHECK(!attach(index0, prog, mode, 0) && !attached(index0, kind, prog));
@@ -459,9 +489,26 @@ static int run_mode(unsigned char *p, unsigned char *other, int jit, int mode)
 	};
 	for (unsigned i = 0; i < COUNT(cases); i++) {
 		struct xsk x;
-		CHECK(!setup(&x, p, cases[i].size, cases[i].chunk,
-			     cases[i].direction, cases[i].flags, index0));
+		if (native && i == 1) {
+			/* Register a subrange. Close the allocator and unmap the
+			 * registered pointer. Transfer through a second alias.
+			 */
+			int fd = open("/dev/kwumem", O_RDWR | O_CLOEXEC);
+			CHECK(fd >= 0);
+			unsigned char *base = mmap(NULL, 5 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			unsigned char *alias = mmap(NULL, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+			CHECK(base != MAP_FAILED && alias != MAP_FAILED && !close(fd));
+			CHECK(!setup(&x, base + PAGE, cases[i].size, cases[i].chunk,
+				     cases[i].direction, cases[i].flags, index0));
+			CHECK(!munmap(base, 5 * PAGE));
+			x.mem = alias;
+		} else {
+			CHECK(!setup(&x, p, cases[i].size, cases[i].chunk,
+				     cases[i].direction, cases[i].flags, index0));
+		}
 		CHECK(!exchange(&x, map, cases[i].direction));
+		if (x.mem != p)
+			CHECK(!munmap(x.mem, x.size));
 		if (!i) {
 			CHECK(!finish(&wrong));
 			struct request q = link_request(RTM_DELLINK, a);
@@ -470,6 +517,9 @@ static int run_mode(unsigned char *p, unsigned char *other, int jit, int mode)
 		if (i == 1)
 			CHECK(!element(BPF_MAP_DELETE_ELEM, map, 0, NULL));
 		CHECK(!finish(&x));
+		/* The final host VMA queues DROP_MAP asynchronously. */
+		if (native)
+			CHECK(!pins_released(3));
 		CHECK(!inject(1, 64, 0, TAG) && !receive(rx, TAG, 0, 64));
 	}
 	CHECK(!attach(index0, -1, mode, 0));
@@ -480,23 +530,32 @@ static int run_mode(unsigned char *p, unsigned char *other, int jit, int mode)
 	return 0;
 }
 
-int kwxsk_checks(int jit)
+int kwxsk_checks(int jit, int native)
 {
 	unsigned char *p = NULL, *bad = NULL;
 	if (jit) {
 		int fd = open("/proc/sys/net/core/bpf_jit_enable", O_WRONLY);
 		CHECK(fd >= 0 && write(fd, "1", 1) == 1 && !close(fd));
 	}
-	CHECK(!pages(&p, &bad));
-	CHECK(!limits(p, bad) && !partial_setup() && !pins_released());
-	puts("XSK-02 PFNs, partial pins, scatter rejection and memlock rollback OK");
+	if (native)
+		CHECK(!shared_pages(&p, &bad));
+	else
+		CHECK(!pages(&p, &bad));
+	CHECK(!limits(p, bad, native) && !partial_setup() && !pins_released(native ? 3 : 50));
+	if (native) {
+		CHECK(!munmap(bad, 2 * PAGE));
+		bad = p + 4 * PAGE;
+		puts("XSK-02 shared UMEM, aliases, bounds and memlock rollback OK");
+	} else {
+		puts("XSK-02 PFNs, partial pins, scatter rejection and memlock rollback OK");
+	}
 	index0 = if_nametoindex("eth0");
 	CHECK(index0 > 0 && !up(index0, 1));
 	control = socket(AF_PACKET, SOCK_RAW, 0);
 	rx = listener(index0);
 	CHECK(control >= 0 && rx >= 0);
-	CHECK(!run_mode(p, bad, jit, XDP_FLAGS_SKB_MODE));
-	CHECK(!run_mode(p, bad, jit, XDP_FLAGS_DRV_MODE));
+	CHECK(!run_mode(p, bad, jit, XDP_FLAGS_SKB_MODE, native));
+	CHECK(!run_mode(p, bad, jit, XDP_FLAGS_DRV_MODE, native));
 
 	int status;
 	pid_t pid = fork();
@@ -512,7 +571,17 @@ int kwxsk_checks(int jit)
 	CHECK(!setup(&x, p, PAGE, PAGE, IN | OUT, XDP_COPY, index0) && !finish(&x));
 	close(rx);
 	close(control);
-	CHECK(!pins_released() && !munmap(p, 6 * PAGE));
+	CHECK(!munmap(p, 6 * PAGE) && !pins_released(native ? 33 : 80));
+	if (native) {
+		CHECK(!maps_released());
+		/* Leave a fresh allocation and socket to the VM exit path. */
+		int fd = open("/dev/kwumem", O_RDWR | O_CLOEXEC);
+		CHECK(fd >= 0);
+		p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		CHECK(p != MAP_FAILED && !close(fd));
+		CHECK(!setup(&x, p, PAGE, PAGE, IN | OUT, XDP_COPY, index0));
+		puts("PASS native XSK");
+	}
 	puts("XSK-06 close, unmap, down/up and SIGKILL rebind OK");
 	return 0;
 }

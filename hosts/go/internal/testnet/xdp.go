@@ -27,8 +27,21 @@ func (p *XDPPeer) Send(f []byte) {
 			return
 		}
 		f[5], f[11], f[13] = 1, 2, 0xb6
+		if f[18] == 0xa5 {
+			size := int(f[15])<<8 | int(f[16])
+			if size < 22 || size > 8192 {
+				return
+			}
+			for i := byte(0); i < f[14]; i++ {
+				frame := make([]byte, size)
+				copy(frame, f)
+				frame[20] = i
+				p.deliver(frame)
+			}
+			return
+		}
 		p.deliver(f)
-	case 0xb6:
-		p.Sent = append(p.Sent, f)
+	case 0xb6, 0xbb:
+		p.Sent = append(p.Sent, append([]byte(nil), f...))
 	}
 }

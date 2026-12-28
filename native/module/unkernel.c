@@ -183,7 +183,9 @@ struct guest_mapping {
 	u64 token;
 	bool noexec;
 	struct page **ring;
-	unsigned int ring_pages;
+	unsigned int ring_pages, pinned_pages;
+	unsigned long first_pgoff;
+	bool linear, umem;
 	struct native_event event;
 };
 

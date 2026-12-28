@@ -1518,8 +1518,10 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
             !validate_rw_range(arena, gpa, sizeof(arg)))
             return -EFAULT;
         memcpy(&arg, arena->base + gpa, sizeof(arg));
-        if (arg.flags & UKN_MMAP_F_RING) {
-            uint64_t span = 2ULL * UKN_PAGE_SIZE + arg.ring_size;
+        if (arg.flags & (UKN_MMAP_F_RING | UKN_MMAP_F_LINEAR)) {
+            uint64_t span = arg.ring_size;
+            if (arg.flags & UKN_MMAP_F_RING)
+                span += 2ULL * UKN_PAGE_SIZE;
             if (!arg.ring_size || ((arg.token | arg.ring_size) & (UKN_PAGE_SIZE - 1)) ||
                 !validate_rw_range(arena, arg.token, span))
                 return -EINVAL;

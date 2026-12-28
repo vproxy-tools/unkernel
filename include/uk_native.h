@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 17U
+#define UKN_VERSION 18U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -569,6 +569,16 @@ struct ukn_rootfs {
 #define UKN_MMAP_F_HOST_BACKED (1U << 1)
 #define UKN_MMAP_F_SHARED_WRITE (1U << 2) /* staging only, requires an existing O_RDWR handle */
 #define UKN_MMAP_F_RING         (1U << 3)
+#define UKN_MMAP_F_XSK          (1U << 4) /* linear queue at a SOL_XDP offset */
+#define UKN_MMAP_F_UMEM         (1U << 5) /* linear /dev/kwumem extent */
+#define UKN_MMAP_F_LINEAR       (UKN_MMAP_F_XSK | UKN_MMAP_F_UMEM)
+
+/* For XDP_UMEM_REG the host replaces the address with the mapping
+ * token and stores this byte offset in ukn_sock.addr.
+ */
+struct ukn_umem_range {
+    __u64 offset;
+};
 
 struct ukn_stage_ring {
     __u64 task, id;

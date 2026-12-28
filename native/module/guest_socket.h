@@ -5,6 +5,7 @@
 
 #include <linux/ethtool.h>
 #include <linux/filter.h>
+#include <uapi/linux/if_xdp.h>
 
 /* Only GSTATS has a nested buffer. Marshal it separately and never
  * issue an ioctl against a host interface.
@@ -297,12 +298,55 @@ static long socket_io(struct binding *b, struct ukn_slot *slot, u32 nr,
 	return resp->result;
 }
 
+static const struct file_operations mapping_fops;
+
+/* The host address must name a writable, unsplit /dev/kwumem range in
+ * this session. Hold its VMA file until the guest finishes pinning it.
+ */
+static int prepare_umem(struct binding *b, struct ukn_slot *slot, u32 len,
+			struct file **hold)
+{
+	struct ukn_umem_range range;
+	struct guest_mapping *map;
+	struct vm_area_struct *vma;
+	struct xdp_umem_reg reg = {};
+	int ret = -EFAULT;
+
+	if (len < offsetofend(struct xdp_umem_reg, flags))
+		return -EINVAL;
+	memcpy(&reg, slot->data, min_t(size_t, len, sizeof(reg)));
+	if (!reg.len || !PAGE_ALIGNED(reg.addr))
+		return -EINVAL;
+
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, reg.addr);
+	if (!vma || reg.len > vma->vm_end - reg.addr || !(vma->vm_flags & VM_WRITE))
+		goto out;
+	if (!vma->vm_file || vma->vm_file->f_op != &mapping_fops) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	map = vma->vm_file->private_data;
+	if (!map->umem || map->session != b->session || vma->vm_pgoff < map->first_pgoff)
+		goto out;
+	range.offset = ((u64)(vma->vm_pgoff - map->first_pgoff) << PAGE_SHIFT) +
+		       reg.addr - vma->vm_start;
+	*hold = get_file(vma->vm_file);
+	memcpy(slot->sock.addr, &range, sizeof(range));
+	memcpy(slot->data, &map->token, sizeof(map->token));
+	ret = 0;
+out:
+	mmap_read_unlock(current->mm);
+	return ret;
+}
+
 static long guest_socket(struct binding *b, struct ukn_slot *slot, u32 nr,
 			 const unsigned long *args, struct stream_io *io)
 {
 	struct ukn_response resp;
 	u32 in_len = 0, prepared = 0;
 	int capacity, err;
+	struct file *umem = NULL;
 
 	if (nr != __NR_socket) {
 		io->placeholder = guest_file(b, args[0]);
@@ -318,7 +362,15 @@ static long guest_socket(struct binding *b, struct ukn_slot *slot, u32 nr,
 		if (nr == __NR_sendto)
 			in_len = prepared;
 	}
+	if (nr == __NR_setsockopt && (int)args[1] == SOL_XDP &&
+	    (int)args[2] == XDP_UMEM_REG) {
+		err = prepare_umem(b, slot, in_len, &umem);
+		if (err)
+			return err;
+	}
 	err = exchange_prepared(b, nr, 0, prepared, in_len, &resp);
+	if (umem)
+		fput(umem);
 	if (err)
 		return err;
 	if (resp.action == UKN_INSTALL_FD) {

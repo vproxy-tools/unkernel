@@ -14,6 +14,7 @@
 
 int kwring_checks(int jit);
 int kwxdp_checks(int net, int jit);
+int kwxsk_checks(int jit, int native);
 
 static int fixed_layout(void)
 {
@@ -105,13 +106,15 @@ int main(int argc, char **argv)
 	setbuf(stdout, NULL);
 	if (argc == 3 && !strcmp(argv[1], "direct"))
 		return kwdirect_checks(!strcmp(argv[2], "jit"));
-	CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "xdp")));
+	CHECK(argc == 2 || (argc == 3 && (!strcmp(argv[2], "xdp") || !strcmp(argv[2], "xsk"))));
 	int jit = !strcmp(argv[1], "jit");
 	int ctl = open("/proc/sys/net/core/bpf_jit_enable", O_WRONLY);
 	CHECK(ctl >= 0);
 	ssize_t n = write(ctl, "1", 1);
 	CHECK(jit ? n == 1 : n == -1 && errno == EPERM);
 	close(ctl);
+	if (argc == 3 && !strcmp(argv[2], "xsk"))
+		return kwxsk_checks(jit, 1);
 	if (argc == 3)
 		return kwxdp_checks(3, jit);
 	CHECK(!kwbpf_basic_checks(jit));

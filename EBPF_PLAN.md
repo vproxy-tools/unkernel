@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 至 P5b 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生 BPF 代理、两条用户路径的正向 Ring Buffer、kwnet 驱动级 XDP 和 B01–B11。AF_XDP 和第 8.6 节的扩展按第 9 节逐项验收。
+**状态**　P0 至 P6b 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生 BPF 代理、两条用户路径的正向 Ring Buffer、kwnet 驱动级 XDP、B01–B11 和 AF_XDP 复制模式。xdp-tutorial 和第 8.6 节的扩展按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -316,7 +316,7 @@ TX    用户填充 UMEM → TX 环 → sendto/poll → xsk_generic_xmit → skb 
 2. **A1　连续性检查与失败回收。** 沿用 `xdp_umem_reg()` 的锁页计费和 `pin_user_pages(FOLL_WRITE | FOLL_LONGTERM)`。现有 flat `vmap()` 在不连续时会触发 `WARN_ONCE`。在固定页成功后、调用 `vmap()` 前复用相同的 PFN 连续性判断，按正常资源不足处理。沿用 `out_unpin`、`out_account` 释放页引用并撤销计费。保留其他 `vmap()` 调用者的诊断，不改收发热路径。首版测试 2048 和 4096 字节对齐 chunk，检查四环使用独占、页对齐、清零且可映射的页，并验证部分映射失败后的清理。
 3. **A2　RX 和重定向。** 用 `sockaddr_xdp` 显式绑定 kwnet 的 ifindex 和队列 0，填充 FILL 后将 socket FD 放入 XSKMAP。XDP 程序按 `rx_queue_index` 和测试标记选择 `bpf_redirect_map()`，未选流量 PASS。复用 X3 的 redirect 与 flush。验证 XSK 收到的帧只进入 RX 环一次，未被选中的帧仍可送入 guest 栈。分别检查空槽回退、目标队列不匹配、FILL 空和 RX 满。
 4. **A3　TX 与唤醒。** 使用 `sendto(MSG_DONTWAIT)` 或 `poll()` 驱动复制模式发送，复用现有 skb TX。处理 `XDP_USE_NEED_WAKEUP`、背压和 COMPLETION 回收，区分描述符完成与远端收包。四环按单生产者、单消费者约定维护索引和内存顺序。
-5. **A4　原生进程代理。** `arch/wasm/kernel/native_socket.h` 当前会拒绝 AF_XDP。扩展 socket、`SOL_XDP`、bind、poll/epoll、唤醒和 FD 生命周期。原生进程的匿名地址属于宿主，不能直接交给 guest 的 `pin_user_pages()`。先验证宿主与 guest 共享同一组 UMEM 页和四环页的机制，处理大 mmap 偏移、解除映射、进程退出和 VM 销毁。若只能支持专用共享分配器，应注明用户程序限制。该阶段通过前只报告模拟用户程序可用。
+5. **A4　原生进程代理。** `arch/wasm/kernel/native_socket.h` 接受 AF_XDP，代理 `SOL_XDP`、bind、poll/epoll 和唤醒。原生进程的匿名地址属于宿主，不能直接交给 guest 的 `pin_user_pages()`。使用 `/dev/kwumem` 的共享映射，另按 UAPI 大偏移映射四环。第 9 节 P6b 列出限制与释放测试。
 
 #### 验收标准
 
@@ -644,6 +644,18 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 - **XSK-02**　测试程序用特权 `pagemap` 选择页帧，以 `mremap` 排列四个连续页和两个倒序页，再读回核实。这只用于构造测试输入。两页锁页配额下，交替提交倒序页和部分不可访问的区间各 16 次，均返回 `ENOMEM`。同一 FD 随后成功注册两页，超过配额返回 `ENOBUFS`。四环检查 UAPI 偏移、初始值、越界和非法长度，另用九页 RX 环验证 TX 映射失败、关闭 FD 后两份共享映射仍然一致。
 - **XSK-04、05**　单页和四页 UMEM 分别验证 2048、4096 字节 chunk，遍历每个 chunk，覆盖仅 RX、仅 TX 和双向收发。两项的 RX、TX、COMPLETION 环反复回绕。等待 `XDP_STATISTICS` 报告 FILL 空、RX 满，COMPLETION 满时验证 `EAGAIN`，检查非法描述符、唤醒标志、poll 和 sendto 恢复。宿主逐字节校验实际 TX，用户程序独立核对每次完成地址。
 - **XSK-06**　验证网卡 down/up、关闭 FD 后解除映射、子进程被 SIGKILL 后重绑。读取 `/proc/vmstat` 的固定页计数，SMP 先通过 `stat_refresh` 汇总各 CPU 差值。
+
+### P6b　Linux 原生进程的 AF_XDP 验收
+
+原生应用先在 guest 打开 `/dev/kwumem`，使用 `O_RDWR | O_CLOEXEC`。第一次以偏移 0 调用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`，分配一个按页清零的连续区间。一个打开的文件描述对应一块内存，可再映射其中的页对齐子区间。设备节点权限为 0600。默认伙伴分配上限是 4 MiB，碎片化时更小的申请也可能失败。16 MiB 另见 P6c。
+
+注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 18，需要匹配的模块、运行库与内核。
+
+2026-12-28，运行 [原生代理测试](native/tests/native-proxy/ebpf.sh)。[Go 对端](hosts/go/xdp_linux_test.go)在 WSL2 x86-64 的 Native-Only 和 Hybrid 各跑 4 组，OrbStack Linux AArch64 跑 4 组，均包含 UP、双核 SMP、解释器和实际 JIT。每组独立通过 XSK-01 至 XSK-06，设备注入 112 帧，逐字节验证 90 个 TX，覆盖 Generic、DRV、poll、epoll 和 sendto。
+
+- 用两份映射双向读写，注册有偏移的子区间。关闭分配器、解除原始映射后通过第二份映射继续收发，再先解除别名、后关闭 socket。验证越界、匿名内存、只读映射、禁止执行和锁页配额。离散 guest 页在 P6a 直接构造，原生分配器仅返回连续页。
+- 映射关闭通知异步到达，等待长期固定页计数平衡后核对空槽回退。注册检查后固定和释放各 3 页，完整收发、SIGKILL 和重新绑定后各 33 页，`/proc/kw_native_maps` 回到 0。再刻意保留 socket 和五个映射退出，检查模块 `active_maps` 恢复。两套 Linux 另通过普通文件映射、SIGBUS、双 VM 并发、运行时退出和批量解除映射。
+- Windows、macOS 和 iOS 没有 Linux 原生进程代理。对应平台复测模拟 AArch64 用户程序，iOS 真机仅运行解释器。反向重定向用例以协议和标记隔离 veth 背景流量，并验证其他标记仍可正常接收。
 
 ### 构建与测试方法
 
