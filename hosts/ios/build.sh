@@ -50,6 +50,9 @@ native/linux-arm64.sh exec bash -ec '
 mkdir -p native/build/ios/"$variant"
 cd native/build/ios/"$variant"
 cat ../../base.cpio ../../linux-arm64/pressure.cpio >base.cpio
+if [[ ${KW_TUTORIAL:-0} == 1 && ( $variant == up || $variant == smp ) ]]; then
+    cat ../../linux-arm64/tutorial.cpio >>base.cpio
+fi
 image_variant=${variant/app/smp}
 if [[ $variant == dns ]]; then
     cat ../../linux-arm64/dns-apps.cpio >>base.cpio

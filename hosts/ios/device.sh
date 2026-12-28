@@ -35,6 +35,12 @@ case "$1" in
             grep -q '^PASS ebpf' "$log/$v-ebpf.log"
             launch "$v-xdp" DEVICECTL_CHILD_CHECK=xdp
             grep -q '^PASS xdp' "$log/$v-xdp.log"
+            launch "$v-xsk" DEVICECTL_CHILD_CHECK=xsk
+            grep -q '^PASS xsk' "$log/$v-xsk.log"
+            if [[ ${KW_TUTORIAL:-0} == 1 ]]; then
+                launch "$v-tutorial" DEVICECTL_CHILD_CHECK=tutorial
+                grep -q '^PASS tutorial' "$log/$v-tutorial.log"
+            fi
         done ;;
     xdp-control)
         for v in up smp; do

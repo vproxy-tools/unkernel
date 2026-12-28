@@ -5094,6 +5094,13 @@ int main(int argc, char **argv)
 		CHECK(!kwdirect_checks(argc > 2 && !strcmp(argv[2], "jit")), "BPF direct paths");
 		goto done;
 	}
+	if (argc > 1 && (!strcmp(argv[1], "xsk") || !strcmp(argv[1], "xsk-jit"))) {
+		extern int kwxsk_checks(int jit);
+		mkdir("/proc", 0555);
+		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xsk mount proc");
+		CHECK(!kwxsk_checks(!strcmp(argv[1], "xsk-jit")), "AF_XDP");
+		goto done;
+	}
 	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-jit") ||
 			 !strcmp(argv[1], "xdp-nat") || !strcmp(argv[1], "xdp-wt") ||
 			 !strcmp(argv[1], "xdp-control") || !strcmp(argv[1], "xdp-net"))) {
