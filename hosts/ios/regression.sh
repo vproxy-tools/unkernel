@@ -3,6 +3,7 @@
 # Copyright (C) 2026 unkernel contributors
 # Run from macOS with the native dependencies, Xcode, xcodegen, an authorized
 # iPhone and a development profile. TEAM=... UDID=... hosts/ios/regression.sh
+# Set IOS_I5=1 to include the 30-minute endurance and restart tests.
 # Set WINDOWS_RESULTS to the output directory of desktop.sh on Windows.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -51,9 +52,14 @@ for variant in up smp no-report app; do
     mkdir "$IOS_RESULTS/$variant"
     cp "$out/$variant"/{hashes.txt,kernel_image.h,dependencies.txt,xcode.log} "$IOS_RESULTS/$variant/"
 done
-for stage in I1 I2 no-report I3 I4 I5; do
+for stage in I1 I2 no-report I3 I4; do
     run "$stage" "$src/device.sh" "$stage"
 done
+if [[ ${IOS_I5:-0} == 1 ]]; then
+    run I5 "$src/device.sh" I5
+else
+    echo "I5 NOT RUN (set IOS_I5=1 to include endurance)" >>"$IOS_RESULTS/results.txt"
+fi
 run macOS "$src/desktop.sh" host
 run Linux "$src/desktop.sh" docker
 step=Windows

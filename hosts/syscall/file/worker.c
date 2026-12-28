@@ -97,22 +97,32 @@ static void append_ready(struct file_queue *q)
     q->ready_next = NULL;
 }
 
+/* A guest limit check and the subsequent change must see the same size.
+ * Unlimited writers can run together, but never pass a queued limited
+ * writer. Reads and other unrelated operations remain eligible. */
+static bool eligible(struct file_job *job, unsigned *active, bool *blocked)
+{
+    if (!file_changes_size(job))
+        return true;
+    if (*blocked)
+        return false;
+    if (job->flags & UK_FILE_LIMIT) {
+        *blocked = true;
+        if (*active)
+            return false;
+    }
+    ++*active;
+    return true;
+}
+
 /* Dispatch one turn per queue in round-robin order. Tickets do not
  * reference jobs, so cancellation can immediately recycle a slot. */
 static void schedule(struct file_queue *q)
 {
-    unsigned wanted = q->service;
-    bool size_active = q->size_active;
-    for (struct file_job *job = q->queued.head; job; job = job->next) {
-        if (file_changes_size(job)) {
-            if (!size_active) {
-                ++wanted;
-                size_active = true;
-            }
-        } else {
-            ++wanted;
-        }
-    }
+    unsigned wanted = q->service, active = q->size_active;
+    bool blocked = q->size_exclusive;
+    for (struct file_job *job = q->queued.head; job; job = job->next)
+        wanted += eligible(job, &active, &blocked);
     if (!q->joined || q->assigned >= wanted ||
         (q->pressure && q->assigned + q->workers >= FILE_TEST_THREADS))
         return;
@@ -395,10 +405,13 @@ static struct file_job *take_ready(struct file_queue *q)
 {
     struct file_job *job = q->queued.head;
 
-    while (job && q->size_active && file_changes_size(job))
+    unsigned active = q->size_active;
+    bool blocked = q->size_exclusive;
+    while (job && !eligible(job, &active, &blocked))
         job = job->next;
     if (job && file_changes_size(job)) {
-        q->size_active = true;
+        q->size_active = active;
+        q->size_exclusive = blocked;
         job->size_active = true;
     }
     return job ? take(&q->queued, job) : NULL;
@@ -408,7 +421,8 @@ static void release_size(struct file_queue *q, struct file_job *job)
 {
     if (job->size_active) {
         job->size_active = false;
-        q->size_active = false;
+        --q->size_active;
+        q->size_exclusive = false;
         schedule(q);
     }
 }
@@ -1160,6 +1174,7 @@ int file_cancel(struct file_queue *q, uint64_t id)
     struct file_job *job = q->ring ? host_find(&q->requests, id) : NULL;
     if (job && job->queued && job->op != UK_HOST_FILE_OP_CLOSE) {
         take(&q->queued, job);
+        schedule(q);
         release_io(job);
         drop_references(q, job);
         if (release_slot(q, job))

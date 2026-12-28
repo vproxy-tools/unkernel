@@ -181,6 +181,7 @@ def mutate(root):
 
 def interleaved(root):
     vm = WriteVM()
+    vm.pressure()  # Fill a bounded queue on every round, including on large hosts.
     ctx = vm.ctx
     leaf = root / 'append'
     first = vm.create(leaf, flags=WRONLY | APPEND)

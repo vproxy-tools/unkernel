@@ -256,7 +256,7 @@ func TestResolveTarget6Policy(t *testing.T) {
 }
 
 func TestUnixDNSResolverNoRetry(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "ios" {
 		t.Skip("unix single-attempt dialer only")
 	}
 	r := newDNSResolver()

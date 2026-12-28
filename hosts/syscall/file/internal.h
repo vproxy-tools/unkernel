@@ -104,7 +104,8 @@ struct file_queue {
     struct host_context *ctx;
     host_mutex_t lock;
     host_cond_t changed;
-    bool stopping, pending, batch_pending, need_space, size_active;
+    bool stopping, pending, batch_pending, need_space, size_exclusive;
+    unsigned size_active;
     struct file_job *slot_chunks[FILE_MAX_CHUNKS];
     char **buffer_chunks[FILE_MAX_CHUNKS];
     unsigned chunk_count;

@@ -35,8 +35,8 @@ def parse(b, cap):
               0 < p[5] <= p[6] <= limit - p[3] and p[2] + p[5] <= len(b), 'load range')
     check(n[2] == n[3] == ro and n[5] == n[6] == 48 <= r[5], 'note range')
     note = struct.unpack_from('<III12s6I', b, ro)
-    check(note[:7] == (9, 24, 0x4b570001, b'UNKERNEL'.ljust(12, b'\0'), 2, 1, 2)
-          and note[8:] == (TEXT, 0) and not note[7] & ~0x13ff, 'unkernel note/ABI')
+    check(note[:7] == (9, 24, 0x4b570001, b'UNKERNEL'.ljust(12, b'\0'), 6, 1, 2)
+          and note[8:] == (TEXT, 0) and not note[7] & ~0x193ff, 'unkernel note/ABI')
     check(d[2] == d[3] == rw and d[5] == d[6] <= w[5], 'dynamic range')
     dyn = list(struct.iter_unpack('<QQ', b[rw:rw+d[5]]))
     tags = dict(dyn)
@@ -57,7 +57,8 @@ def parse(b, cap):
 
 def negative_tests(b, m):
     for offset, fmt, value in [(18, 'H', 62), (m['ro']+12, 'B', 0),
-                               (m['ro']+24, 'I', 1), (64+40, 'Q', 1 << 32),
+                               (m['ro']+24, 'I', 2), (m['ro']+36, 'I', 1 << 31),
+                               (64+40, 'Q', 1 << 32),
                                (m['rela'], 'Q', TEXT), (24, 'Q', m['rw'])]:
         bad = bytearray(b)
         struct.pack_into('<'+fmt, bad, offset, value)

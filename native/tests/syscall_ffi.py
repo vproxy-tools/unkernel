@@ -38,7 +38,7 @@ def main(path):
     net = check_group(lib, 'socket', 'create accept close bind listen connect getname shutdown '
                       'send recv readable_bytes getopt setopt arm ring', 128)
     files = check_group(lib, 'file', 'open create close read write truncate fsync readdir stat readlink '
-                        'access chmod chown mkdir unlink rename chdir getcwd symlink ring cancel', 184)
+                        'access chmod chown mkdir unlink rename chdir getcwd symlink ring cancel link statfs utimens', 208)
     init_all = lib.uk_host_syscalls_init_all
     init_all.argtypes, init_all.restype = [c.POINTER(Table)], c.c_int32
     assert init_all(None) == -22

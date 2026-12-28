@@ -1381,9 +1381,10 @@ static void wait_submitted(struct file_queue *q, unsigned expected)
     for (;;) {
         host_lock(&q->lock);
         bool ready = q->inflight == expected;
-        for (unsigned i = 0; i < FILE_SLOTS; ++i)
-            if (q->slots[i].submitting || q->slots[i].canceling)
-                ready = false;
+        for (unsigned c = 0; c < q->chunk_count; ++c)
+            for (unsigned i = 0; i < FILE_CHUNK_SLOTS; ++i)
+                if (q->slot_chunks[c][i].submitting || q->slot_chunks[c][i].canceling)
+                    ready = false;
         host_unlock(&q->lock);
         if (ready)
             return;

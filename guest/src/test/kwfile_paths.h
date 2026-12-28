@@ -86,11 +86,14 @@ static int path_guards(int guest, int fd)
 	CHECK(utimensat(AT_FDCWD, "same", NULL, 0) == -1 && errno == EOPNOTSUPP);
 	CHECK(futimens(fd, NULL) == -1 && errno == EOPNOTSUPP);
 	CHECK(link("same", "new") == -1 && errno == EOPNOTSUPP);
-	CHECK(linkat(AT_FDCWD, "same", guest, "new", 0) == -1 && errno == EOPNOTSUPP);
+	CHECK(linkat(AT_FDCWD, "same", guest, "new", 0) == -1 && errno == EXDEV);
 	CHECK(mkfifo("new", 0600) == -1 && errno == EOPNOTSUPP);
 	CHECK(statfs("same", &fs) == -1 && errno == EOPNOTSUPP);
 	CHECK(fstatfs(fd, &fs) == -1 && errno == EOPNOTSUPP);
 	CHECK(setxattr("same", "user.kwfile", "x", 1, 0) == -1 && errno == EOPNOTSUPP);
+	CHECK(getxattr(paths.file, "user.kwfile", NULL, 0) == -1 && errno == EOPNOTSUPP);
+	CHECK(listxattr("same", NULL, 0) == -1 && errno == EOPNOTSUPP);
+	CHECK(removexattr(paths.file, "user.kwfile") == -1 && errno == EOPNOTSUPP);
 	CHECK(fgetxattr(fd, "user.kwfile", NULL, 0) == -1 && errno == EOPNOTSUPP);
 	CHECK(mkdir("new", 0700) == -1 && errno == EOPNOTSUPP);
 	CHECK(rename("same", "new") == -1 && errno == EOPNOTSUPP);

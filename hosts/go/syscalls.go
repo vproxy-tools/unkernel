@@ -48,7 +48,9 @@ func nativeLibraries(specs []string) ([]abi.NativeLib, error) {
 		if remove && value == "" {
 			value = "/"
 		}
-		host, target, mapped := strings.Cut(value, ":")
+		volume := filepath.VolumeName(value)
+		host, target, mapped := strings.Cut(value[len(volume):], ":")
+		host = volume + host
 		if host == "" || strings.IndexByte(spec, 0) >= 0 {
 			return nil, fmt.Errorf("unkernel: invalid native-lib %q", spec)
 		}
@@ -60,7 +62,7 @@ func nativeLibraries(specs []string) ([]abi.NativeLib, error) {
 			host = abs
 		}
 		if !mapped {
-			target = host
+			target = filepath.ToSlash(strings.TrimPrefix(host, filepath.VolumeName(host)))
 		}
 		// ld.so expands tokens and splits search paths on ':' and ';'.
 		target, err := normalizeSyscallMountPath(target)

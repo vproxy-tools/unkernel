@@ -5,6 +5,7 @@ import ctypes as c
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
+import sys
 import threading
 
 from file import (BEFORE_DELIVERY, BEFORE_IO, BUSY, CANCEL, CAPACITY, EXPORT_HANDLES,
@@ -177,7 +178,10 @@ def lookup(root, leaf):
         vm.open(link, error=-40)
         fifo = root / 'fifo'
         os.mkfifo(fifo)
-        vm.open(fifo, error=-95)
+        if sys.platform == 'linux':
+            vm.close_file(vm.open(fifo))
+        else:
+            vm.open(fifo, error=-95)
     assert Path.cwd() == old and leaf.read_bytes() == b'unchanged'
     vm.finish()  # Deliberately leave the first directory open.
     wait_contexts()

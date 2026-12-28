@@ -323,10 +323,19 @@ def posix(root):
     assert leaf.samefile(link)
     fifo = root / 'fifo'
     os.mkfifo(fifo)
-    vm.unlink(fifo, error=-95)
-    vm.rename(fifo, moved, error=-95)
-    vm.rename(leaf, fifo, error=-95)
-    assert fifo.is_fifo() and leaf.samefile(link)
+    if sys.platform == 'linux':
+        vm.rename(fifo, moved)
+        assert moved.is_fifo() and not fifo.exists()
+        vm.unlink(moved)
+        assert not moved.exists()
+        os.mkfifo(fifo)
+        vm.rename(link, fifo)
+        assert fifo.samefile(leaf) and not link.exists()
+    else:
+        vm.unlink(fifo, error=-95)
+        vm.rename(fifo, moved, error=-95)
+        vm.rename(leaf, fifo, error=-95)
+        assert fifo.is_fifo() and leaf.samefile(link)
     with second_volume(root) as other:
         assert root.stat().st_dev != other.stat().st_dev
         dest = other / 'cross'

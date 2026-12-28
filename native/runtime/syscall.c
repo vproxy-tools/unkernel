@@ -855,8 +855,8 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
     const struct uk_host_file_target empty = {0};
     char path[2][UK_FILE_MAX_PATH + 1];
     struct uk_file_utimens utimes_snap;
-#ifdef __linux__
     if (wire.action == UK_FILE_IPC) {
+#ifdef __linux__
         if (!uk_host_native_provider(&s->table))
             return -95;
         if (wire.op < UK_IPC_SOCKET || wire.op > UK_IPC_WRITER ||
@@ -881,8 +881,11 @@ static int64_t vm_handle_host_file(uk_vm_t *vm, struct uk_yield_req *yield)
         call.args.file.uid = wire.uid;
         call.args.file.gid = wire.gid;
         return invoke(s, uk_host_file_ipc, &call, p, outer);
-    }
+#else
+        /* Let AF_UNIX keep the guest socket when host IPC is unavailable. */
+        return -95;
 #endif
+    }
     if (wire.action == UK_FILE_SUBMIT) {
         int io = wire.op == UK_HOST_FILE_OP_READ || wire.op == UK_HOST_FILE_OP_WRITE ||
                  wire.op == UK_HOST_FILE_OP_READDIR;

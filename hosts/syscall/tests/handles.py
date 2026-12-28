@@ -47,15 +47,15 @@ class Request(c.Structure):
         ('size', u32), ('group', u32), ('op', u32),
         ('token', u64), ('id', u64), ('input', ptr), ('output', ptr), ('length', u64),
         ('addr', Address), ('type', u32), ('protocol', u32), ('flags', u32),
-        ('option', u32), ('value', c.c_int64), ('other_args', c.c_byte * 56),
+        ('option', u32), ('value', c.c_int64), ('other_args', c.c_byte * 72),
         ('result_address', Address), ('result_token', u64), ('seq', u64),
         ('mask', u32), ('copied', u32), ('packet_len', u32),
         ('result_value', c.c_int64),
     ]
 
 
-assert c.sizeof(Request) == 224 and Request.result_token.offset == 184
-assert (Request.copied.offset, Request.packet_len.offset, Request.result_value.offset) == (204, 208, 216)
+assert c.sizeof(Request) == 240 and Request.result_token.offset == 200
+assert (Request.copied.offset, Request.packet_len.offset, Request.result_value.offset) == (220, 224, 232)
 lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
 table = Table()
 assert lib.uk_host_syscalls_init(c.byref(table), c.sizeof(table)) == 0

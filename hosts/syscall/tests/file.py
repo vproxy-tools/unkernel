@@ -47,14 +47,14 @@ class FileRequest(c.Structure):
         ('size', u32), ('group', u32), ('op', u32),
         ('token', u64), ('id', u64), ('input', ptr), ('output', ptr), ('length', u64),
         ('target', Target * 2), ('offset', u64), ('flags', u32), ('mode', u32),
-        ('uid', u32), ('gid', u32), ('handle', ptr), ('release', Release), ('reserved', u64 * 6),
+        ('uid', u32), ('gid', u32), ('limit', u64), ('input_len', u64), ('handle', ptr), ('release', Release), ('reserved', u64 * 6),
     ]
 
 
 assert c.sizeof(Target) == 40 and Target.token.offset == 8 and COMPLETION.size == 40
-assert c.sizeof(FileRequest) == 224 and FileRequest.handle.offset == 160
+assert c.sizeof(FileRequest) == 240 and FileRequest.handle.offset == 176
 ops = check_group(lib, 'file', 'open create close read write truncate fsync readdir stat '
-                  'readlink access chmod chown mkdir unlink rename chdir getcwd symlink ring cancel', 184)
+                  'readlink access chmod chown mkdir unlink rename chdir getcwd symlink ring cancel link statfs utimens', 208)
 invoke = c.CFUNCTYPE(c.c_int64, ptr, c.POINTER(FileRequest))
 submit, file_ring, cancel = map(invoke, (ops.getcwd, ops.ring, ops.cancel))
 inspect = lib.uk_host_file_inspect

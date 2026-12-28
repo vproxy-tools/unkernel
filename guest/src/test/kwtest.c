@@ -3601,7 +3601,9 @@ static int park_child(int kind, int rfd, volatile int *shared, volatile int *ein
 
 		r = nanosleep(&ts, NULL);
 		t = mono() - t;
-		return !(r == 0 && t >= 0.6);
+		/* The 20 cycles can outlast the sleep on a busy host. Keep
+		 * this task in the park count until the parent is done. */
+		return !(r == 0 && t >= 0.6 && read(rfd, &c, 1) == 1 && c == 's');
 	}
 	case PK_FUTEX:
 		while (!*shared) {
@@ -3644,7 +3646,7 @@ static void park_checks(void)
 	unsigned long long us_sum = 0, us_max = 0;
 	volatile int *shared;
 	pid_t pid[PK_N];
-	char wake[PK_N] = { 'r', 'p', 0, 0, 'e', 0 };
+	char wake[PK_N] = { 'r', 'p', 's', 0, 'e', 0 };
 
 	if (park_read(&first)) {
 		CHECK(0, "park: no /proc/kwpark");
@@ -4110,18 +4112,18 @@ static struct {
  * Two per CPU, up to NR_CPUS's limit (32).
  */
 #define MV_SPREAD_MAX 32
+#define MV_SAMPLES 3
 struct mv_spread {
 	pthread_t th;
 	unsigned long seen;
-	int last, moves, bad, rounds;
+	int cpu[MV_SAMPLES], moves, bad, rounds;
 };
 
 static void *mv_spread_fn(void *arg)
 {
 	struct mv_spread *s = arg;
-	int prev = 0;	/* they start on CPU 0 */
+	int prev = 0, sample = 0;	/* they start on CPU 0 */
 
-	s->last = -1;
 	while (!mv.go)
 		;
 	if (mv_setaff(0, mv.all))
@@ -4135,9 +4137,10 @@ static void *mv_spread_fn(void *arg)
 			s->seen |= 1UL << c;
 		if (c != prev)
 			s->moves++;
-		/* Where it is at the midpoint, while all of them still run. */
-		if (s->last < 0 && mv_now_ms() >= mv.midpoint)
-			s->last = c;
+		/* A migration can straddle the sampling instant. Check for a
+		 * full spread at one of three points while all threads run. */
+		if (sample < MV_SAMPLES && mv_now_ms() >= mv.midpoint + 200 * sample)
+			s->cpu[sample++] = c + 1;
 		prev = c;
 		s->rounds++;
 	}
@@ -4150,7 +4153,7 @@ static void mv_spread_check(void)
 	unsigned long seen = 0, last = 0;
 	struct mv_spread s[MV_SPREAD_MAX];
 	char per[4 * MV_SPREAD_MAX] = "", *q = per;
-	int count[MV_SPREAD_MAX] = { 0 };
+	int count[MV_SPREAD_MAX], sample, ms = 0;
 
 	memset(s, 0, sizeof(s));
 	mv.go = 0;
@@ -4166,19 +4169,30 @@ static void mv_spread_check(void)
 	for (i = 0; i < n; i++) {
 		pthread_join(s[i].th, NULL);
 		seen |= s[i].seen;
-		if (s[i].last >= 0 && s[i].last < MV_SPREAD_MAX) {
-			last |= 1UL << s[i].last;
-			count[s[i].last]++;
-		}
 		bad += s[i].bad;
 		moves += s[i].moves;
 		rounds += s[i].rounds;
 	}
+	for (sample = 0; sample < MV_SAMPLES; sample++) {
+		ms = 1200 + 200 * sample;
+		memset(count, 0, sizeof(count));
+		last = 0;
+		for (i = 0; i < n; i++) {
+			int c = s[i].cpu[sample] - 1;
+
+			if (c >= 0 && c < MV_SPREAD_MAX) {
+				last |= 1UL << c;
+				count[c]++;
+			}
+		}
+		if (last == mv.all)
+			break;
+	}
 	for (i = 0; i < mv.online && i < MV_SPREAD_MAX; i++)
 		q += snprintf(q, per + sizeof(per) - q, "%s%d", i ? "/" : "", count[i]);
 	CHECK(made == n && !bad && seen == mv.all && last == mv.all && moves > 0,
-	      "move: spread: %d threads started on CPU 0 ran on CPUs %#lx, %s per CPU after 1.2 s, %d CPU changes in %d fphot rounds (%d bad)",
-	      made, seen, per, moves, rounds, bad);
+	      "move: spread: %d threads started on CPU 0 ran on CPUs %#lx, %s per CPU at %d ms, %d CPU changes in %d fphot rounds (%d bad)",
+	      made, seen, per, ms, moves, rounds, bad);
 }
 
 /*

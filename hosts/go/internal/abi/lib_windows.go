@@ -548,7 +548,7 @@ type socketTable struct {
 type fileTable struct {
 	size, count uint32
 	exports     *fileExport
-	ops         [21]uintptr
+	ops         [24]uintptr
 }
 type syscallTable struct {
 	size                 uint32

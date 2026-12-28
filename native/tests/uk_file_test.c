@@ -211,7 +211,7 @@ static void forward_replies(void)
             directory_batch(fixture.dir_data, (size_t)record->reply.result);
         } else if (take_read(c.request_id)) {
             CHECK(!c.data_len && !c.token && !c.flags && !c.end_offset && c.result <= UK_FILE_MAX_IO);
-        } else if (c.data_len && (read_mode() || dir_mode() || write_mode() || attrs_mode() || move_mode())) {
+        } else if (c.data_len && (!c.result || read_mode() || dir_mode() || write_mode() || attrs_mode() || move_mode())) {
             CHECK(!c.token);
             if (!c.result) {
                 struct uk_file_stat st;
@@ -626,10 +626,11 @@ void check_file(const char *image, const char *initrd, unsigned cpus, const char
         fixture_create();
         file.open = is_mode("no-open") ? NULL : trace_path;
         file.chdir = is_mode("no-chdir") ? NULL : trace_path;
-        file.access = file.close = trace_path;
+        file.stat = file.access = file.close = trace_path;
         file.create = file.write = file.truncate = file.fsync = NULL;
         file.chmod = file.chown = NULL;
         file.mkdir = file.unlink = file.rename = file.symlink = NULL;
+        file.link = file.statfs = file.utimens = NULL;
         if (move_mode()) {
             file.create = file.read = file.write = file.stat = file.chmod = trace_path;
             file.readlink = trace_path;

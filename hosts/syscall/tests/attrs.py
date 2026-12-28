@@ -140,9 +140,15 @@ def links(root):
     vm.chown(KEEP, link.lstat().st_gid, path=link, flags=NOFOLLOW)
     vm.chown(KEEP, KEEP, path=link, error=-40)
     before = fifo.stat()
-    vm.chmod(0o777, path=fifo, error=-95)
-    vm.chown(KEEP, KEEP, path=fifo, error=-95)
-    assert before == fifo.stat()
+    if sys.platform == 'linux':
+        vm.chmod(0o777, path=fifo)
+        vm.chown(KEEP, KEEP, path=fifo)
+        assert fifo.is_fifo() and stat.S_IMODE(fifo.stat().st_mode) == 0o777
+        assert os.path.samestat(before, fifo.stat())
+    else:
+        vm.chmod(0o777, path=fifo, error=-95)
+        vm.chown(KEEP, KEEP, path=fifo, error=-95)
+        assert before == fifo.stat()
     vm.finish()
     wait_contexts()
 
