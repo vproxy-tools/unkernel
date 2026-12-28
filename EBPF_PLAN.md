@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　Native 已接入 P0 的 eBPF 解释器和 guest 测试。JIT 仍处于试编译阶段。Ring Buffer、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 解释器和 P0a 内核向模拟用户程序输出 Ring Buffer 事件已通过第 9 节的平台验证。JIT 仍处于试编译阶段。原生进程代理、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -180,11 +180,11 @@ JIT 性能、原生进程能否加载程序、数据包是否经过挂载点需�
 
 ### 6.1 内核向用户态输出事件
 
-建议在解释器基线通过后优先验证 `BPF_MAP_TYPE_RINGBUF`。XDP、TC 和 socket 程序可上报丢包原因、策略命中或连接事件。用户态通过 libbpf 的 `ring_buffer__new()` 和 `ring_buffer__poll()` 批量读取。常规统计使用普通 Map，需要收发完整帧时使用 AF_XDP。事件通道无需 JIT 或 `PERF_EVENTS`，也不会补齐缺失的跟踪挂载点。
+`BPF_MAP_TYPE_RINGBUF` 可用于上报丢包原因、策略命中或连接事件。用户态通过 libbpf 的 `ring_buffer__new()` 和 `ring_buffer__poll()` 批量读取。常规统计使用普通 Map，需要收发完整帧时使用 AF_XDP。事件通道无需 JIT 或 `PERF_EVENTS`，也不会补齐缺失的跟踪挂载点。
 
 [上游 Ring Buffer](https://docs.kernel.org/bpf/ringbuf.html) 将同一批数据页连续映射两次，使跨过环尾的记录能按连续内存访问。`mm/vmalloc-flat.c` 的 `vmap()` 只接受物理页号逐页递增的序列。即使先分配连续页，第二遍映射仍会跳回第一页。模拟用户程序使用独立的 guest 页表，可以在用户地址空间保留双重映射，内核写入端另行处理跨尾记录。
 
-#### 建议实现
+#### Native 实现
 
 1. **分配与释放**　在 Native flat 路径为容量为 `N` 的环分配页对齐、清零的连续区域，依次放置元数据、`N` 字节真实数据和 `N` 字节内核临时区。临时区按最大合规记录预留，保证 `reserve` 返回连续指针。检查长度溢出，按实际分配量计费并匹配释放。连续内存不足时创建 Map 返回 `-ENOMEM`。先验证 64 KiB 和 256 KiB 环，记录分配器取整后的实际开销。
 2. **写入与发布**　保留上游 `reserve`、`pending_pos` 和 8 字节对齐的记录头。仅在 `bpf_ringbuf_commit()` 提交跨尾记录时，将越界的有效载荷从临时区复制到真实环开头，再用原有 `xchg` 清除 `BUSY`。未跨尾和 `discard` 均无额外复制。保持按预留顺序消费和原有唤醒逻辑。环满时立即返回失败，由 BPF 程序计数，保持原转发判决。
@@ -519,6 +519,23 @@ P7a–P7d 根据依赖提前实施，编号用于跟踪验收，均无需等待 
 三端 AArch64 输入 ELF 的 SHA-256 一致。UP 为 `c01961a2682eea8f333493eb6d2f2deab95346f9f954f2b8939b94269f9b4913`，SMP 为 `b1aff7753754ff715a7fbab200440e45388541afa98ffe40d59808bc7d3f384a`。此时未编入 JIT，运行时禁用策略仍须在 P3 验证。
 
 另在 WSL2 加载匹配宿主的 `unkernel.ko` 后运行 `native/tests/native-proxy/native-only-p3.sh`。x86-64 Native-Only UP 和双核 SMP 完成启动，模式选择、系统调用 ABI、多线程 exec 和 exit_group 回归均通过。六份 Native ELF 均通过最终配置和未解析符号检查。
+
+### P0a　正向 Ring Buffer 验收
+
+使用含 Native flat Ring Buffer 实现的 `KSRC`，构建机需有 libelf 和 zlib 开发头。Native 测试镜像从该树的 `tools/lib/bpf` 编译未修改的 `ringbuf.c`、`bpf.c`、`libbpf.c` 和 `libbpf_utils.c`，只链接测试需要的部分。桌面端运行 `node native/build.mjs test-ebpf`，OrbStack 运行 `native/linux-arm64.sh test-ebpf`，iOS 运行 `hosts/ios/device.sh ebpf`。三者均以 `kwtest -- ebpf-ring` 执行 P0 和 [kwring.c](guest/src/test/kwring.c)。`test-c` 中的 `kwtest -- ebpf` 保留为独立 P0 基线。
+
+**实测（2026-12-28）**　沿用 P0 的五个宿主、编译器和 UP/SMP 配置，每组一次。10 组均通过 RB-01 至 RB-04 的解释器和 socket 用例以及 P0 回归。另在 WSL2 复测 Native-Only UP/SMP 启动和 ABI。AArch64 三端共用的 ELF SHA-256 为 UP `69889be8c3f1c4ccf985bf4eccbd1afc35debeb4fe11e02acbc13b203b844fbe`、SMP `53ad0f90a808d1e555723dd4487aff1e0a644d1d4724179d70a38503a2553ae9`。
+
+- 每个容量验证 32 条 output 和 1 条 dynptr 事件。4 KiB 环验证回卷、非对齐数据、丢弃、接近满环和两次预留后逆序提交，消费顺序与预留顺序一致。逆序提交由同一次程序调用确定性触发。
+- 满环测试发送 259 个数据报，均收到。成功上报 255 条，Map 计数 4 次失败，消费后重新写入成功。验证默认、禁止和强制唤醒以及主动消费。
+- 覆盖越界映射、写权限提升、子进程写只读页收到预期的 `SIGSEGV`、超出分配阶数、关闭 FD 后读事件。16 次带通知的装卸中，持有最后一个映射时 Map ID 仍有效，解除后查询均返回 `ENOENT`。
+
+按 4 KiB 页计算，`alloc_pages_exact()` 需先分配整块并立即释放多余页。下表的计费值来自 guest 的 `/proc/self/fdinfo`，包含 Map 对象。
+
+| 环容量 | 初始连续块 | 保留页数 | UP 计费字节 | SMP 计费字节 |
+| --- | --- | --- | --- | --- |
+| 64 KiB | 256 KiB | 35 | 143616 | 143640 |
+| 256 KiB | 1 MiB | 131 | 536832 | 536856 |
 
 ### 构建与测试方法
 

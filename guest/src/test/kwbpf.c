@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
-/* Native kwtest, as PID 1 in a fresh guest. No compiler or libbpf in the guest. */
+/* Native kwtest runs as PID 1 in a fresh guest and loads raw instructions. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,34 +13,32 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-
-#define CHECK(x) do { if (!(x)) { \
-	printf("FAIL ebpf line %d: %s (errno %d)\n", __LINE__, #x, errno); \
-	return -1; \
-} } while (0)
-#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
-#define INSN(op, dst, src, off, imm) { (op), (dst), (src), (off), (imm) }
-#define EXIT_INSN INSN(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#include "kwbpf.h"
 
 static char log_buf[16384];
 
-static int bpf(enum bpf_cmd cmd, union bpf_attr *attr)
+int bpf(enum bpf_cmd cmd, union bpf_attr *attr)
 {
 	return syscall(SYS_bpf, cmd, attr, sizeof(*attr));
 }
 
-static int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count)
+int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count)
 {
 	union bpf_attr attr = {
 		.prog_type = type, .insns = (uintptr_t)insns, .insn_cnt = count,
-		.license = (uintptr_t)"GPL", .log_level = 1,
-		.log_buf = (uintptr_t)log_buf, .log_size = sizeof(log_buf),
+		.license = (uintptr_t)"GPL",
 	};
 
-	log_buf[0] = 0;
 	int fd = bpf(BPF_PROG_LOAD, &attr);
 	if (fd < 0) {
 		int err = errno;
+		log_buf[0] = 0;
+		attr.log_level = 1;
+		attr.log_buf = (uintptr_t)log_buf;
+		attr.log_size = sizeof(log_buf);
+		int retry = bpf(BPF_PROG_LOAD, &attr);
+		if (retry >= 0)
+			close(retry);
 		printf("ebpf verifier errno=%d %s\n", err, log_buf);
 		errno = err;
 	}

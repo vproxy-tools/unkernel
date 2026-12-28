@@ -279,7 +279,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
     if (ebpf)
-        cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf";
+        cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf-ring";
     if (probe) {
         if (!strcmp(probe, "smp4") || !strcmp(probe, "order4")) {
             REQUIRE(UK_IMAGE_FLAGS & UK_IMG_FLAG_SMP);
@@ -341,7 +341,8 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
             REQUIRE(cfg.nr_cpus == 1 || strstr(c.log, cfg.nr_cpus == 4 ? "Brought up 1 node, 4 CPUs" :
                                                                          "Brought up 1 node, 2 CPUs"));
             REQUIRE(!pressure || strstr(c.log, "MEMORY_OK"));
-            REQUIRE(!ebpf || (strstr(c.log, "ok   ebpf interpreter") && strstr(c.log, "ok   seccomp:")));
+            REQUIRE(!ebpf || (strstr(c.log, "ok   ebpf interpreter") &&
+                              strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
             REQUIRE(pressure || probe || (smp || ebpf ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&

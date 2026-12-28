@@ -435,7 +435,7 @@ build_native() {
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
 	if [[ "$variant" == up && -n "$emulator" ]]; then
-		KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
+		KSRC="$ksrc" KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
 			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"
 	fi

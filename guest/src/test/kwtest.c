@@ -5074,12 +5074,15 @@ int main(int argc, char **argv)
 	if (getpid() == 1)
 		mkdir("/tmp", 01777);
 #ifdef KW_NATIVE_TESTS
-	if (argc > 1 && !strcmp(argv[1], "ebpf")) {
+	if (argc > 1 && (!strcmp(argv[1], "ebpf") || !strcmp(argv[1], "ebpf-ring"))) {
 		extern int kwbpf_checks(void);
+		extern int kwring_checks(void);
 
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "ebpf mount proc");
 		CHECK(!kwbpf_checks(), "ebpf interpreter");
+		if (!strcmp(argv[1], "ebpf-ring"))
+			CHECK(!kwring_checks(), "ebpf ring buffer");
 		seccomp_checks();
 		goto done;
 	}
