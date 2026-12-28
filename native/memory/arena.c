@@ -269,11 +269,12 @@ static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_
     return a;
 }
 
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, int want_code,
+uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, uint32_t flags,
                            char *err, uint64_t err_cap)
 {
-    if (want_code) {
-        uk_arena_t *a = arena_try_alloc(size, min_align, force_high, UK_BPF_POOL_BYTES, NULL, 0);
+    if (flags & UK_CFG_FLAG_BPF_JIT) {
+        size_t prefix = (flags & UK_CFG_FLAG_BPF_FAR_TEST) ? UK_BPF_FAR_PREFIX : UK_BPF_POOL_BYTES;
+        uk_arena_t *a = arena_try_alloc(size, min_align, force_high, prefix, NULL, 0);
         if (a)
             return a;
     }

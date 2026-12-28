@@ -15,7 +15,7 @@
 
 JIT 跟随内核的机器码目标。x86-64 Hybrid 即使运行 AArch64 用户程序，也应选择 x86-64 JIT。避免用 guest ELF、`uname` 或 `CONFIG_KW_X64_ABI` 推断 JIT 目标。
 
-Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`，保留 seccomp。P2 的 x86-64 后端选择 `HAVE_EBPF_JIT`，默认编译 JIT，运行时默认关闭。AArch64 后端随 P3 接入。Wasm 继续使用原始配置，SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。
+Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`，保留 seccomp。x86-64 与 AArch64 均选择 `HAVE_EBPF_JIT`，默认编译 JIT，运行时默认关闭。桌面宿主须提供代码池，guest 再开启 sysctl。iOS 仅使用解释器。Wasm 继续使用原始配置，SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。
 
 ### 首版交付后的能力边界
 
@@ -566,6 +566,16 @@ x86-64 构建 Hybrid 和 Native-Only 两套 UP/SMP ELF 后运行 `node native/bu
 
 另在 WSL2 和 Windows 的 Hybrid UP、SMP 各独立启动 5 次。20 次均通过，每次更新程序数组 128 次、删除 32 次。双核并发窗口内 WSL2 每次收到 5,037–9,649 个包，Windows 收到 2,970–3,776 个包。该数据用于确认并发执行，窗口长度随调度变化。
 
+### P3　AArch64 JIT 验收
+
+独立内核树的 `arch/wasm/kernel/bpf_jit_arm64.c`、`bpf_insn_arm64.c` 和 `bpf_timed_arm64.S` 编译上游 arm64 后端、指令编码器和计时循环汇编。专用头文件只对这两个 C 编译单元生效。远调用和 `BPF_PSEUDO_FUNC` 用固定四条指令构造完整 64 位地址。原子操作使用 LL/SC，屏障使用 DSB 和 ISB，获取 CPU 和当前任务的 helper 通过普通调用执行。关闭私有栈、直接 per-CPU 寻址、固件调用、异常恢复和在线修补。发布前逐条检查生成代码，拒绝 MRS、寄存器与立即数形式的 MSR、SMC 和 HVC。
+
+[宿主测试](native/tests/uk_m1_test.c) 的 `ebpf-jit` 使用常规布局，`ebpf-far` 通过 `UK_CFG_FLAG_BPF_FAR_TEST` 在代码池与 RAM 之间额外预留 128 MiB 不可访问的地址空间。代码池仍为 16 MiB。内核自测核对实际调用距离，检查 BL 或 BLR 及一对独占访存指令，将函数指针传给 helper 回调，再在每个 CPU 上各运行 256 次。guest 复用 P2 的动态切换、子程序、尾调用替换、Map、cgroup 和 ring buffer 测试。
+
+**实测（2026-12-28）**　Linux 7.3.4、Clang 21、Zig 0.16。OrbStack Linux 和 macOS arm64 的 UP、双核 SMP 都通过宿主禁用、sysctl 关闭、近调用和远调用四组测试。近、远调用的子程序 JIT 长度分别为 96 和 112 字节，实际目标距离分别为 25,890,684–26,907,524 和 160,108,412–161,125,228 字节。每次 UP 原子计数为 256，SMP 为 512。两类调用的每次 ring buffer 挂载均确认使用 JIT。
+
+iPhone 真机 UP、SMP 使用相同输入 ELF 签名。主动请求代码池仍被拒绝，写入 `bpf_jit_enable=1` 返回 `EPERM`，读回为 0。每次查询的 39 个程序均为解释执行。两个 AArch64 输入 ELF 的 SHA-256 分别为 UP `2560a1cdb95ae2d192ff1471fea09b907723eb63745acd23594670c469626eba`、SMP `0b2ba335a1514188a1ae073761326630af8f76648c06cf95f6f07d1cf5982628`。WSL2 和 Windows 完成 P2 的 Hybrid 与 Native-Only 回归，WSL2 另通过原生 ABI、exec 和 exit_group 检查。六份 ELF 均链接目标架构的 JIT 强符号。
+
 ### 构建与测试方法
 
 在 Linux 开发环境从本仓库根目录运行。下面使用已有构建入口，需先在独立内核克隆和构建脚本中完成对应阶段配置。按目标架构分别运行并保存产物，`KW_BUILD` 隔离中间文件，`native/build/` 中的同名最终文件仍会被后续构建覆盖。
@@ -586,12 +596,12 @@ kernel/build.sh native-smp
 )
 ```
 
-- [ ] 检查生成的 `.config`、构建日志、未解析符号和最终后端符号。确认 `bpf_int_jit_compile` 来自选定架构，未意外链接通用弱实现。
+- [x] 检查生成的 `.config`、构建日志、未解析符号和最终后端符号。确认 `bpf_int_jit_compile` 来自选定架构，未意外链接通用弱实现。
 - [ ] 在 guest 中分别关闭、开启 `net.core.bpf_jit_enable` 后重新加载同一程序。使用有权限的 `BPF_OBJ_GET_INFO_BY_FD` 检查 `jited_prog_len`，结合实际执行结果和 Map 副作用确认运行路径。不能只看 sysctl 或加载成功。
 - [ ] 对照第 8.6 节逐项核对 M01–M08、N01–N10、D01–D07、J01–J03 和 UR01–UR03。保留测试输入、预期与实际输出、错误码、验证器日志和释放前后资源计数。
 - [ ] 对相同输入比较解释器与 JIT 的返回值、Map 内容和数据包结果。覆盖算术边界、分支、非对齐访问、helper、子程序、尾调用、原子操作和 Classic BPF 转换。单列仅支持 JIT 的程序及预期错误。
 - [ ] 在 UP 和多 vCPU 下重复加载、替换、关闭 FD 和销毁 VM，检查泄漏、悬空入口、内存权限及代码复用。对不支持的程序验证回退或明确拒绝。
-- [ ] 先在 Linux x86-64 和 Linux AArch64 验证。Windows x86-64、macOS AArch64 单独验证平台内存策略、调用约定和缓存管理。未通过的平台保留解释器。
+- [x] 先在 Linux x86-64 和 Linux AArch64 验证。Windows x86-64、macOS AArch64 单独验证平台内存策略、调用约定和缓存管理。未通过的平台保留解释器。
 - [ ] 对同一 AArch64 ELF 记录输入哈希，分别验证 Linux 和 iOS 签名包。Linux 加载 A 后关闭 sysctl，再加载 B，确认 A 保持 JIT、B 使用解释器。iOS 真机冷启动后验证非零 sysctl 写入失败、普通 Map 与过滤器可用、`jited_prog_len=0`、动态代码分配和发布次数均为零。UP/SMP 分别验证。
 - [ ] 记录机器、宿主系统、编译器、日期、内核配置、程序集和样本量。按 [Native 构建说明](native/README.md) 运行对应回归，保留未开启通用 eBPF 的默认构建作对照。
 

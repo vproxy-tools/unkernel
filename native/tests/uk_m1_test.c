@@ -125,14 +125,15 @@ int main(int argc, char **argv)
     if ((argc != 4 && !smp) || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
                                strcmp(argv[3], "ebpf") && strcmp(argv[3], "ebpf-ring") && strcmp(argv[3], "ebpf-pool") &&
                                strcmp(argv[3], "ebpf-core") && strcmp(argv[3], "ebpf-jit") &&
-                               strcmp(argv[3], "interactive"))) {
+                               strcmp(argv[3], "ebpf-far") && strcmp(argv[3], "interactive"))) {
         fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
-                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|interactive [--smp]\n");
+                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|ebpf-far|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
     int core = !strcmp(argv[3], "ebpf-core");
-    int jit = !strcmp(argv[3], "ebpf-jit");
+    int far_test = !strcmp(argv[3], "ebpf-far");
+    int jit = far_test || !strcmp(argv[3], "ebpf-jit");
     int pool = core || jit || !strcmp(argv[3], "ebpf-pool");
     int ring = pool || !strcmp(argv[3], "ebpf-ring");
     int ebpf = ring || !strcmp(argv[3], "ebpf");
@@ -157,13 +158,14 @@ int main(int argc, char **argv)
     if (core) {
         cfg.flags |= UK_CFG_FLAG_NATIVE_ONLY;
         cfg.cmdline = "console=hvc0 kw.bpf_jit_test=1";
+    } else if (far_test) {
+        cfg.flags |= UK_CFG_FLAG_BPF_FAR_TEST;
+        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 kw.bpf_jit_test=2 rdinit=/usr/bin/kwtest -- ebpf-jit";
     } else if (jit) {
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 kw.bpf_jit_test=1 rdinit=/usr/bin/kwtest -- ebpf-jit";
     }
-#if defined(__x86_64__) || defined(_M_X64)
     if (ring && !pool)
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
-#endif
     cfg.ops = &ops;
     char error[512];
     uk_vm_t *vm = uk_create(&cfg, error, sizeof(error));
@@ -184,9 +186,15 @@ int main(int argc, char **argv)
                  uk_irq_word_offset(vm) >= console.rw && uk_linux_banner(vm) &&
                  strstr(console.log, "canary OK") &&
                  (!smp || strstr(console.log, "Brought up 1 node, 2 CPUs"));
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (jit)
+                ok = ok && strstr(console.log, far_test ? "BPF arm64 JIT BLR/pointer/LLSC OK" :
+                                                         "BPF arm64 JIT BL/pointer/LLSC OK");
+#else
             if (core || jit)
                 ok = ok && strstr(console.log, smp ? "BPF x86 JIT rel32/alignment/args/timed OK cpus=2" :
                                                       "BPF x86 JIT rel32/alignment/args/timed OK cpus=1");
+#endif
             if (jit)
                 ok = ok && strstr(console.log, smp ? "ebpf indirect tail calls cpus=2" : "ebpf indirect tail calls cpus=1");
             if (core)

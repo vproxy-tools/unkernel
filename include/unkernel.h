@@ -89,6 +89,7 @@ typedef struct uk_config {
 #define UK_CFG_FLAG_NATIVE_ONLY       (1U << 3) /* Native-Only mode: forbid kwemu userspace */
 #define UK_CFG_FLAG_NATIVE_STAGE      (1U << 4) /* Allow native staging from guest files */
 #define UK_CFG_FLAG_BPF_JIT           (1U << 5) /* Permit a per-VM code pool on desktop hosts */
+#define UK_CFG_FLAG_BPF_FAR_TEST      (1U << 6) /* Test only: place the pool beyond arm64 BL range */
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,

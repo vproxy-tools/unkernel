@@ -26,7 +26,8 @@ struct uk_bpf_pool {
 
 struct uk_bpf_pool *uk_bpf_pool_create(const uk_arena_t *arena, uint64_t page)
 {
-    if (arena->code_prefix != UK_BPF_POOL_BYTES || page < 4096 || page > 65536 || (page & (page - 1)))
+    if ((arena->code_prefix != UK_BPF_POOL_BYTES && arena->code_prefix != UK_BPF_FAR_PREFIX) ||
+        page < 4096 || page > 65536 || (page & (page - 1)))
         return NULL;
     struct uk_bpf_pool *pool = calloc(1, sizeof(*pool));
     if (!pool)
