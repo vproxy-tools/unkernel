@@ -109,8 +109,10 @@ static int mapping_mmap(struct file *file, struct vm_area_struct *vma)
 		if (!(vma->vm_flags & VM_MAYSHARE) || (vma->vm_flags & VM_EXEC) ||
 		    off >= limit || vma_pages(vma) > limit - off)
 			return -EINVAL;
-		if (!map->linear && (vma->vm_flags & VM_WRITE) && (off || vma_pages(vma) != 1))
-			return -EPERM;
+		if (!map->linear && (vma->vm_flags & VM_WRITE)) {
+			if (map->user_producer ? !off : (off || vma_pages(vma) != 1))
+				return -EPERM;
+		}
 		if (!(vma->vm_flags & VM_WRITE))
 			vm_flags_clear(vma, VM_MAYWRITE);
 		vm_flags_clear(vma, VM_MAYEXEC);
@@ -237,7 +239,9 @@ static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __use
 
 	if (copy_from_user(&sm, arg, sizeof(sm)))
 		return -EFAULT;
-	kind = sm.flags & ~(UKN_MMAP_F_SHARED_WRITE | UKN_MMAP_F_NOEXEC);
+	kind = sm.flags & ~(UKN_MMAP_F_SHARED_WRITE | UKN_MMAP_F_NOEXEC | UKN_MMAP_F_USER_PRODUCER);
+	if ((sm.flags & UKN_MMAP_F_USER_PRODUCER) && kind != UKN_MMAP_F_RING)
+		return -EINVAL;
 	if (!sm.id || !sm.task || !sm.generation || sm.slot >= s->task_limit ||
 	    !PAGE_ALIGNED(sm.positions) || !PAGE_ALIGNED(sm.ring_size) ||
 	    !sm.ring_size || PAGE_SIZE != UKN_PAGE_SIZE || !(sm.flags & UKN_MMAP_F_NOEXEC) ||
@@ -249,6 +253,7 @@ static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __use
 		return -ENOMEM;
 	map->ring_pages = sm.ring_size >> PAGE_SHIFT;
 	map->linear = kind != UKN_MMAP_F_RING;
+	map->user_producer = sm.flags & UKN_MMAP_F_USER_PRODUCER;
 	map->umem = kind == UKN_MMAP_F_UMEM;
 	nr = map->ring_pages + (map->linear ? 0 : 2);
 	map->pinned_pages = nr;

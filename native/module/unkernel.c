@@ -186,7 +186,7 @@ struct guest_mapping {
 	struct page **ring;
 	unsigned int ring_pages, pinned_pages;
 	unsigned long first_pgoff;
-	bool linear, umem;
+	bool linear, umem, user_producer;
 	struct native_event event;
 };
 

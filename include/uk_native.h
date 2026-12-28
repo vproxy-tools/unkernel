@@ -11,7 +11,7 @@
 #include <string.h>
 #endif
 
-#define UKN_VERSION 21U
+#define UKN_VERSION 22U
 #define UKN_MAX_TASKS 262144U
 #define UKN_MAX_CPUS 64U
 struct ukn_config {
@@ -571,6 +571,7 @@ struct ukn_rootfs {
 #define UKN_MMAP_F_RING         (1U << 3)
 #define UKN_MMAP_F_PAGES        (1U << 4) /* linear queue or array data */
 #define UKN_MMAP_F_UMEM         (1U << 5) /* linear /dev/kwumem extent */
+#define UKN_MMAP_F_USER_PRODUCER (1U << 6) /* reverse write permissions for UKN_MMAP_F_RING */
 #define UKN_MMAP_F_LINEAR       (UKN_MMAP_F_PAGES | UKN_MMAP_F_UMEM)
 
 /* For XDP_UMEM_REG the host replaces the address with the mapping

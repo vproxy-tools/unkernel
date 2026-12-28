@@ -145,6 +145,7 @@ CONFIG_DEBUG_INFO_BTF=y
 | 检查点 | 上游假设 | Native 处理方式 |
 | --- | --- | --- |
 | `emit_patch()`、`emit_call()` | 直接调用使用有符号 32 位相对位移 | 代码池靠近内核正文，检查 helper、子程序和跳转均在约 ±2 GiB 内。超范围先拒绝 JIT，必要时增加近端跳板 |
+| `BPF_PSEUDO_FUNC` | 上游首轮使用接近最终入口的占位地址，短立即数能缩短指令 | flat 的 `VMALLOC_START` 为 0。Native 对回调指针两轮都使用完整的 64 位立即数，保持分支偏移不变 |
 | `emit_prologue()`、`do_jit()` | 上游 x86 内核按 8 字节栈对齐编译，BPF 栈和保存寄存器数量会改变对齐 | Native 按 [AMD64 调用约定](https://www.ucw.cz/~hubicka/papers/abi/node10.html) 保证调用前 16 字节对齐。验证奇偶数量的保存寄存器、子调用和栈上传参。优先评估调用桥，否则小改栈布局 |
 | `emit_priv_frame_ptr()`、`insn_is_mov_percpu_addr()` | SMP 通过 `GS:this_cpu_off` 取得 per-CPU 偏移 | 初期关闭 per-CPU 指令优化与私有栈，允许支持的 Map 操作走普通 helper。后续复用 Native 的 `current` 和 vCPU 数据，避免占用宿主 GS |
 | `emit_bpf_tail_call_direct()`、`bpf_tail_call_direct_fixup()` | 动态修改已发布的五字节跳转，依赖 `smp_text_poke_single()` | 首版使用间接尾调用。同步检查 `kernel/bpf/fixups.c` 的 poke 描述符生成与后端处理。若需改动，增加显式能力判断，禁止用普通复制替代并发补丁 |
@@ -649,7 +650,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 
 原生应用先在 guest 打开 `/dev/kwumem`，使用 `O_RDWR | O_CLOEXEC`。第一次以偏移 0 调用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`，分配一个按页清零的连续区间。一个打开的文件描述对应一块内存，可再映射其中的页对齐子区间。设备节点权限为 0600。默认伙伴分配上限是 4 MiB，碎片化时更小的申请也可能失败。16 MiB 另见 P6c。
 
-注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 21，需要匹配的模块、运行库与内核。
+注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 22，需要匹配的模块、运行库与内核。
 
 2026-12-28，运行 [原生代理测试](native/tests/native-proxy/ebpf.sh)。[Go 对端](hosts/go/xdp_linux_test.go)在 WSL2 x86-64 的 Native-Only 和 Hybrid 各跑 4 组，OrbStack Linux AArch64 跑 4 组，均包含 UP、双核 SMP、解释器和实际 JIT。每组独立通过 XSK-01 至 XSK-06，设备注入 112 帧，逐字节验证 90 个 TX，覆盖 Generic、DRV、poll、epoll 和 sendto。
 
@@ -742,6 +743,27 @@ bash native/tests/xdp-tutorial/verify-btf.sh "$KOUT" "$ELF" "$TUTORIAL_LOG"
 | N10 | kwnet 三帧同时经过驱动 XDP 和 TCX ingress。两处均核对 FIB 出口及下一跳、无路由、MTU 1500 和超限、TCP/UDP 端口 9002 命中及 9003 未命中，释放查询所得引用。TC 修改 TTL 和 UDP 目的端口。静态邻居和跨 netns peer 的接收端逐字节核对含校验和的报文，未解析邻居仅收到 ARP 请求 |
 
 模拟用户程序在 Windows、WSL2、OrbStack Linux 和 macOS 各 4 组，iPhone SE 真机 2 组。Linux 原生进程在 WSL2 Native-Only、Hybrid 和 OrbStack 各 4 组。共 30 组覆盖 UP、SMP 和可用的执行模式，每组核对 73 次程序执行模式和 30 个 kwnet 入站帧。iOS 仅用解释器，签名包内的基础归档、教程归档与 Linux 构建逐字节相同。 netkit 等待两端报告 `IF_OPER_UP` 后才发送首帧，跨 netns 的 IPv4 接收端按协议监听。WSL2 Hybrid 双核 JIT 在此条件下另连续通过 5 轮。
+
+### P7d　用户态生产的 Ring Buffer、回调与 kfunc
+
+2026-12-29，[用户程序](native/tests/xdp-tutorial/commands.c) 使用原版 libbpf 和[同一份 BPF 对象](native/tests/xdp-tutorial/commands.bpf.c)。构建时可设置 `KW_COMMANDS_SKEL` 复用另一架构生成的 `commands.skel.h`。解释器和 JIT 均可创建、映射、写入反向环。消费回调和下列 kfunc 需要加载时允许 JIT、打开 sysctl 并实际编译成功。
+
+反向环沿用连续分配和两段用户页别名。Linux 原生映射使用 `UKN_MMAP_F_USER_PRODUCER` 区分读写方向。内核取得消费权、验证记录并排除 BUSY 和 DISCARD 后，仅在载荷跨尾时将环头相应字节复制到内核专用的线性扩展区。记录头位于最后 8 字节时载荷直接从环头读取。保留上游的单消费者、批次、停止和通知规则。
+
+Native 配置启用 `KALLSYMS`，由上游验证器解析已注册的 kfunc。两个后端都恢复上游的 kfunc 能力声明。x86-64 仅对回调地址固定使用 `movabs`，避免占位地址和最终地址的指令长度不同。AArch64 使用 P3 的完整指针编码。未增加专用函数地址表。
+
+| 用例 | 实测结果 |
+| --- | --- |
+| UR01 | 64 KiB 环的两个数据别名双向可见。消费者页不可写、不可升权，越界映射失败。提交和丢弃后填满环，立即预留返回 `ENOSPC`，阻塞预留按 60 ms 超时。关闭 FD 后映射可读，解除最后映射后 ID 失效 |
+| UR02 | 用两端相连的数据报 socket 触发真实过滤器。核对序号、载荷和消费位置，覆盖跨尾及最后 8 字节处的记录头。提前停止、继续和空环三次分别返回 1、2、0，共消费 6 条有效消息 |
+| UR03 | 未提交记录保持原位，错误位置、长度和通知标志返回 `EINVAL`，超容量返回 `E2BIG`。先在新环验证禁止唤醒，再验证强制 `EPOLLOUT` 和默认唤醒阻塞生产者。SMP 使用 guest 的 cpuset 固定消费者，CPU 1 持有消费权时 CPU 0 返回 `EBUSY`，随后第 8 条正常消费。销毁后环 ID 失效 |
+| J01 | XDP 和 TC 分别使用 dynptr 读取以太网头后的两个 32 位字，摘要相同。错误程序类型、未注册函数、非 GPL 许可证分别被拒 |
+| J02 | AF_UNIX connect 程序以长度 0 改写得到 `EINVAL`，合法改写时只有新地址接收，解绑后只有原地址接收 |
+| J03 | TC 程序取得并释放 cgroup 和任务引用，存储值由 FD 接口读到 37，用户改为 5 后再次执行得到 42，删除后返回 `ENOENT`。不存在的 ID 返回空值。子任务退出期间查找 32 次，pidfd 报告退出后确认任务不可查，销毁后程序 ID 失效。遗漏释放的负例得到 `Unreleased reference` |
+
+禁止 JIT 的 VM 和已运行中关闭 JIT 的 VM 均拒绝 5 个程序。回调加载返回 `-EINVAL`，4 个 kfunc 程序分别返回 `-ENOTSUPP`（内核错误号 524）。已编译的 XDP 程序在 sysctl 关闭后仍能重新生成正确摘要，且 `jited_prog_len` 仍非零。iOS 真机的 UP 和 SMP 仅执行 UR01 和拒绝测试，代码池为空。
+
+30 组通过。Windows、WSL2、OrbStack Linux、macOS 的模拟用户程序各 4 组，iOS 真机 2 组，WSL2 Native-Only、Hybrid 和 OrbStack Linux 原生进程各 4 组。每组教程分别核对解释器 73 次或 JIT 79 次执行模式。WSL2 Hybrid 双核原生进程另通过 10 轮消费争用和任务退出测试。OrbStack 和 macOS 各用 `UK_CFG_FLAG_BPF_FAR_TEST` 与 `kw.bpf_jit_test=2` 追加 UP、SMP 的教程验证，实测函数距离约 160–161 MB，均使用远调用并通过。
 
 ### 构建与测试方法
 

@@ -365,6 +365,7 @@ static int checks(int jit, int guest)
 	CHECK(control >= 0 && index0 > 0 && !up(index0, 1));
 	int a, b;
 	CHECK(!named_pair(&a, &b, "veth-adv03", "veth-peer"));
+	RUN("commands", jit ? "jit" : "interp");
 	RUN("network", jit ? "jit" : "interp");
 	CHECK(!tutorial_lessons(a, b, jit));
 	CHECK(!core_checks(jit));
