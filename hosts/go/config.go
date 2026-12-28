@@ -148,6 +148,8 @@ type Config struct {
 	CPUs uint32
 	// ForceHighArena requires the guest RAM arena to be mapped above 4 GiB.
 	ForceHighArena bool
+	// AllowBPFJIT permits a desktop guest to enable its BPF JIT via sysctl.
+	AllowBPFJIT bool
 	// DisablePageReporting disables free-page reporting on iOS.
 	DisablePageReporting bool
 	// NativeOnly runs all userspace natively without kwemu or base.cpio.

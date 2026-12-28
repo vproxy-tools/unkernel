@@ -106,6 +106,7 @@ const (
 	CfgFlagCIdleWait       uint32 = 1 << 2
 	CfgFlagNativeOnly      uint32 = 1 << 3
 	CfgFlagNativeStage     uint32 = 1 << 4
+	CfgFlagBPFJIT          uint32 = 1 << 5
 )
 
 // Linux negative errno values returned across the device/host ABI.

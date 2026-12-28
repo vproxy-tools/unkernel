@@ -149,10 +149,9 @@ static int device_check(int jit)
 	return 0;
 }
 
-int kwbpf_checks(int jit)
+int kwbpf_basic_checks(int jit)
 {
 	const struct bpf_insn invalid[] = { EXIT_INSN };
-	CHECK(getpid() == 1);
 	CHECK(load(BPF_PROG_TYPE_SOCKET_FILTER, invalid, COUNT(invalid)) == -1 &&
 	      errno == EACCES && strstr(log_buf, "R0 !read_ok"));
 	int hash = map_check(BPF_MAP_TYPE_HASH);
@@ -162,6 +161,13 @@ int kwbpf_checks(int jit)
 	CHECK(array >= 0);
 	CHECK(!socket_check(array, jit));
 	close(array);
+	return 0;
+}
+
+int kwbpf_checks(int jit)
+{
+	CHECK(getpid() == 1);
+	CHECK(!kwbpf_basic_checks(jit));
 	CHECK(!device_check(jit));
 	return 0;
 }

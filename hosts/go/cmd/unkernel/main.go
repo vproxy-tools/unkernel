@@ -150,6 +150,7 @@ func run(args []string) int {
 		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
 		nativeOnly            = fs.Bool("native-only", false, "run all userspace natively without kwemu or base.cpio")
+		allowBPFJIT           = fs.Bool("allow-bpf-jit", false, "permit the guest to enable the BPF JIT via net.core.bpf_jit_enable")
 		initProg              = fs.String("init", "", "direct PID 1 executable path")
 		pid1Mode              = fs.String("pid1-mode", "", "PID 1 mode: direct, idle or system")
 		workdir               = fs.String("workdir", "", "direct PID 1 working directory")
@@ -321,6 +322,7 @@ func run(args []string) int {
 		NativeLibs:    nativeLibs,
 		SyscallNetNS:  syscallNetNS,
 		NativeOnly:    *nativeOnly,
+		AllowBPFJIT:   *allowBPFJIT,
 		Init:          init,
 		InitArgs:      initArgs,
 		PID1Mode:      *pid1Mode,

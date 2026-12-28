@@ -491,6 +491,7 @@ static int prepare_guest_fd(struct binding *b, u32 nr, const unsigned long *args
 
 	if (nr == __NR_socket || is_accept_call(nr) || is_epoll_create(nr) ||
 	    is_eventfd_call(nr) || nr == __NR_pidfd_open || nr == __NR_memfd_create ||
+	    nr == __NR_bpf ||
 	    nr == __NR_ioctl) {
 		if ((is_accept_call(nr) || nr == __NR_ioctl) &&
 		    !fd_matches(rt, args[0], source))

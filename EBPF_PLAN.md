@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 解释器、P0a 正向 Ring Buffer 和 P1 宿主代码池已通过第 9 节的平台验证。上游 JIT 后端仍处于试编译阶段。原生进程代理、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 至 P4 已完成，包括解释器、模拟用户程序的正向 Ring Buffer、宿主代码池、x86-64 和 AArch64 JIT 以及 Linux 原生进程的基础 BPF 代理。原生进程消费 Ring Buffer 从 P4a 单独验收。驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -575,6 +575,18 @@ x86-64 构建 Hybrid 和 Native-Only 两套 UP/SMP ELF 后运行 `node native/bu
 **实测（2026-12-28）**　Linux 7.3.4、Clang 21、Zig 0.16。OrbStack Linux 和 macOS arm64 的 UP、双核 SMP 都通过宿主禁用、sysctl 关闭、近调用和远调用四组测试。近、远调用的子程序 JIT 长度分别为 96 和 112 字节，实际目标距离分别为 25,890,684–26,907,524 和 160,108,412–161,125,228 字节。每次 UP 原子计数为 256，SMP 为 512。两类调用的每次 ring buffer 挂载均确认使用 JIT。
 
 iPhone 真机 UP、SMP 使用相同输入 ELF 签名。主动请求代码池仍被拒绝，写入 `bpf_jit_enable=1` 返回 `EPERM`，读回为 0。每次查询的 39 个程序均为解释执行。两个 AArch64 输入 ELF 的 SHA-256 分别为 UP `2560a1cdb95ae2d192ff1471fea09b907723eb63745acd23594670c469626eba`、SMP `0b2ba335a1514188a1ae073761326630af8f76648c06cf95f6f07d1cf5982628`。WSL2 和 Windows 完成 P2 的 Hybrid 与 Native-Only 回归，WSL2 另通过原生 ABI、exec 和 exit_group 检查。六份 ELF 均链接目标架构的 JIT 强符号。
+
+### P4　Linux 原生进程的基础代理验收
+
+[宿主模块](native/module/guest_bpf.h) 复制原生进程的属性和嵌套数据。Map 操作先向 guest 查询键值长度，复制后由 guest 在持锁期间复核并执行。guest 在临时用户映射中重建指针，调用 Linux 的 BPF 系统调用实现。新建 Map 和程序先保留私有文件引用，日志写回成功、两侧预留同号 FD 后才发布。guest 本地 socket 接受 `SO_ATTACH_BPF`。宿主直连仍拒绝使用 guest BPF FD。
+
+支持 Map 创建、冻结、单项读写、删除和下一键，程序加载、挂载、卸载及零初始化的基础对象信息查询。单帧有效数据为 65,256 字节。指令和许可证合计、键值输入合计及单次输出分别受此限制。应用可提供更大的日志缓冲区，实际日志超出一帧时按截断处理。暂不转发二次查询数组、BTF 行号和函数信息、CO-RE 重定位数组以及批量命令。Go 的 `AllowBPFJIT` 和 CLI 的 `--allow-bpf-jit` 只授予桌面 guest 开启 JIT 的权限，默认关闭。
+
+**实测（2026-12-28）**　在匹配的 Linux 宿主模块、动态库和 Go CLI 构建后运行 `bash native/tests/native-proxy/ebpf.sh`。WSL2 的 Native-Only 和 Hybrid 共 8 组，OrbStack AArch64 共 4 组，均覆盖 UP、双核 SMP 和解释器、JIT 两种模式。OrbStack 一次性容器需要允许加载模块并放行 guest 启动所需的 mount 等系统调用。测试后卸载模块。
+
+- Hash、Array、程序和 Map 元数据、按 Map 放行或丢包及解除挂载均通过。带 Map 的 socket 程序在两架构上解释执行时 JIT 长度均为 0，开启后 x86-64 为 85 字节，AArch64 为 132 字节。
+- 非法程序、无效属性与键值地址、失效 FD、错误对象类型、16 字节日志截断与实际长度、1 MiB 缓冲区写回边界、日志写回失败后的 FD 回滚均通过。检查了 CLOEXEC、dup、编号复用、子进程与 PID 1 带未关闭对象退出。
+- WSL2、Windows、OrbStack、macOS 和 iOS 真机均通过 P3 的 UP/SMP 回归。Windows、macOS 和 iOS 不运行 Linux 原生代理。iPhone 两次启动各查询 39 个解释执行的程序。AArch64 输入 ELF 的 SHA-256 分别为 UP `bd02293b43b6631918c7f31f9dcd25c770fc25f3ba423fb492e7eccb119a2680`、SMP `cd7a583fca16b3ef72939f514248de9893c8c9e1d009c067a5162c7c27522fb7`。
 
 ### 构建与测试方法
 
