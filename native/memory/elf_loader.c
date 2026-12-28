@@ -623,6 +623,22 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     /* Lay out cmdline, optional initrd, uk_boot_info, and CPU 0 initial boot stack */
     uint64_t cursor = align_up(max_load_end, 4096ULL);
 
+#ifdef __linux__
+    /* The proxy can insert shared shmem pages into a native VMA. Keep
+     * executable segments and the JIT pool private. Only replace unused
+     * RAM, before constructing the boot data or starting any vCPU.
+     */
+    if (cfg->flags & UK_CFG_FLAG_NATIVE_STAGE) {
+        uint64_t start = align_up(cursor, page);
+        if (start >= arena->size ||
+            mmap(arena->base + start, arena->size - start, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            uk_set_err(err, err_cap, "cannot map shared RAM for native processes");
+            goto cleanup;
+        }
+    }
+#endif
+
     uint64_t cmdline_gpa = 0;
     if (cfg->cmdline && cfg->cmdline[0] != '\0') {
         size_t clen = strlen(cfg->cmdline) + 1;

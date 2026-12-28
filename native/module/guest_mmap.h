@@ -28,7 +28,16 @@ static void drop_mapping(struct guest_mapping *map)
 
 static int mapping_release(struct inode *inode, struct file *file)
 {
-	drop_mapping(file->private_data);
+	struct guest_mapping *map = file->private_data;
+
+	if (map->ring) {
+		unpin_user_pages(map->ring, map->ring_pages + 2);
+		kvfree(map->ring);
+	}
+	if (map->session)
+		drop_mapping(map);
+	else
+		kfree(map); /* cancelled before the guest published a token */
 	return 0;
 }
 
@@ -87,6 +96,28 @@ static int mapping_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct guest_mapping *map = file->private_data;
 
+	if (map->ring) {
+		unsigned long off = vma->vm_pgoff, addr;
+		unsigned long limit = 2 + 2UL * map->ring_pages;
+
+		if (!(vma->vm_flags & VM_MAYSHARE) || (vma->vm_flags & VM_EXEC) ||
+		    off >= limit || vma_pages(vma) > limit - off)
+			return -EINVAL;
+		if ((vma->vm_flags & VM_WRITE) && (off || vma_pages(vma) != 1))
+			return -EPERM;
+		if (!(vma->vm_flags & VM_WRITE))
+			vm_flags_clear(vma, VM_MAYWRITE);
+		vm_flags_clear(vma, VM_MAYEXEC);
+		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+		for (addr = vma->vm_start; addr < vma->vm_end; addr += PAGE_SIZE, off++) {
+			unsigned long idx = off >= 2 + map->ring_pages ? off - map->ring_pages : off;
+			int err = vm_insert_page(vma, addr, map->ring[idx]);
+
+			if (err)
+				return err;
+		}
+		return 0;
+	}
 	if (vma->vm_flags & VM_MAYSHARE)
 		return -ENODEV;
 	if (map->noexec) {
@@ -185,6 +216,67 @@ static struct file *alloc_mapping_file(struct guest_mapping *map)
 }
 #endif
 
+/* Never give the application a file for VM RAM. Pin just the two position
+ * pages and the single data extent. The VMA file owns these references.
+ */
+static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __user *arg)
+{
+	struct ukn_stage_ring sm;
+	struct guest_mapping *map;
+	struct binding *b;
+	struct file *file;
+	unsigned int nr;
+	int err, pinned;
+
+	if (copy_from_user(&sm, arg, sizeof(sm)))
+		return -EFAULT;
+	if (!sm.id || !sm.task || !sm.generation || sm.slot >= s->task_limit ||
+	    !PAGE_ALIGNED(sm.positions) || !PAGE_ALIGNED(sm.ring_size) ||
+	    !is_power_of_2(sm.ring_size) || PAGE_SIZE != UKN_PAGE_SIZE ||
+	    (sm.flags & ~UKN_MMAP_F_SHARED_WRITE) != (UKN_MMAP_F_RING | UKN_MMAP_F_NOEXEC))
+		return -EINVAL;
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
+	map->ring_pages = sm.ring_size >> PAGE_SHIFT;
+	nr = map->ring_pages + 2;
+	map->ring = kvmalloc_array(nr, sizeof(*map->ring), GFP_KERNEL);
+	if (!map->ring) {
+		err = -ENOMEM;
+		goto failed;
+	}
+	pinned = pin_user_pages_fast(sm.positions, nr, FOLL_WRITE | FOLL_LONGTERM, map->ring);
+	if (pinned != nr) {
+		err = pinned < 0 ? pinned : -EFAULT;
+		if (pinned > 0)
+			unpin_user_pages(map->ring, pinned);
+		goto failed;
+	}
+	file = anon_inode_getfile("[unkernel-ring]", &mapping_fops, map,
+				  sm.flags & UKN_MMAP_F_SHARED_WRITE ? O_RDWR : O_RDONLY);
+	if (IS_ERR(file)) {
+		err = PTR_ERR(file);
+		unpin_user_pages(map->ring, nr);
+		goto failed;
+	}
+	spin_lock(&s->lock);
+	b = bound_slot(s, sm.slot);
+	if (s->stopped || !b || b->state != BIND_ACTIVE || b->req_state != UKN_REQ_AWAITING ||
+	    b->generation != sm.generation || b->task != sm.task || b->staged_mmap ||
+	    b->request.req.id != sm.id || b->request.req.nr != __NR_mmap) {
+		spin_unlock(&s->lock);
+		fput(file);
+		return -ENOENT;
+	}
+	b->staged_mmap = file;
+	spin_unlock(&s->lock);
+	return 0;
+failed:
+	kvfree(map->ring);
+	kfree(map);
+	return err;
+}
+
 static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg)
 {
 	struct ukn_stage_mmap sm;
@@ -257,6 +349,23 @@ static long guest_mmap(struct binding *b, const unsigned long *args)
 		return err ?: resp.result;
 	}
 	noexec = !!(resp.arg & UKN_MMAP_F_NOEXEC);
+	if (staged && staged->f_op == &mapping_fops) {
+		kfree(map);
+		map = staged->private_data;
+		map->session = b->session;
+		map->token = resp.result;
+		kref_get(&map->session->refs);
+		atomic_inc(&nr_guest_maps);
+		atomic_inc(&nr_active_maps);
+		if (resp.arg != UKN_MMAP_F_NOEXEC ||
+		    (flags & MAP_TYPE) != MAP_SHARED || (flags & MAP_HUGETLB) ||
+		    (args[2] & PROT_EXEC) || !!(args[2] & PROT_WRITE) != !!(staged->f_mode & FMODE_WRITE))
+			result = -EPERM;
+		else
+			result = vm_mmap(staged, args[0], args[1], args[2], flags, args[5]);
+		fput(staged);
+		return result;
+	}
 	if (resp.arg & UKN_MMAP_F_HOST_BACKED) {
 		bool shared = (flags & MAP_TYPE) == MAP_SHARED;
 

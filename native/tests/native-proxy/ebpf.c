@@ -6,10 +6,33 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "kwbpf.h"
+
+int kwring_checks(int jit);
+
+static int fixed_layout(void)
+{
+	size_t page = getpagesize();
+	union bpf_attr attr = { .map_type = BPF_MAP_TYPE_RINGBUF, .max_entries = page };
+	int fd = bpf(BPF_MAP_CREATE, &attr);
+	CHECK(fd >= 0);
+	void *base = mmap(NULL, 4 * page, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(base != MAP_FAILED);
+	CHECK(mmap(base, page, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, fd, 0) == base);
+	char *data = (char *)base + page;
+	CHECK(mmap(data, 3 * page, PROT_READ, MAP_FIXED | MAP_SHARED, fd, page) == data);
+	CHECK(mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EINVAL);
+	CHECK(mprotect(data, page, PROT_READ | PROT_EXEC) == -1 && errno == EACCES);
+	CHECK(!close(fd));
+	CHECK(!munmap(data, page));
+	CHECK(!memcmp(data + page, data + 2 * page, page));
+	CHECK(!munmap(base, 4 * page));
+	return 0;
+}
 
 static int verify_proxy(int jit)
 {
@@ -88,5 +111,8 @@ int main(int argc, char **argv)
 	close(ctl);
 	CHECK(!kwbpf_basic_checks(jit));
 	CHECK(!verify_proxy(jit));
+	CHECK(!kwring_checks(jit));
+	CHECK(!fixed_layout());
+	puts("RB-05 native libbpf consumer OK");
 	return 0;
 }

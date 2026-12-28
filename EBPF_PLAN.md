@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 至 P4 已完成，包括解释器、模拟用户程序的正向 Ring Buffer、宿主代码池、x86-64 和 AArch64 JIT 以及 Linux 原生进程的基础 BPF 代理。原生进程消费 Ring Buffer 从 P4a 单独验收。驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 至 P4a 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生进程的基础 BPF 代理，以及模拟用户程序和 Linux 原生进程的正向 Ring Buffer。驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -189,7 +189,7 @@ JIT 性能、原生进程能否加载程序、数据包是否经过挂载点需�
 1. **分配与释放**　在 Native flat 路径为容量为 `N` 的环分配页对齐、清零的连续区域，依次放置元数据、`N` 字节真实数据和 `N` 字节内核临时区。临时区按最大合规记录预留，保证 `reserve` 返回连续指针。检查长度溢出，按实际分配量计费并匹配释放。连续内存不足时创建 Map 返回 `-ENOMEM`。先验证 64 KiB 和 256 KiB 环，记录分配器取整后的实际开销。
 2. **写入与发布**　保留上游 `reserve`、`pending_pos` 和 8 字节对齐的记录头。仅在 `bpf_ringbuf_commit()` 提交跨尾记录时，将越界的有效载荷从临时区复制到真实环开头，再用原有 `xchg` 清除 `BUSY`。未跨尾和 `discard` 均无额外复制。保持按预留顺序消费和原有唤醒逻辑。环满时立即返回失败，由 BPF 程序计数，保持原转发判决。
 3. **用户映射**　在 `ringbuf_map_mmap_kern()` 中校验页偏移和长度。偏移 0 的单页允许读写 `consumer_pos`，从下一页起只读映射 `producer_pos` 和两段相邻的 `N` 字节数据。用 `vm_insert_page()` 将同一批真实数据页按顺序插入两次。禁止映射私有元数据、临时区和相邻内存，保留只读映射禁止提权的约束。
-4. **兼容范围**　先验证常规 `reserve/submit/discard`、`output` 和 `query`，单独检查 dynptr。显式拒绝 `BPF_F_RB_OVERWRITE`。`USER_RINGBUF` 走第 6.2 节的反向路径。Linux 原生进程需在 P4 验证实时共享映射、两段数据的页别名及 FD 事件转发。复制一份映射内容无法传递持续更新的读写位置。
+4. **兼容范围**　先验证常规 `reserve/submit/discard`、`output` 和 `query`，单独检查 dynptr。显式拒绝 `BPF_F_RB_OVERWRITE`。`USER_RINGBUF` 走第 6.2 节的反向路径。Linux 原生进程在 P4a 验证实时共享映射、两段数据的页别名及 FD 事件转发。复制一份映射内容无法传递持续更新的读写位置。
 
 #### 验收标准
 
@@ -207,7 +207,7 @@ JIT 性能、原生进程能否加载程序、数据包是否经过挂载点需�
 
 1. 在 `kernel/bpf/ringbuf.c` 复用第 6.1 节的连续分配、计费、页别名与释放逻辑。按 Map 类型区分权限。`ringbuf_map_mmap_user()` 只允许用户只读映射偏移 0 的消费者页，生产者页和两段真实数据别名允许读写。保持临时区仅内核可见。
 2. 复用 `__bpf_user_ringbuf_peek()` 的位置、长度、对齐、BUSY 和 DISCARD 检查。在取得 `rb->busy` 且记录校验通过后，按载荷起点对环容量取模。若载荷跨尾，将环头的剩余字节复制到线性临时区，再按原长度构造 dynptr。只使用已校验的长度。记录头恰好位于最后 8 字节时，载荷直接从环头开始。
-3. 沿用 `bpf_user_ringbuf_drain()` 的单消费者、回调停止条件、消费位置发布、批次上限及唤醒规则。用户提交后由实际挂载点触发 BPF 程序执行 drain。P4 补齐 Linux 原生进程对反向共享页、可写通知、阻塞预留和关闭的转发。
+3. 沿用 `bpf_user_ringbuf_drain()` 的单消费者、回调停止条件、消费位置发布、批次上限及唤醒规则。用户提交后由实际挂载点触发 BPF 程序执行 drain。P7d 补齐 Linux 原生进程对反向共享页、可写通知、阻塞预留和关闭的转发。
 4. 接入两种 JIT 的 `BPF_PSEUDO_FUNC` 和间接回调。解释器允许创建 Map 和用户态写入，加载含 drain 回调的程序应失败。反向环在无消费者时最终会满，iOS 应用使用 M04 的 Queue 接收命令。
 
 | 编号 | 执行要求 | 验收标准 |
@@ -587,6 +587,17 @@ iPhone 真机 UP、SMP 使用相同输入 ELF 签名。主动请求代码池仍�
 - Hash、Array、程序和 Map 元数据、按 Map 放行或丢包及解除挂载均通过。带 Map 的 socket 程序在两架构上解释执行时 JIT 长度均为 0，开启后 x86-64 为 85 字节，AArch64 为 132 字节。
 - 非法程序、无效属性与键值地址、失效 FD、错误对象类型、16 字节日志截断与实际长度、1 MiB 缓冲区写回边界、日志写回失败后的 FD 回滚均通过。检查了 CLOEXEC、dup、编号复用、子进程与 PID 1 带未关闭对象退出。
 - WSL2、Windows、OrbStack、macOS 和 iOS 真机均通过 P3 的 UP/SMP 回归。Windows、macOS 和 iOS 不运行 Linux 原生代理。iPhone 两次启动各查询 39 个解释执行的程序。AArch64 输入 ELF 的 SHA-256 分别为 UP `bd02293b43b6631918c7f31f9dcd25c770fc25f3ba423fb492e7eccb119a2680`、SMP `cd7a583fca16b3ef72939f514248de9893c8c9e1d009c067a5162c7c27522fb7`。
+
+### P4a　原生 Ring Buffer 验收
+
+Linux 开启原生进程代理时，[加载器](native/memory/elf_loader.c) 在启动前将 ELF 之后的空闲 RAM 设为共享匿名映射，保留私有内核镜像和 JIT 池。guest 用实际 Map 文件执行 mmap 校验，保留文件和可写映射引用。Runtime 校验 GPA 范围，[模块](native/module/guest_mmap.h) 仅固定两个位置页和一份数据页。VMA 将数据页映射两次，仅允许单独映射的消费者页可写。最后一个 VMA 释放时取消固定并通知 guest 释放引用。原生代理要求 Linux 宿主页为 4 KiB。
+
+**实测（2026-12-28）**　[原生测试](native/tests/native-proxy/ebpf.sh) 从 `KSRC`（默认 `~/unkernel-linux`）编译上游 libbpf，复用 [RB-01 至 RB-04](guest/src/test/kwring.c)。WSL2 x86-64 Native-Only 和 Hybrid 8 组、OrbStack Linux AArch64 4 组均通过 RB-05，覆盖 UP、双核 SMP 与解释器、JIT。每组查询 39 个程序的执行模式，其中 37 个用于 ring buffer。两种模式各核对 234 次。
+
+- 64 KiB、256 KiB 环的输出、查询和 dynptr，4 KiB 环的回绕、丢弃、乱序提交、背压及 poll/epoll 唤醒均通过。两个只读窗口实时一致，消费者推进后生产者能继续写入。
+- 非法范围、写保护、固定地址映射、禁止追加执行权限及拆分 VMA 均通过。每组重复 16 次保留最后一个 VMA，关闭 Map FD 后按 ID 重新打开，解除映射后确认 ID 消失。
+- WSL2 和 OrbStack 的 UP、双核 SMP 均通过普通文件映射和双 VM 生命周期回归。两个 VM 各持有 129 个映射，强制终止其中一个后另一个继续访问，最终活动映射数为 0。
+- 五个平台均通过 P3 回归。iPhone 真机 UP、SMP 保持解释执行，输入 ELF 的 SHA-256 分别为 `503278b711c544c0bb19e7f2475f0ea2541831f255ccc803033e99daa0ed0e68`、`f9027ef48d1c99240c839fb2ebbd415bdec845500c09440fdd769f6a5dd3b81d`。
 
 ### 构建与测试方法
 

@@ -6,8 +6,17 @@ cd "$(dirname "$0")/../../.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/dev" "$tmp/proc"
-cc -static -O2 -Wall -Wextra -Werror -Iguest/src/test native/tests/native-proxy/ebpf.c \
-    guest/src/test/kwbpf.c -o "$tmp/ebpf"
+tools="${KSRC:-$HOME/unkernel-linux}/tools"
+objects=()
+for unit in bpf ringbuf libbpf libbpf_utils; do
+    cc -O2 -ffunction-sections -fdata-sections -I"$tools/lib/bpf" -I"$tools/include" \
+        -I"$tools/include/uapi" -include "$tools/include/linux/compiler.h" \
+        -c "$tools/lib/bpf/$unit.c" -o "$tmp/$unit.o"
+    objects+=("$tmp/$unit.o")
+done
+cc -static -O2 -Wall -Wextra -Werror -Iguest/src/test -I"$tools/lib/bpf" \
+    -I"$tools/include/uapi" native/tests/native-proxy/ebpf.c guest/src/test/kwbpf.c \
+    guest/src/test/kwring.c -Wl,--gc-sections "${objects[@]}" -o "$tmp/ebpf"
 images=(vmlinux)
 if [[ $(uname -m) == x86_64 ]]; then images+=(vmlinux-hybrid); fi
 for image in "${images[@]}"; do

@@ -47,6 +47,7 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 	w->size = size;
 	switch (cmd) {
 	case BPF_MAP_CREATE:
+	case BPF_MAP_GET_FD_BY_ID:
 	case BPF_MAP_FREEZE:
 	case BPF_PROG_ATTACH:
 	case BPF_PROG_DETACH:
@@ -133,7 +134,7 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 			err = -EFAULT;
 	}
 	if (resp.action == UKN_INSTALL_FD) {
-		if (cmd != BPF_MAP_CREATE && cmd != BPF_PROG_LOAD)
+		if (cmd != BPF_MAP_CREATE && cmd != BPF_MAP_GET_FD_BY_ID && cmd != BPF_PROG_LOAD)
 			err = -EPROTO;
 		if (err) {
 			/* Release the guest file without publishing a placeholder. */

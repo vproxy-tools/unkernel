@@ -182,6 +182,8 @@ struct guest_mapping {
 	struct session *session;
 	u64 token;
 	bool noexec;
+	struct page **ring;
+	unsigned int ring_pages;
 	struct native_event event;
 };
 
@@ -1966,6 +1968,7 @@ static int provide_exec(struct session *s, const struct ukn_provide_exec __user 
 static int add_native_lib(struct session *s, const struct ukn_native_lib __user *arg);
 static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *uarg);
 static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg);
+static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __user *arg);
 static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
 static int ring_wait_vcpu(struct session *s, struct ukn_ring_wait __user *uarg);
 static int ring_commit_slot(struct session *s, u32 slot_idx);
@@ -2081,6 +2084,8 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return set_rootfs_ioctl(s, (const struct ukn_rootfs __user *)arg);
 	case UKN_STAGE_MMAP:
 		return stage_mmap_ioctl(s, (const struct ukn_stage_mmap __user *)arg);
+	case UKN_STAGE_RING:
+		return stage_ring_ioctl(s, (const struct ukn_stage_ring __user *)arg);
 	case UKN_SLOT_STATE:
 		if (get_user(slot, (u32 __user *)arg))
 			return -EFAULT;

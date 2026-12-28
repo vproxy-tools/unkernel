@@ -46,6 +46,7 @@ struct ukn_memory {
 #define UKN_SPAWN_COMPLETE _IOW('U', 0xa1, struct ukn_spawn_done)
 #define UKN_SET_ROOTFS      _IOW('U', 0xa2, struct ukn_rootfs)
 #define UKN_STAGE_MMAP      _IOW('U', 0xa3, struct ukn_stage_mmap)
+#define UKN_STAGE_RING      _IOW('U', 0xa8, struct ukn_stage_ring)
 #define UKN_SET_KWBOX_IMAGE _IOW('U', 0xa4, struct ukn_pid1_image)
 #define UKN_STAGE_MEMFD     _IOWR('U', 0xa5, struct ukn_stage_memfd)
 /* One additional shared library search directory for native processes.
@@ -567,6 +568,14 @@ struct ukn_rootfs {
 #define UKN_MMAP_F_NOEXEC      (1U << 0)
 #define UKN_MMAP_F_HOST_BACKED (1U << 1)
 #define UKN_MMAP_F_SHARED_WRITE (1U << 2) /* staging only, requires an existing O_RDWR handle */
+#define UKN_MMAP_F_RING         (1U << 3)
+
+struct ukn_stage_ring {
+    __u64 task, id;
+    __u32 slot, generation;
+    __u64 positions;
+    __u32 ring_size, flags;
+};
 
 struct ukn_stage_mmap {
     __u64 task, id;

@@ -1518,6 +1518,22 @@ int64_t vm_native_call(uk_vm_t *vm, uint32_t cpu, const struct uk_yield_req *req
             !validate_rw_range(arena, gpa, sizeof(arg)))
             return -EFAULT;
         memcpy(&arg, arena->base + gpa, sizeof(arg));
+        if (arg.flags & UKN_MMAP_F_RING) {
+            uint64_t span = 2ULL * UKN_PAGE_SIZE + arg.ring_size;
+            if (!arg.ring_size || ((arg.token | arg.ring_size) & (UKN_PAGE_SIZE - 1)) ||
+                !validate_rw_range(arena, arg.token, span))
+                return -EINVAL;
+            struct ukn_stage_ring ring = {
+                .task = arg.task, .id = arg.id, .slot = arg.slot, .generation = arg.generation,
+                .positions = (uintptr_t)(arena->base + arg.token),
+                .ring_size = arg.ring_size, .flags = arg.flags,
+            };
+            int rc;
+            do {
+                rc = ioctl(n->fd, UKN_STAGE_RING, &ring);
+            } while (rc < 0 && errno == EINTR);
+            return rc < 0 ? -errno : 0;
+        }
         int fd = vm_native_mmap_fd(vm, arg.token, !(arg.flags & UKN_MMAP_F_NOEXEC),
                                    !!(arg.flags & UKN_MMAP_F_SHARED_WRITE));
         if (fd < 0)
