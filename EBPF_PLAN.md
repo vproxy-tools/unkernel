@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 至 P6b 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生 BPF 代理、两条用户路径的正向 Ring Buffer、kwnet 驱动级 XDP、B01–B11 和 AF_XDP 复制模式。xdp-tutorial 和第 8.6 节的扩展按第 9 节逐项验收。
+**状态**　P0 至 P7e 已完成。第 9 节记录各里程碑的实测结果，P7e 列出最终 30 组执行矩阵。Native 默认解释执行。桌面宿主可选择开启 JIT，iOS 真机仅使用解释器。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -19,7 +19,7 @@ Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`�
 
 ### 首版交付后的能力边界
 
-第 9 节各阶段和第 8.6 节的新增用例均为首版交付要求。以下是目标范围，当前编译进度见本节试验记录。
+第 8.6 节列出首版交付项目，下表说明适用范围和限制。
 
 | 能力 | 首版边界 | 对应用的影响 |
 | --- | --- | --- |
@@ -616,7 +616,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 2026-12-28，WSL2 和 Windows x86-64、OrbStack Linux 和 macOS AArch64 各跑 UP、双核 SMP 的解释器和实际 JIT。iPhone SE 真机 iOS 27.0.1 跑同一对 AArch64 ELF 的解释器，确认代码池为空。UP 和 SMP 的 SHA-256 分别为 `9436d735e2bfed84ee3b1a1b0c0f3761f80c6ec73b82b75b50a16d9028770aa3`、`b523032f27e63a0f94c41b9e6d520f25694513e3e78f905fb41c69c2a2f77698`。
 
 - [共用挂载点用例](guest/src/test/kwhooks.c)覆盖 B01–B10。原生代理增加 bpffs、link、查询数组、AF_PACKET、经典过滤器和 ethtool 统计。WSL2 的 Native-Only 和 Hybrid 各 4 组、OrbStack 的 AArch64 共 4 组均通过。模拟用户程序绑核核对 Per-CPU 分布，原生代理核对总和。递归尾调用加空槽、替换和删除共计 37 次。关闭监听者后先验证 socket cookie 从 Map 消失，再检查回退。
-- TC ingress 和 egress 各测 cls_bpf、act_bpf 和 TCX，检查 mark、实际接收接口、丢弃、程序顺序、错误旧 FD、短数组、替换、删除 qdisc 和释放。桥接单独验证 ingress ifindex。路由测试分离桥接、IPv4 和 IPv6 命名空间，先用独立以太类型确认 veth 收发。Netfilter 三个优先级在 DROP 时计数为 1/1/0，解除中间 link 后累计 2/1/1。xtables BPF match 未启用。
+- TC ingress 和 egress 各测 cls_bpf、act_bpf 和 TCX，检查 mark、实际接收接口、丢弃、程序顺序、错误旧 FD、短数组、替换、删除 qdisc 和释放。桥接单独验证 ingress ifindex。路由测试分离桥接、IPv4 和 IPv6 命名空间，先用独立以太类型确认 veth 收发。Netfilter 三个优先级在 DROP 时计数为 1/1/0，解除中间 link 后累计 2/1/1。xtables BPF match 单独见 P7c 的 N09。
 - [XDP 串联测试](guest/src/test/kwxdp.c)在 XDP、TC ingress、Netfilter LOCAL_IN 和 UDP socket 逐层计数。全部放行时收到标记数据，逐一丢弃时只命中丢弃点及其上游。每组桌面和手机完整测试共收 7918 帧，宿主核对 1100 次 TX 或重定向、64 帧批次和 128 帧并行发送。Linux 原生进程另用 [Go 设备](hosts/go/xdp_linux_test.go) 验证 13 帧、link 替换及串联路径。
 - 在 `--syscall-netns=worknet` 实测 IPv4 TCP、UDP。直连的 cgroup setsockopt 和 getsockopt 分别命中 3 次和 1 次。创建、bind、connect、UDP sendmsg/recvmsg、SKB 双向和释放计数为零。`SO_ATTACH_BPF` 和 `SO_ATTACH_REUSEPORT_EBPF` 均返回 `ENOPROTOOPT`，原 socket 仍可收发。B11 的 guest seccomp 覆盖 errno、fork 后 exec 继承、终止和严格模式。两套 Linux 环境均通过 interfaces、sockets 和 compat 的 UP/SMP 回归，包括 seccomp 跨执行模式限制。
 - 四个桌面环境各通过 Go NAT 和 WebTransport 的实际 ARP 放行、丢弃和解绑，另用 Go Device 与 [Node NetDevice](test/native-xdp.test.ts) 的三组能力位验证 VLAN、IP、校验和与 TX。Node 同时运行两台 VM，以相同 Map ID 写入不同值并独立读回。当前无 BPF_EVENTS、BPF LSM 和 io_uring。kprobe、tracepoint、perf、tracing、LSM 和无目标的 freplace 探测返回 EINVAL，struct_ops 探测返回 524。未据此认定支持跟踪、Arena 或 io_uring。
@@ -765,6 +765,54 @@ Native 配置启用 `KALLSYMS`，由上游验证器解析已注册的 kfunc。�
 
 30 组通过。Windows、WSL2、OrbStack Linux、macOS 的模拟用户程序各 4 组，iOS 真机 2 组，WSL2 Native-Only、Hybrid 和 OrbStack Linux 原生进程各 4 组。每组教程分别核对解释器 73 次或 JIT 79 次执行模式。WSL2 Hybrid 双核原生进程另通过 10 轮消费争用和任务退出测试。OrbStack 和 macOS 各用 `UK_CFG_FLAG_BPF_FAR_TEST` 与 `kw.bpf_jit_test=2` 追加 UP、SMP 的教程验证，实测函数距离约 160–161 MB，均使用远调用并通过。
 
+### P7e　完整执行矩阵
+
+2026-12-29，Linux 7.3.4、Clang 21.1.8、Zig 0.16，使用 [Native 配置](kernel/native-bpf.config)。x86-64 宿主为 Intel Core Ultra X7 358H，运行 Windows 26200 和 Ubuntu-WSL2。AArch64 宿主为 Apple M1 的 macOS 26.6.2 和 OrbStack Linux，另测 iPhone SE 第三代 iOS 27.0.1。原配置对照见 P0 和 P5b。UP 为 1 个 vCPU，SMP 为 2 个。模拟用户程序为 AArch64 ELF，Linux 原生进程使用与宿主匹配的 `unkernel.ko` 和版本 22 的代理接口。
+
+两套 Linux 构建使用相同的 `kwcore`、`network`、`commands` 和 [matrix](native/tests/xdp-tutorial/matrix.bpf.c) skeleton。与 P7b–P7d 相同，新增的头文件可用 `KW_MATRIX_SKEL` 指定。两端 `matrix.skel.h` 的 SHA-256 均为 `3e86bec965210a6239db77cee0e187370587eb5a1fcd9f38ef33bb3a895b73d5`。iOS 签名包中的基础镜像和教程归档逐字节核对。OrbStack、macOS 与真机的 AArch64 输入 ELF 相同，UP 为 `d3615e636ff7da2c022defce056eeff1a898df381555c8deabb8e75b0706b0ad`，SMP 为 `86ec512979a457063647da28e3aea2fccd64215d8e8d77f4e24cda8741544daf`。
+
+[测试程序](native/tests/xdp-tutorial/matrix.c) 在每组教程开始时运行。下表每行独立核对 M01–M08、N01–N10、D01–D07、RB-01 至 RB-04、UR01，均通过。RB-05 单列，仅适用于 Linux 原生。J01–J03、UR02–UR03 和下列四种组合在 JIT 组执行，在解释器组验证拒绝。UR03 的跨核争用仅在双核 JIT 组执行。查询数统计本轮教程对执行模式的核对次数，每次均用 `jited_prog_len` 判定，包含重复查询。字节数为算术程序的机器码长度，持有数为压力测试释放前保留的程序 FD 数。
+
+| 宿主 | 内核 | 用户程序 | CPU | 执行模式 | RB-05 | J01–03、UR02–03、四种组合 | 查询数 | 字节数 | 持有数 |
+| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| WSL2 | x64 Hybrid | 模拟 | UP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Hybrid | 模拟 | UP | JIT | — | 通过 | 86 | 283 | 345 |
+| WSL2 | x64 Hybrid | 模拟 | SMP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Hybrid | 模拟 | SMP | JIT | — | 通过 | 86 | 283 | 356 |
+| Windows | x64 Hybrid | 模拟 | UP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| Windows | x64 Hybrid | 模拟 | UP | JIT | — | 通过 | 86 | 283 | 345 |
+| Windows | x64 Hybrid | 模拟 | SMP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| Windows | x64 Hybrid | 模拟 | SMP | JIT | — | 通过 | 86 | 283 | 356 |
+| OrbStack | AArch64 | 模拟 | UP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| OrbStack | AArch64 | 模拟 | UP | JIT | — | 通过 | 86 | 372 | 237 |
+| OrbStack | AArch64 | 模拟 | SMP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| OrbStack | AArch64 | 模拟 | SMP | JIT | — | 通过 | 86 | 372 | 237 |
+| macOS | AArch64 | 模拟 | UP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| macOS | AArch64 | 模拟 | UP | JIT | — | 通过 | 86 | 372 | 208 |
+| macOS | AArch64 | 模拟 | SMP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| macOS | AArch64 | 模拟 | SMP | JIT | — | 通过 | 86 | 372 | 208 |
+| iOS | AArch64 | 模拟 | UP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| iOS | AArch64 | 模拟 | SMP | 解释器 | — | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Native-Only | 原生 | UP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Native-Only | 原生 | UP | JIT | 通过 | 通过 | 86 | 283 | 345 |
+| WSL2 | x64 Native-Only | 原生 | SMP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Native-Only | 原生 | SMP | JIT | 通过 | 通过 | 86 | 283 | 356 |
+| WSL2 | x64 Hybrid | 原生 | UP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Hybrid | 原生 | UP | JIT | 通过 | 通过 | 86 | 283 | 345 |
+| WSL2 | x64 Hybrid | 原生 | SMP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| WSL2 | x64 Hybrid | 原生 | SMP | JIT | 通过 | 通过 | 86 | 283 | 356 |
+| OrbStack | AArch64 | 原生 | UP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| OrbStack | AArch64 | 原生 | UP | JIT | 通过 | 通过 | 86 | 372 | 237 |
+| OrbStack | AArch64 | 原生 | SMP | 解释器 | 通过 | 按预期拒绝 | 74 | 0 | — |
+| OrbStack | AArch64 | 原生 | SMP | JIT | 通过 | 通过 | 86 | 372 | 237 |
+
+- **共享用例**　Classic BPF 过滤器丢弃第一条数据报，将第二条截为 `xab`。TC 从偏移 15 和 23 加载两个 64 位值，7 组输入覆盖零除、符号位、溢出、移位和 32 位截断。两个分支均命中，子程序返回值、报文和原子加法旧值逐次比对，最终计数为 4294967362。
+- **组合限制**　子程序内的尾调用在空槽时返回到外层得到 3，填入目标后得到 1 且命中一次。解释器加载返回 `-EINVAL` 并报告 `mixing of tail_calls`。本次编译的 `bpf_loop`、`bpf_for_each_map_elem` 和定时器均保留回调，解释器返回 `-EINVAL` 和 `callbacks are not allowed`。JIT 的循环累加为 28，Map 遍历累加为 10。
+- **定时器**　Native 不具备无锁 slab 分配所需的双字比较交换。异步回调在非 NMI 路径使用非睡眠分配，持久对象计入 Map，命令与回调均配对释放。定时器触发一次，重新启动后取消返回 1，重新绑定回调、启动并关闭仍在等待的定时器后，程序 ID 查询返回 `ENOENT`。
+- **代码池耗尽**　普通过滤器回退到解释器。RCU 和工作队列可能在两次加载之间归还代码页，因此保留所有仍能加载的程序并检查机器码长度，直到回调返回 `-EINVAL`、kfunc 返回 `-524`。关闭持有的 FD 后同一 kfunc 程序恢复 JIT。OrbStack 双核 JIT 另重复 3 轮。iOS 禁止创建代码池，不执行耗尽测试，启动和结束时检查代码池为空，禁用状态下无动态代码分配或发布。
+
+**复核**　运行 `python3 native/tests/verify-ebpf.py "$RESULTS"` 校验日志并输出 CSV。目录中按 `wsl`、`windows`、`arm`（OrbStack）和 `mac` 保存 `<平台>-tests.log` 以及 `<平台>-{up,smp}-tutorial[-jit].log`。原生代理和 Go 教程分别存为 `{x64,arm64}-proxy.log` 和 `{x64,arm64}-tutorial.log`，另保留本轮真机的一个 `ebpf-*` 目录。核对时使用 P6c 的完整教程和独立代理输出。
+
 ### 构建与测试方法
 
 在 Linux 开发环境从本仓库根目录运行。下面使用已有构建入口，需先在独立内核克隆和构建脚本中完成对应阶段配置。按目标架构分别运行并保存产物，`KW_BUILD` 隔离中间文件，`native/build/` 中的同名最终文件仍会被后续构建覆盖。
@@ -787,11 +835,11 @@ kernel/build.sh native-smp
 
 - [x] 检查生成的 `.config`、构建日志、未解析符号和最终后端符号。确认 `bpf_int_jit_compile` 来自选定架构，未意外链接通用弱实现。
 - [x] 在 guest 中分别关闭、开启 `net.core.bpf_jit_enable` 后重新加载同一程序。使用有权限的 `BPF_OBJ_GET_INFO_BY_FD` 检查 `jited_prog_len`，结合实际执行结果和 Map 副作用确认运行路径。不能只看 sysctl 或加载成功。
-- [ ] 对照第 8.6 节逐项核对 M01–M08、N01–N10、D01–D07、J01–J03 和 UR01–UR03。保留测试输入、预期与实际输出、错误码、验证器日志和释放前后资源计数。
-- [ ] 对相同输入比较解释器与 JIT 的返回值、Map 内容和数据包结果。覆盖算术边界、分支、非对齐访问、helper、子程序、尾调用、原子操作和 Classic BPF 转换。单列仅支持 JIT 的程序及预期错误。
-- [ ] 在 UP 和多 vCPU 下重复加载、替换、关闭 FD 和销毁 VM，检查泄漏、悬空入口、内存权限及代码复用。对不支持的程序验证回退或明确拒绝。
+- [x] 对照第 8.6 节逐项核对 M01–M08、N01–N10、D01–D07、J01–J03 和 UR01–UR03。保留测试输入、预期与实际输出、错误码、验证器日志和释放前后资源计数。
+- [x] 对相同输入比较解释器与 JIT 的返回值、Map 内容和数据包结果。覆盖算术边界、分支、非对齐访问、helper、子程序、尾调用、原子操作和 Classic BPF 转换。单列仅支持 JIT 的程序及预期错误。
+- [x] 在 UP 和多 vCPU 下重复加载、替换、关闭 FD 和销毁 VM，检查泄漏、悬空入口、内存权限及代码复用。对不支持的程序验证回退或明确拒绝。
 - [x] 先在 Linux x86-64 和 Linux AArch64 验证。Windows x86-64、macOS AArch64 单独验证平台内存策略、调用约定和缓存管理。未通过的平台保留解释器。
-- [ ] 对同一 AArch64 ELF 记录输入哈希，分别验证 Linux 和 iOS 签名包。Linux 加载 A 后关闭 sysctl，再加载 B，确认 A 保持 JIT、B 使用解释器。iOS 真机冷启动后验证非零 sysctl 写入失败、普通 Map 与过滤器可用、`jited_prog_len=0`、动态代码分配和发布次数均为零。UP/SMP 分别验证。
-- [ ] 记录机器、宿主系统、编译器、日期、内核配置、程序集和样本量。按 [Native 构建说明](native/README.md) 运行对应回归，保留未开启通用 eBPF 的默认构建作对照。
+- [x] 对同一 AArch64 ELF 记录输入哈希，分别验证 Linux 和 iOS 签名包。Linux 加载 A 后关闭 sysctl，再加载 B，确认 A 保持 JIT、B 使用解释器。iOS 真机冷启动后验证非零 sysctl 写入失败、普通 Map 与过滤器可用、`jited_prog_len=0`、动态代码分配和发布次数均为零。UP/SMP 分别验证。
+- [x] 记录机器、宿主系统、编译器、日期、内核配置、程序集和样本量。按 [Native 构建说明](native/README.md) 运行对应回归，保留未开启通用 eBPF 的默认构建作对照。
 
-**首个交付目标**　从 x86-64 Hybrid 跑通 guest 加载最小 socket filter，证明解释器和上游 JIT 输出一致，再用访问 Map 的程序验证真实 helper 调用。这样可以先定位内核执行问题，避免与原生系统调用转发和宿主直连网络混在一起。
+**使用限制**　运行时关闭 JIT 只影响随后加载的程序。部署时还需按第 1 节核实程序类型和 helper，按第 7.4 节为 AF_XDP 预留连续 UMEM。
