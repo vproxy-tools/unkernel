@@ -649,7 +649,7 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 
 原生应用先在 guest 打开 `/dev/kwumem`，使用 `O_RDWR | O_CLOEXEC`。第一次以偏移 0 调用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`，分配一个按页清零的连续区间。一个打开的文件描述对应一块内存，可再映射其中的页对齐子区间。设备节点权限为 0600。默认伙伴分配上限是 4 MiB，碎片化时更小的申请也可能失败。16 MiB 另见 P6c。
 
-注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 19，需要匹配的模块、运行库与内核。
+注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 20，需要匹配的模块、运行库与内核。
 
 2026-12-28，运行 [原生代理测试](native/tests/native-proxy/ebpf.sh)。[Go 对端](hosts/go/xdp_linux_test.go)在 WSL2 x86-64 的 Native-Only 和 Hybrid 各跑 4 组，OrbStack Linux AArch64 跑 4 组，均包含 UP、双核 SMP、解释器和实际 JIT。每组独立通过 XSK-01 至 XSK-06，设备注入 112 帧，逐字节验证 90 个 TX，覆盖 Generic、DRV、poll、epoll 和 sendto。
 
@@ -685,6 +685,16 @@ make -C advanced03-AF_XDP EXTRA_CFLAGS="-I/usr/include/$(gcc -print-multiarch)"
 | T04 tracing01–04 | 跟踪事件和 perf 输出尚不支持。调试打印单列 D04，不能代替完整跟踪 |
 
 libxdp 的默认对象依赖可映射的 Array 全局数据。flat 内核为其分配独占整页，原生路径通过文件 mmap 验权后仅导出值区。代理还支持按调用方容量查询程序 Map ID 和通过 generic netlink 查询设备。完整跨页映射和冻结测试见 P7a。
+
+### P7a　Map、程序测试、统计和对象存储
+
+2026-12-28，[共用用例](guest/src/test/kwmaps.c) 随 `kwtest ebpf` 和 [Linux 原生进程测试](native/tests/native-proxy/ebpf.sh) 执行。WSL2 和 Windows x86-64、OrbStack Linux 和 macOS AArch64 分别通过 UP/SMP 的解释器和 JIT，iPhone SE 真机通过 UP/SMP 的解释器。Linux 原生进程在 WSL2 Native-Only、Hybrid 和 OrbStack 各通过四组。每轮检查 13 个程序的实际 JIT 状态，WSL2 Hybrid 另对四种组合各复跑三轮。
+
+- **M01–M03**　LRU 和 Per-CPU LRU 向 8 个槽位写入 40 个键，核对保留值和各 CPU 的独立更新。RHASH 插入 192 项，删除奇数键后逐项核对。分配器异步补充期间允许有限次数重试。IPv4/IPv6 最长前缀匹配分别验证精确、父前缀、默认和未命中。数组和哈希外表各并发替换内表 32 次，读端检查同一次查询的两个字段始终来自同一版本。
+- **M04–M06**　Queue 和 Stack 各验证顺序、满时覆盖、peek 和 32 次并发命令响应。Bloom Filter 核对 65 个已插入值并统计 256 个未插入值的误判。Hash 和 Array 分批读回 31 项，包括末批 `ENOENT` 携带的值，检查部分成功、单项容量、错误指针及拒绝删除 Array。原生批量传输只覆盖这两种 Map，游标为 4 字节，参数和结果各须放入一个 64 KiB 帧（含协议头）。
+- **M07–M08**　显式运行 XDP、TC、socket filter 和 sleepable syscall 程序，检查报文、上下文回写、重复执行、副作用及短缓冲区。原生路径不接受 `BPF_F_TEST_XDP_LIVE_FRAMES`。两个统计 FD 依次关闭，三次读数为 64、128、128，运行时间先增长再保持不变。降权后无法启用统计。
+- **D01、D06**　共享 Array 第二页由用户写入 17，程序读出后写回 23，只读别名在冻结、关闭 FD 后保持可读。验证初始清零、越界、写入和执行权限。加载整型 BTF，按 ID 重开并比对原始字节。分别用 socket 两端、父子进程 pidfd、两个 cgroup FD 更新和删除本地存储，检查缺失 BTF、错误 FD 和编号复用。Native 的普通 slab 缓存不支持双字比较交换，本地存储在非 NMI 路径使用计入 Map 的非睡眠分配。程序侧存储 helper 见 P7b。
+- **兼容性回归**　原生加载同时传递 BTF 函数和行记录。教程测试在两个网络命名空间分别等待 IPv6 地址完成重复地址检测后才发包，避免把初始化期间的丢包计入结果。
 
 ### 构建与测试方法
 

@@ -35,9 +35,12 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 	union bpf_attr *attr = (void *)w->attr;
 	struct ukn_response resp;
 	u32 cmd = args[0], size = args[2], capacity, input;
-	void __user *arrays[4];
+	void __user *arrays[4] = {};
+	u32 batch_count = 0, batch_keys = 0;
+	u32 data_len = 0, ctx_len = 0, ctx_in = 0;
+	bool batch = false;
 	void __user *dest = NULL;
-	u64 map_ids = 0;
+	u64 map_ids = 0, btf_ptr = 0;
 	u32 map_count = 0;
 	int err;
 
@@ -72,6 +75,8 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		attr->query.link_ids = !!arrays[2];
 		attr->query.link_attach_flags = !!arrays[3];
 		break;
+	case BPF_BTF_GET_FD_BY_ID:
+	case BPF_ENABLE_STATS:
 	case BPF_LINK_CREATE:
 	case BPF_LINK_UPDATE:
 	case BPF_LINK_DETACH:
@@ -83,7 +88,11 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 	case BPF_PROG_ATTACH:
 	case BPF_PROG_DETACH:
 		break;
-	case BPF_PROG_LOAD:
+	case BPF_PROG_LOAD: {
+		u64 funcs = (u64)attr->func_info_cnt * attr->func_info_rec_size;
+		u64 lines = (u64)attr->line_info_cnt * attr->line_info_rec_size;
+		u32 off;
+
 		if (attr->insn_cnt > UKN_BPF_BYTES / sizeof(struct bpf_insn))
 			return -E2BIG;
 		w->first = attr->insn_cnt * sizeof(struct bpf_insn);
@@ -95,6 +104,14 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		if (err < 0)
 			return err;
 		w->second = err;
+		off = w->first + w->second;
+		if (funcs > UKN_BPF_BYTES - off || lines > UKN_BPF_BYTES - off - funcs)
+			return -E2BIG;
+		if ((funcs && copy_from_user(w->bytes + off, u64_to_user_ptr(attr->func_info), funcs)) ||
+		    (lines && copy_from_user(w->bytes + off + funcs, u64_to_user_ptr(attr->line_info), lines)))
+			return -EFAULT;
+		w->second += funcs + lines;
+		attr->func_info = attr->line_info = 0;
 		/* Large libbpf buffers are fine. The guest reports ENOSPC and
 		 * log_true_size if the actual log cannot fit in a reply.
 		 */
@@ -104,9 +121,79 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		if (w->output && !dest)
 			return -EFAULT;
 		attr->insns = attr->license = attr->log_buf = 0;
-		if (attr->func_info || attr->line_info || attr->fd_array || attr->core_relos)
+		if (attr->fd_array || attr->core_relos)
 			return -EOPNOTSUPP;
 		break;
+	}
+	case BPF_BTF_LOAD:
+		if (attr->btf_size > UKN_BPF_BYTES)
+			return -E2BIG;
+		w->first = attr->btf_size;
+		if (copy_from_user(w->bytes, u64_to_user_ptr(attr->btf), w->first))
+			return -EFAULT;
+		dest = u64_to_user_ptr(attr->btf_log_buf);
+		attr->btf_log_size = min_t(u32, attr->btf_log_size, UKN_BPF_BYTES);
+		w->output = attr->btf_log_size;
+		if (w->output && !dest)
+			return -EFAULT;
+		attr->btf = attr->btf_log_buf = 0;
+		break;
+	case BPF_PROG_TEST_RUN:
+		if (size < offsetofend(union bpf_attr, test.duration))
+			return -EINVAL;
+		data_len = attr->test.data_size_out;
+		ctx_len = attr->test.ctx_size_out;
+		ctx_in = attr->test.ctx_size_in;
+		if ((u64)attr->test.data_size_in + ctx_in > UKN_BPF_BYTES ||
+		    (u64)data_len + ctx_len + ctx_in > UKN_BPF_BYTES)
+			return -E2BIG;
+		if (!!attr->test.ctx_in != !!ctx_in || !!attr->test.ctx_out != !!ctx_len ||
+		    !!attr->test.data_out != !!data_len)
+			return -EINVAL;
+		w->first = attr->test.data_size_in;
+		w->second = ctx_in;
+		w->output = data_len + ctx_len + ctx_in;
+		arrays[0] = u64_to_user_ptr(attr->test.data_out);
+		arrays[1] = u64_to_user_ptr(attr->test.ctx_out);
+		arrays[2] = u64_to_user_ptr(attr->test.ctx_in);
+		if (copy_from_user(w->bytes, u64_to_user_ptr(attr->test.data_in), w->first) ||
+		    (ctx_in && copy_from_user(w->bytes + w->first, arrays[2], ctx_in)))
+			return -EFAULT;
+		attr->test.data_in = attr->test.data_out = 0;
+		attr->test.ctx_in = attr->test.ctx_out = 0;
+		break;
+	case BPF_MAP_LOOKUP_BATCH:
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH:
+	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_DELETE_BATCH:
+		if (size < offsetofend(union bpf_attr, batch.map_fd))
+			return -EINVAL;
+		batch = true;
+		batch_count = attr->batch.count;
+		arrays[0] = u64_to_user_ptr(attr->batch.in_batch);
+		arrays[1] = u64_to_user_ptr(attr->batch.out_batch);
+		arrays[2] = u64_to_user_ptr(attr->batch.keys);
+		arrays[3] = u64_to_user_ptr(attr->batch.values);
+		attr->batch.in_batch = !!arrays[0];
+		attr->batch.out_batch = attr->batch.keys = attr->batch.values = 0;
+		err = bpf_map_layout(b, w);
+		if (err)
+			return err;
+		batch_keys = w->batch_keys;
+		if (w->output) {
+			if (w->output < sizeof(u32) || batch_keys > w->output - sizeof(u32) ||
+			    (w->first && w->first != sizeof(u32)) || w->second)
+				return -EPROTO;
+			if (batch_count && (!arrays[1] || !arrays[2] || !arrays[3]))
+				return -EFAULT;
+			if (w->first && copy_from_user(w->bytes, arrays[0], w->first))
+				return -EFAULT;
+		} else if ((w->first && copy_from_user(w->bytes, arrays[2], w->first)) ||
+			   (w->second && copy_from_user(w->bytes + w->first, arrays[3], w->second))) {
+			return -EFAULT;
+		}
+		break;
+	case BPF_MAP_LOOKUP_AND_DELETE_ELEM:
 	case BPF_MAP_LOOKUP_ELEM:
 	case BPF_MAP_UPDATE_ELEM:
 	case BPF_MAP_DELETE_ELEM:
@@ -137,6 +224,27 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		 */
 		if (copy_from_user(w->bytes, dest, w->output))
 			return -EFAULT;
+		if (w->output == sizeof(struct bpf_btf_info)) {
+			struct bpf_btf_info *info = (void *)w->bytes;
+
+			if (info->btf_size) {
+				if (!info->btf)
+					return -EFAULT;
+				if (info->btf_size > UKN_BPF_BYTES - sizeof(*info))
+					return -E2BIG;
+				btf_ptr = info->btf;
+				info->btf = 0;
+				w->output += info->btf_size;
+				info->btf_size = 0;
+				w->layout = UKN_BPF_BTF_INFO;
+			}
+		}
+		if (btf_ptr) {
+			if (memchr_inv(w->bytes, 0, sizeof(struct bpf_btf_info)))
+				return -EOPNOTSUPP;
+			attr->info.info = 0;
+			break;
+		}
 		if (w->output >= offsetofend(struct bpf_prog_info, map_ids)) {
 			struct bpf_prog_info *info = (void *)w->bytes;
 
@@ -171,7 +279,39 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		if (resp.len < sizeof(*w) || resp.len - sizeof(*w) > capacity ||
 		    resp.len != sizeof(*w) + w->output)
 			err = -EPROTO;
-		else if (cmd == BPF_PROG_QUERY) {
+		else if (batch) {
+			u32 count = attr->batch.count;
+
+			if (count > batch_count || w->output != capacity)
+				return -EPROTO;
+			if (capacity && count && (!resp.result || resp.result == -ENOENT ||
+						  resp.result == -ENOSPC)) {
+				u32 values = capacity - sizeof(u32) - batch_keys;
+
+				if (copy_to_user(arrays[1], w->bytes, sizeof(u32)) ||
+				    copy_to_user(arrays[2], w->bytes + 4, batch_keys / batch_count * count) ||
+				    copy_to_user(arrays[3], w->bytes + 4 + batch_keys, values / batch_count * count))
+					return -EFAULT;
+			}
+			if (put_user(count, &user->batch.count))
+				return -EFAULT;
+		} else if (cmd == BPF_PROG_TEST_RUN) {
+			u32 data = attr->test.data_size_out;
+			u32 ctx = attr->test.ctx_size_out;
+
+			if (w->output != capacity)
+				return -EPROTO;
+			if ((data_len && copy_to_user(arrays[0], w->bytes, min(data, data_len))) ||
+			    (ctx_len && copy_to_user(arrays[1], w->bytes + data_len, min(ctx, ctx_len))) ||
+			    (ctx_in && !w->first &&
+			     copy_to_user(arrays[2], w->bytes + data_len + ctx_len, ctx_in)) ||
+			    put_user(data, &user->test.data_size_out) ||
+			    put_user(attr->test.retval, &user->test.retval) ||
+			    put_user(attr->test.duration, &user->test.duration) ||
+			    (size >= offsetofend(union bpf_attr, test.ctx_size_out) &&
+			     put_user(ctx, &user->test.ctx_size_out)))
+				return -EFAULT;
+		} else if (cmd == BPF_PROG_QUERY) {
 			u32 stride = capacity / 4;
 			u32 bytes = min_t(u32, stride / sizeof(u32), attr->query.count) * sizeof(u32);
 			int i;
@@ -185,6 +325,18 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 			    put_user(attr->query.attach_flags, &user->query.attach_flags) ||
 			    (size >= offsetofend(union bpf_attr, query.revision) &&
 			     put_user(attr->query.revision, &user->query.revision)))
+				return -EFAULT;
+		} else if (cmd == BPF_OBJ_GET_INFO_BY_FD && btf_ptr) {
+			struct bpf_btf_info *info = (void *)w->bytes;
+			u32 bytes;
+
+			if (w->output != capacity)
+				return -EPROTO;
+			bytes = min_t(u32, info->btf_size, capacity - sizeof(*info));
+			info->btf = btf_ptr;
+			if (copy_to_user(u64_to_user_ptr(btf_ptr), info + 1, bytes) ||
+			    copy_to_user(dest, info, sizeof(*info)) ||
+			    put_user(sizeof(*info), &user->info.info_len))
 				return -EFAULT;
 		} else if (cmd == BPF_OBJ_GET_INFO_BY_FD && map_count) {
 			struct bpf_prog_info *info = (void *)w->bytes;
@@ -204,12 +356,16 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 		else if (cmd == BPF_OBJ_GET_INFO_BY_FD &&
 			 put_user(w->output, &user->info.info_len))
 			err = -EFAULT;
+		else if (cmd == BPF_BTF_LOAD && size >= offsetofend(union bpf_attr, btf_log_true_size) &&
+			 put_user(w->log_true_size, &user->btf_log_true_size))
+			err = -EFAULT;
 		else if (cmd == BPF_PROG_LOAD && size >= offsetofend(union bpf_attr, log_true_size) &&
 			 put_user(w->log_true_size, &user->log_true_size))
 			err = -EFAULT;
 	}
 	if (resp.action == UKN_INSTALL_FD) {
-		if (cmd != BPF_MAP_CREATE && cmd != BPF_MAP_GET_FD_BY_ID &&
+		if (cmd != BPF_ENABLE_STATS && cmd != BPF_BTF_LOAD && cmd != BPF_BTF_GET_FD_BY_ID &&
+		    cmd != BPF_MAP_CREATE && cmd != BPF_MAP_GET_FD_BY_ID &&
 		    cmd != BPF_PROG_LOAD && cmd != BPF_PROG_GET_FD_BY_ID &&
 		    cmd != BPF_LINK_CREATE && cmd != BPF_LINK_GET_FD_BY_ID && cmd != BPF_OBJ_GET)
 			err = -EPROTO;

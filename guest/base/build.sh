@@ -180,7 +180,7 @@ for t in kwtest kwbench kwrec kwcap; do
 		tools="${KSRC:?Native guest tests require a kernel checkout}/tools"
 		extra=(-DKW_NATIVE_TESTS -I"$tools/lib/bpf" "$guest/src/test/kwbpf.c"
 		       "$guest/src/test/kwring.c" "$guest/src/test/kwjit.c" "$guest/src/test/kwxdp.c"
-		       "$guest/src/test/kwhooks.c" "$guest/src/test/kwxsk.c" -Wl,--gc-sections)
+		       "$guest/src/test/kwhooks.c" "$guest/src/test/kwxsk.c" "$guest/src/test/kwmaps.c" -Wl,--gc-sections)
 		mkdir -p "$out/libbpf"
 		for unit in bpf ringbuf libbpf libbpf_utils; do
 			"${cc_guest[@]}" -ffunction-sections -fdata-sections \

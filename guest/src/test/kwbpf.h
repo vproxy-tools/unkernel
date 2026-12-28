@@ -21,5 +21,6 @@ int kwdirect_checks(int jit);
 int kwhooks_checks(int jit, int native);
 int execution_mode(int fd, enum bpf_prog_type type, int jit);
 int kwbpf_basic_checks(int jit);
+int kwmaps_checks(int jit);
 
 #endif

@@ -65,6 +65,20 @@ static int verify_proxy(int jit)
 	CHECK(bpf(BPF_MAP_LOOKUP_ELEM, &elem) == -1 && errno == EBADF);
 	elem.map_fd = copy;
 	CHECK(!bpf(BPF_MAP_LOOKUP_ELEM, &elem) && value == 0);
+	union bpf_attr batch = { .batch = { .map_fd = copy, .count = UINT32_MAX,
+		.keys = (uintptr_t)&key, .values = (uintptr_t)&value } };
+	CHECK(bpf(BPF_MAP_UPDATE_BATCH, &batch) == -1 && errno == E2BIG);
+	union bpf_attr btf = { .btf = 1, .btf_size = UINT32_MAX };
+	CHECK(bpf(BPF_BTF_LOAD, &btf) == -1 && errno == E2BIG);
+	btf.btf_size = 64;
+	CHECK(bpf(BPF_BTF_LOAD, &btf) == -1 && errno == EFAULT);
+	prog.func_info = 1;
+	prog.func_info_cnt = UINT32_MAX;
+	prog.func_info_rec_size = sizeof(struct bpf_func_info);
+	CHECK(bpf(BPF_PROG_LOAD, &prog) == -1 && errno == E2BIG);
+	prog.func_info_cnt = 1;
+	CHECK(bpf(BPF_PROG_LOAD, &prog) == -1 && errno == EFAULT);
+	prog.func_info = prog.func_info_rec_size = prog.func_info_cnt = 0;
 	elem.key = 1;
 	CHECK(bpf(BPF_MAP_UPDATE_ELEM, &elem) == -1 && errno == EFAULT);
 	elem.key = (uintptr_t)&key;
@@ -83,6 +97,11 @@ static int verify_proxy(int jit)
 	CHECK(fd == map && fcntl(fd, F_GETFD) == FD_CLOEXEC && strstr(log, "processed"));
 	CHECK(log[4095] == 'x');
 	CHECK(!execution_mode(fd, BPF_PROG_TYPE_SOCKET_FILTER, jit));
+	union bpf_attr run = { .test = { .prog_fd = fd, .data_size_in = 64, .data_in = 1,
+		.ctx_size_out = UINT32_MAX, .ctx_out = 1 } };
+	CHECK(bpf(BPF_PROG_TEST_RUN, &run) == -1 && errno == E2BIG);
+	run.test.ctx_size_out = run.test.ctx_out = 0;
+	CHECK(bpf(BPF_PROG_TEST_RUN, &run) == -1 && errno == EFAULT);
 	elem.map_fd = fd;
 	CHECK(bpf(BPF_MAP_LOOKUP_ELEM, &elem) == -1 && errno == EINVAL);
 	int pair[2];
@@ -120,6 +139,7 @@ int main(int argc, char **argv)
 	CHECK(!kwbpf_basic_checks(jit));
 	CHECK(!verify_proxy(jit));
 	CHECK(!kwring_checks(jit));
+	CHECK(!kwmaps_checks(jit));
 	CHECK(!fixed_layout());
 	puts("RB-05 native libbpf consumer OK");
 	CHECK(!kwhooks_checks(jit, 1));

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "kwxdp.h"
 #include <linux/if_xdp.h>
+#include <linux/if_addr.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -241,6 +242,34 @@ static int trial(int jit, int idx, int source, enum variant binary, int custom, 
 	return 0;
 }
 
+/* Like testenv, wait for DAD in each namespace. Carrier alone says
+ * nothing about pending IPv6 address configuration on the peer. */
+static int addresses_ready(const char *dev)
+{
+	for (int n = 0; n < 80; n++) {
+		FILE *fp = fopen("/proc/net/if_inet6", "r");
+		char address[33], name[16];
+		unsigned idx, prefix, scope, flags;
+		int global = 0, pending = 0;
+		CHECK(fp);
+		while (fscanf(fp, "%32s%x%x%x%x%15s", address, &idx, &prefix,
+			      &scope, &flags, name) == 6) {
+			if (strcmp(dev, name))
+				continue;
+			CHECK(!(flags & IFA_F_DADFAILED));
+			pending |= flags & IFA_F_TENTATIVE;
+			global |= !scope;
+		}
+		fclose(fp);
+		if (global && !pending) {
+			printf("T01 %s IPv6 ready after %d checks\n", dev, n + 1);
+			return 0;
+		}
+		usleep(100000);
+	}
+	return -1;
+}
+
 static int tool(char **args)
 {
 	pid_t pid = fork();
@@ -257,6 +286,8 @@ static int tool(char **args)
 			args[2] = args[0];
 			args += 2;
 		}
+		if (!strcmp(args[0], "wait-ipv6"))
+			_exit(!!addresses_ready(args[1]));
 		execv(args[0], args);
 		perror(args[0]);
 		_exit(127);
@@ -277,8 +308,8 @@ static int testenv(int guest)
 	RUN("ip", "-n", "test", "link", "set", "lo", "up");
 	RUN("ip", "link", "set", "lab", "up");
 	RUN("ip", "-n", "test", "link", "set", "veth0", "up");
-	RUN("ip", "addr", "add", "fd00:1::1/64", "dev", "lab", "nodad");
-	RUN("ip", "-n", "test", "addr", "add", "fd00:1::2/64", "dev", "veth0", "nodad");
+	RUN("ip", "addr", "add", "fd00:1::1/64", "dev", "lab");
+	RUN("ip", "-n", "test", "addr", "add", "fd00:1::2/64", "dev", "veth0");
 	RUN("ip", "neigh", "add", "fd00:1::2", "lladdr", "02:00:00:00:01:02",
 	    "dev", "lab", "nud", "permanent");
 	RUN("ip", "-n", "test", "neigh", "add", "fd00:1::1", "lladdr", "02:00:00:00:01:01",
@@ -301,6 +332,8 @@ static int testenv(int guest)
 		CHECK(i < 200);
 		usleep(10000);
 	}
+	RUN("wait-ipv6", "lab");
+	RUN("wait-ipv6", "-n", "test", "veth0");
 	RUN("ping", "-6", "-n", "-c", "3", "-i", "0.2", "-W", "2", "fd00:1::2");
 	RUN("ip", "netns", "del", "test");
 	puts("T01 netns/veth IPv6 neighbors and ping OK");

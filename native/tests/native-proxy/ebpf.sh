@@ -16,7 +16,7 @@ for unit in bpf ringbuf libbpf libbpf_utils; do
 done
 cc -static -O2 -Wall -Wextra -Werror -Iguest/src/test -I"$tools/lib/bpf" \
     -I"$tools/include/uapi" -idirafter "$tools/include" native/tests/native-proxy/ebpf.c guest/src/test/kwbpf.c \
-    guest/src/test/kwring.c guest/src/test/kwhooks.c guest/src/test/kwxdp.c guest/src/test/kwxsk.c \
+    guest/src/test/kwring.c guest/src/test/kwhooks.c guest/src/test/kwxdp.c guest/src/test/kwxsk.c guest/src/test/kwmaps.c \
     -Wl,--gc-sections "${objects[@]}" -o "$tmp/ebpf"
 maps=/sys/module/unkernel/parameters/active_maps
 before=$(<"$maps")
