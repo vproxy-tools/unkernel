@@ -311,7 +311,8 @@ int validate_rw_range(const uk_arena_t *a, uint64_t gpa, uint64_t len);
 void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...);
 
 /* Arena helpers (native/memory/arena.c) */
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, int want_code,
+#define UK_BPF_FAR_PREFIX (UK_BPF_POOL_BYTES + (128U << 20))
+uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, uint32_t flags,
                            char *err, uint64_t err_cap);
 void        uk_arena_ref(uk_arena_t *arena);
 void        uk_arena_unref(uk_arena_t *arena);

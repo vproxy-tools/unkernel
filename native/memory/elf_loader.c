@@ -374,7 +374,7 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
 
     int force_high = (cfg->flags & UK_CFG_FLAG_FORCE_HIGH_ARENA) != 0;
     arena = uk_arena_alloc(cfg->memory_bytes, img_info.thread_size, force_high,
-                           (cfg->flags & UK_CFG_FLAG_BPF_JIT) != 0, err, err_cap);
+                           cfg->flags, err, err_cap);
     if (!arena)
         goto cleanup;
 

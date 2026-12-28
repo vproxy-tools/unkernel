@@ -280,7 +280,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
     if (ebpf) {
         cfg.flags |= UK_CFG_FLAG_BPF_JIT; /* never granted on iOS */
-        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-ring";
+        cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
     }
     if (probe) {
         if (!strcmp(probe, "smp4") || !strcmp(probe, "order4")) {
@@ -345,6 +345,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                                                                          "Brought up 1 node, 2 CPUs"));
             REQUIRE(!pressure || strstr(c.log, "MEMORY_OK"));
             REQUIRE(!ebpf || (strstr(c.log, "BPF code pool disabled OK") &&
+                              strstr(c.log, "ok   ebpf JIT policy") &&
                               strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
             REQUIRE(pressure || probe || (smp || ebpf ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :

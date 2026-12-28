@@ -34,7 +34,7 @@ static int target(int len)
 {
 	/* Keep a callee-saved register live across a real helper call. */
 	const struct bpf_insn prog[] = {
-		MOV(6, len), CALL(ktime_get_ns),
+		MOV(6, len), CALL(get_smp_processor_id),
 		INSN(BPF_ALU64 | BPF_MOV | BPF_X, 0, 6, 0, 0), EXIT_INSN,
 	};
 	return load(BPF_PROG_TYPE_SOCKET_FILTER, prog, COUNT(prog));
