@@ -5134,6 +5134,8 @@ int main(int argc, char **argv)
 			CHECK(!kwbpf_checks(0), "ebpf interpreter");
 		if (strcmp(argv[1], "ebpf"))
 			CHECK(!kwring_checks(jit), "ebpf ring buffer");
+		extern int kwmaps_checks(int jit);
+		CHECK(!kwmaps_checks(jit), "ebpf maps");
 		seccomp_checks();
 		goto done;
 	}

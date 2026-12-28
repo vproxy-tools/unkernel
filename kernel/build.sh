@@ -122,7 +122,7 @@ esac
 # Keep the exact kernel revision in step with the host ABI.
 LINUX_REPO="${LINUX_REPO:-https://github.com/vproxy-tools/unkernel-linux.git}"
 LINUX_BRANCH=linux-7.3.4
-LINUX_COMMIT=8fe0965da484079837dea9f760c8df5731df0fdf
+LINUX_COMMIT=386e71c0d9b8be4c0f1234619687277852f9d8c6
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
@@ -402,6 +402,7 @@ build_native() {
 	"${k[@]}" "${frags[@]}"
 	# Apply last so SMP's reduced cgroup filter is replaced on Native only.
 	local bpf="$root/kernel/native-bpf.config"
+	command -v pahole >/dev/null || { echo "Native BTF requires pahole" >&2; return 1; }
 	"$ksrc/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$bpf"
 	"${k[@]}" olddefconfig
 	frags+=("$bpf")
@@ -431,7 +432,7 @@ build_native() {
 		out_elf=irq-fail.elf
 	fi
 	"${k[@]}" vmlinux 2>&1 | tee "$out/build.log"
-	if grep -i 'warning: modpost:' "$out/build.log"; then return 1; fi
+	if grep -iE 'warning: modpost:|WARN: resolve_btfids:' "$out/build.log"; then return 1; fi
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
 	if [[ "$variant" == up && -n "$emulator" ]]; then
@@ -439,7 +440,9 @@ build_native() {
 			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"
 	fi
-	cp "$out/vmlinux" "$dest/$out_elf"
+	# Keep DWARF in the build tree. The guest needs the allocated BTF
+	# sections and the loader still uses the ELF symbol table.
+	llvm-objcopy --strip-debug "$out/vmlinux" "$dest/$out_elf"
 	echo "native kernel ($variant): $dest/$out_elf"
 }
 

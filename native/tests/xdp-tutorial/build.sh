@@ -24,8 +24,16 @@ trap 'rm -f "$uapi/uapi"; rmdir "$uapi"' EXIT
 ln -s /usr/include "$uapi/uapi"
 clang -O2 -g -target bpf -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
       -I"$uapi" -c "${KSRC:-$HOME/unkernel-linux}/samples/bpf/xdp2skb_meta_kern.c" -o "$d/meta.o"
+# A prebuilt skeleton lets both Linux ABIs exercise byte-identical CO-RE relocations.
+if [[ -n ${KW_CORE_SKEL:-} ]]; then
+    cp "$KW_CORE_SKEL" "$d/kwcore.skel.h"
+else
+    clang -O2 -g -target bpfel -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
+          -c "$here/kwcore.bpf.c" -o "$d/kwcore.bpf.o"
+    "${BPFTOOL:-bpftool}" gen skeleton "$d/kwcore.bpf.o" name kwcore > "$d/kwcore.skel.h"
+fi
 cc -O2 -I"$src/lib/install/include" -ffunction-sections -Wall -Wextra -Wno-unused-function -Werror \
-   -Iguest/src/test -Wl,--gc-sections "$here/runner.c" "$here/lessons.c" guest/src/test/kwbpf.c \
+   -Iguest/src/test -I"$d" -Wl,--gc-sections "$here/runner.c" "$here/lessons.c" "$here/core.c" guest/src/test/kwbpf.c \
    -L"$src/lib/install/lib" -l:libbpf.a -lelf -lz -o "$d/check"
 cc -O2 -shared -fPIC -Wall -Wextra -Werror "$here/umem.c" -ldl -o "$d/umem.so"
 cp "$src/advanced03-AF_XDP/"{af_xdp_user,af_xdp_kern.o} "$d/"
