@@ -400,6 +400,11 @@ build_native() {
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE="$arch"
 		KW_INCLUDE="$root/include" KWEMU="$emulator" -j"$jobs")
 	"${k[@]}" "${frags[@]}"
+	# Apply last so SMP's reduced cgroup filter is replaced on Native only.
+	local bpf="$root/kernel/native-bpf.config"
+	"$ksrc/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$bpf"
+	"${k[@]}" olddefconfig
+	frags+=("$bpf")
 	check_config "$out" "${frags[@]}"
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
 	if [[ $arch == x86_64 && -z "$emulator" ]]; then

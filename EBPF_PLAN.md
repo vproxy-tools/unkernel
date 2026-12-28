@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　已完成源码评估、独立目标文件试编译和部分链接。尚未完成内核集成、启动或 JIT 执行验证。驱动级 XDP 和各挂载点测试均处于计划阶段。
+**状态**　Native 已接入 P0 的 eBPF 解释器和 guest 测试。JIT 仍处于试编译阶段。Ring Buffer、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -15,7 +15,7 @@
 
 JIT 跟随内核的机器码目标。x86-64 Hybrid 即使运行 AArch64 用户程序，也应选择 x86-64 JIT。避免用 guest ELF、`uname` 或 `CONFIG_KW_X64_ABI` 推断 JIT 目标。
 
-当前 UP 已有 BPF 解释器供 seccomp 使用。SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。两个配置均未启用通用 `CONFIG_BPF_SYSCALL`，架构也未选择 `HAVE_EBPF_JIT`。
+Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`，保留 seccomp。架构尚未选择 `HAVE_EBPF_JIT`。Wasm 继续使用原始配置，SMP 的 `CONFIG_BPF_CGDEV_ONLY` 仅提供容器设备过滤所需的有限接口。
 
 ### 首版交付后的能力边界
 
@@ -84,7 +84,7 @@ JIT 跟随内核的机器码目标。x86-64 Hybrid 即使运行 AArch64 用户�
 
 ### 3.1 配置与解释器
 
-由 [kernel/build.sh](kernel/build.sh) 仅为 Native 构建追加配置片段。SMP 片段先合并，eBPF 片段最后覆盖设备过滤精简配置。沿用 `check_config`，每次检查最终的 `$out/.config`。
+由 [kernel/build.sh](kernel/build.sh) 仅为 Native 构建追加 [native-bpf.config](kernel/native-bpf.config)。SMP 片段先合并，eBPF 片段最后覆盖设备过滤精简配置。运行 `olddefconfig` 后由 `check_config` 检查所有片段在 `$out/.config` 中的最终取值。
 
 ```kconfig
 CONFIG_BPF_SYSCALL=y
@@ -497,6 +497,28 @@ TX    用户填充 UMEM → TX 环 → sendto/poll → xsk_generic_xmit → skb 
 | P7e | P2/P3/P4 和 P7a–P7d 集成，完成第 8.6 节全矩阵 | 按架构、UP/SMP、用户程序路径和实际执行模式提交逐项结果。iOS 真机通过无需 JIT 的用例及 JIT 专用程序拒绝测试。不得用模拟用户程序替代 Linux 原生代理结果 |
 
 P7a–P7d 根据依赖提前实施，编号用于跟踪验收，均无需等待 AF_XDP 完成。P7e 是首版交付的必要条件。
+
+### P0　解释器验收
+
+[kwbpf.c](guest/src/test/kwbpf.c) 仅随 Native 测试镜像链接进 `kwtest`。以 `console=hvc0 rdinit=/usr/bin/kwtest -- ebpf` 启动独立 VM，在 PID 1 中用原始 `bpf()` 系统调用验证以下行为。
+
+1. 仅有 `exit` 的非法程序返回 `EACCES`，日志指出 R0 未初始化。Hash 和 Array 更新后读回预期值，删除 Hash 键后查询得到 `ENOENT`。
+2. socket filter 挂上后关闭程序 FD，程序仍可通过 helper 查询 Array。更新元素前后分别放行、丢弃数据报，解绑后恢复收包。cgroup v2 device 程序使打开 `/dev/null` 从成功变为 `EPERM`，解绑后恢复。
+3. 两个程序分别查询 `BPF_OBJ_GET_INFO_BY_FD`，检查程序类型、ID、翻译长度和 `jited_prog_len=0`。再运行现有 seccomp 的 filter、kill、strict 回归。宿主同时检查用例标记、失败计数、SMP 实际 CPU 数、栈保护和关机状态。
+
+桌面宿主构建库和内核后运行 `node native/build.mjs test-c`。OrbStack 运行 `native/linux-arm64.sh test-c`。iOS 使用同一对 AArch64 ELF，设置开发团队和设备后分别运行 `hosts/ios/build.sh up --reuse-elf`、`hosts/ios/build.sh smp --reuse-elf` 和 `hosts/ios/device.sh ebpf`。x86-64 Native-Only 单独执行 Linux 启动回归，原生进程的 `bpf()` 转发在 P4 验收。
+
+**实测（2026-12-28）**　Linux 7.3.4，Clang 21.1.8，Zig 0.16。每个平台每种配置各启动一次独立的 eBPF 测试 VM。下表 10 组均返回零失败，socket filter 与 cgroup device 的翻译长度分别为 72、16 字节，JIT 长度均为 0。对照组使用未合并 Native 片段的 x86-64 Hybrid 内核，非法程序加载在 UP 上返回 `ENOSYS`，在 SMP 上返回 `EINVAL`，均未进入通用验证器，原有 seccomp 检查均通过。
+
+| 宿主 | 内核 | UP | SMP（2 vCPU） |
+| --- | --- | --- | --- |
+| WSL2 Ubuntu 26.04、Windows x64 26200 | x86-64 Hybrid | 均通过 | 均通过 |
+| OrbStack Linux arm64、macOS 26.6.2 | AArch64 | 均通过 | 均通过 |
+| iPhone SE 第三代，iOS 27.0.1，256 MiB guest RAM | 同一 AArch64 ELF 转为签名 Framework | 通过 | 通过 |
+
+三端 AArch64 输入 ELF 的 SHA-256 一致。UP 为 `c01961a2682eea8f333493eb6d2f2deab95346f9f954f2b8939b94269f9b4913`，SMP 为 `b1aff7753754ff715a7fbab200440e45388541afa98ffe40d59808bc7d3f384a`。此时未编入 JIT，运行时禁用策略仍须在 P3 验证。
+
+另在 WSL2 加载匹配宿主的 `unkernel.ko` 后运行 `native/tests/native-proxy/native-only-p3.sh`。x86-64 Native-Only UP 和双核 SMP 完成启动，模式选择、系统调用 ABI、多线程 exec 和 exit_group 回归均通过。六份 Native ELF 均通过最终配置和未解析符号检查。
 
 ### 构建与测试方法
 
