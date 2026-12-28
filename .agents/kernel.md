@@ -20,19 +20,23 @@ prepare the external cache and print its path. The cache is shared by
 Native and Wasm builds. Keep it clean and detached at the selected revision.
 `LINUX_REPO` can point to a mirror with the same branch and commits.
 
-Clone a separate development checkout once. Run the build from this repository.
+You may edit the upstream repository directly in a local checkout.
+Prefer `~/unkernel-linux` and reuse it if present. Run the build from this
+repository with `KSRC` pointing to that checkout to test local changes.
 
 ```sh
+# Clone once if needed.
 git clone --branch linux-7.3.4 https://github.com/vproxy-tools/unkernel-linux.git "$HOME/unkernel-linux"
 KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
 ```
 
-- Commit kernel changes in `unkernel-linux` with a kernel-style subject.
+- Commit kernel changes in `unkernel-linux` as needed with a kernel-style subject.
+  You can keep commits local until the feature is stable.
   Keep the original author and attribution trailers when reworking commits.
   `arch/wasm` grew from Joel Severin's linux-wasm port. Preserve his
   `Co-developed-by` trailer and the authorship of the virtio-gpu backports,
   Greg Bell's BPF arena change and minchenlee's FUSE readdir change.
-- After the commit is available on the branch, update `LINUX_COMMIT` in
+- Once the commit is available on the upstream branch, update `LINUX_COMMIT` in
   `kernel/build.sh` to its full ID. Test without `KSRC` to verify the pin.
   Change `LINUX_BRANCH` when moving to a new Linux version.
 - Kbuild runs the toolchain through
@@ -66,7 +70,7 @@ KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
 
 `include/kw_emu.h` is the source of truth; the kernel's copy is
 `arch/wasm/include/asm/kw_emu.h`. The build checks that they match.
-Update both copies together and advance the kernel pin.
+Update both copies together and advance the kernel pin once the commit is upstream.
 
 - `KW_ABI_VERSION` is 4. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to

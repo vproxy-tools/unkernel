@@ -31,11 +31,14 @@ git -C "$(kernel/build.sh source)" rev-parse HEAD
 KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
 ```
 
-For development, point `KSRC` at an existing external Git checkout. The
-build uses its current state, including local edits, and leaves its branch
-and files alone. Keep both copies of `kw_emu.h` in sync. To adopt an update,
-set `LINUX_COMMIT` to the full commit ID once it is available on the branch,
-then build without `KSRC`.
+For development, we recommend cloning the upstream `linux-7.3.4` branch
+to `~/unkernel-linux` or reusing an existing checkout. You can edit it
+directly and point `KSRC` at it. The build uses local edits and leaves
+the branch and files alone. Keep both copies of `kw_emu.h` in sync.
+
+Commit in `unkernel-linux` as needed. You can wait until the feature is
+stable to push. Once the commit is available on the upstream branch, set
+`LINUX_COMMIT` to its full ID and build without `KSRC`.
 
 ## Build
 
