@@ -69,7 +69,7 @@ Native UP 和 SMP 均启用通用 `CONFIG_BPF_SYSCALL` 与 `CONFIG_CGROUP_BPF`�
 | `kernel/bpf/ringbuf.c` | Native flat 内存下适配分配、释放、计费、双向跨尾处理和用户映射 | 保留 helper、记录格式、并发控制、通知机制和 libbpf 接口 |
 | `mm/execmem.c`、`mm/vmalloc-flat.c` | 处理 flat vmalloc 下的代码分配和回收 | 优先在端口提供专用实现 |
 | `drivers/net/kwnet.c` | RX 队列注册、驱动级 XDP、发送与重定向、统计 | 改动集中在 kwnet，复用网络核心和现有宿主帧接口 |
-| `net/xdp/xdp_umem.c`、`mm/vmalloc-flat.c` | AF_XDP 只接受 guest 物理连续的 UMEM | 复用上游地址运算、XSKMAP 和四个环，按需增加注册前置检查 |
+| `net/xdp/xdp_umem.c`、`xsk_queue.c`、`xsk.c` | AF_XDP 只接受 guest 物理连续的 UMEM，四环使用独占页 | 复用上游地址运算、XSKMAP、复制收发及 flat 映射，注册时核对页帧 |
 | 本仓库 [native/memory/](native/memory/)、[native/runtime/](native/runtime/) | 宿主代码内存、权限和指令缓存管理 | 按宿主平台实现 |
 | 本仓库 [native/module/](native/module/) 和内核 `arch/wasm/kernel/native_user.c`、`native_socket.h` | 原生进程系统调用转发 | 独立于 JIT 后端 |
 
@@ -296,7 +296,7 @@ SMP 的目标发送可能来自任意 CPU。复用 CPU 0 工作项或增加有�
 
 ### 7.4 AF_XDP 复制模式
 
-**试编译记录（2026-12-28）**　在第 3.1 节配置上启用 `XDP_SOCKETS` 和 `XDP_SOCKETS_DIAG`。Native x86-64 UP/SMP 均生成 `xsk.o`、`xdp_umem.o`、`xsk_queue.o`、`xskmap.o`、`xsk_buff_pool.o` 和 `xsk_diag.o`，现有 `net/core/xdp.o` 与 `drivers/net/kwnet.o` 同时编译通过。此项未覆盖完整链接、AArch64 编译或运行时收发。
+**配置**　[Native 配置片段](kernel/native-bpf.config)启用 `XDP_SOCKETS` 和 `XDP_SOCKETS_DIAG`，沿用上游 XSKMAP、复制模式和唤醒流程。第 9 节按用户程序路径记录验收结果。
 
 **首版范围**　支持 guest 内的 `AF_XDP / SOCK_RAW`、`XDP_COPY`、单设备队列 0、对齐的单缓冲区 UMEM 和 `BPF_MAP_TYPE_XSKMAP`。不包含跨 socket 共享 UMEM、多队列及非对齐 chunk。先用模拟执行的 AArch64 用户程序验证，再打通 Linux 原生进程代理。Generic XDP 可提前验证 socket 与映射，最终必须跑通 kwnet DRV 模式。两种挂载模式都可使用复制模式，均不以 JIT 为前提。参见 [Linux AF_XDP 文档](https://docs.kernel.org/networking/af_xdp.html)。
 
@@ -308,7 +308,7 @@ TX    用户填充 UMEM → TX 环 → sendto/poll → xsk_generic_xmit → skb 
 
 **UMEM 只接受 guest 物理连续页。** 应用提供页对齐的用户缓冲区，内核在 `XDP_UMEM_REG` 时固定页并检查页帧号是否按用户地址顺序连续递增。满足条件时，现有 `vmap()` 直接返回首页的内核地址，保留上游 `base + offset` 寻址。页帧不连续时注册返回 `ENOMEM`，不另建映射或复制缓冲区。此条件针对 guest 物理页，不要求宿主 RAM 的实际物理页连续。
 
-普通匿名 `mmap()` 只保证用户虚拟地址连续。因此大 UMEM 或内存碎片化时，即使剩余总内存充足，注册也可能失败。该限制在 bind 前生效，`XDP_COPY` 也适用。四个环由 `xsk_queue.c` 独立分配，经 `xsk_mmap()` 和 `remap_vmalloc_range()` 映射，不要求它们与 UMEM 相邻。
+普通匿名 `mmap()` 只保证用户虚拟地址连续。因此大 UMEM 或内存碎片化时，即使剩余总内存充足，注册也可能失败。该限制在 bind 前生效，`XDP_COPY` 也适用。flat 内核的 `vmalloc()` 可能分配 slab 对象。`xsk_queue.c` 为每个环单独调用 `alloc_pages_exact()`，分配清零、可独立映射的页，经 `xsk_mmap()` 和 `remap_vmalloc_range()` 映射。每个环受伙伴分配阶数限制，环与 UMEM 之间无需相邻。
 
 #### 实施步骤
 
@@ -633,6 +633,17 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 原配置以未合入 Native BPF 片段的内核运行 `xdp-control`，没有驱动统计，skb 数记为不可用。新配置的未挂载测量在完整测试后执行，重定向对端仍有程序。单轮短样本中 OrbStack 和 iOS 的未挂载吞吐明显低于独立启动的对照，需同一启动状态下多轮复测才能归因。代码池数字包含其他已加载和待回收程序。
 
 复测用 `node native/build.mjs test-ebpf`、`node --test test/native-xdp.test.ts` 和真机 `hosts/ios/device.sh ebpf`。设置 `UK_XDP_BUILD` 为绝对构建路径并选定当前动态库后，执行 `go -C hosts/go test -count=1 -run 'TestXDP(Device|Backends)' . ./internal/netdev`。WebTransport 需要测试 TAP。Linux 加载对应代理模块后执行 `bash native/tests/native-proxy/ebpf.sh`。
+
+### P6a　模拟 AArch64 用户程序的 AF_XDP 复制模式
+
+[kwxsk.c](guest/src/test/kwxsk.c) 使用系统调用和内核 UAPI，桌面由 `node native/build.mjs test-ebpf` 执行 `xsk` 和 `xsk-jit`，真机由 `hosts/ios/device.sh ebpf` 执行 `xsk`。通信对端是隔离的[二层测试设备](native/tests/uk_xdp_device.h)。此项只覆盖模拟用户程序。Linux 原生进程的地址共享和大块 UMEM 分配分别由 P6b 和 P6c 验收。
+
+2026-12-28，XSK-01 至 XSK-06 在 WSL2、Windows、OrbStack Linux 和 macOS 的 UP、双核 SMP 上通过解释器和 JIT 验证。iPhone SE 真机 iOS 27.0.1 在 UP、双核 SMP 上通过解释器验证，无代码池。真机和 OrbStack 使用相同的 AArch64 ELF，UP 的 SHA-256 为 `a40803606a5ea1a09956aa0c597d5c83d3c578b3ae80e3d0f9f6cabbef72b48c`，SMP 为 `b4e16c44b72c73c3d67a223ad20536890eb6679295508a612dec6e0923cb85d0`。测试程序的 `jited_prog_len` 在解释器为 0，x86-64 JIT 为 99，AArch64 JIT 为 128。每轮设备注入 112 帧，收到 90 个 TX，错误和待收均为 0。固定和释放累计数在注册测试后均为 50，整轮结束后均为 80。按 CPU 和执行模式分别重复，WSL2 共 40 轮，Windows 共 48 轮。
+
+- **XSK-01、03**　通过 netlink 核对 Generic 和 DRV 的模式与程序 ID，读取 `jited_prog_len`。显式 `XDP_COPY` 和默认绑定均检查 `XDP_OPTIONS`。程序按协议、标记和接收队列选择 XSKMAP。分别核对空槽、未选流量、错误设备、错误队列、换项和删除后的结果。拒绝共享 UMEM、非对齐 chunk、多缓冲区和强制零拷贝。
+- **XSK-02**　测试程序用特权 `pagemap` 选择页帧，以 `mremap` 排列四个连续页和两个倒序页，再读回核实。这只用于构造测试输入。两页锁页配额下，交替提交倒序页和部分不可访问的区间各 16 次，均返回 `ENOMEM`。同一 FD 随后成功注册两页，超过配额返回 `ENOBUFS`。四环检查 UAPI 偏移、初始值、越界和非法长度，另用九页 RX 环验证 TX 映射失败、关闭 FD 后两份共享映射仍然一致。
+- **XSK-04、05**　单页和四页 UMEM 分别验证 2048、4096 字节 chunk，遍历每个 chunk，覆盖仅 RX、仅 TX 和双向收发。两项的 RX、TX、COMPLETION 环反复回绕。等待 `XDP_STATISTICS` 报告 FILL 空、RX 满，COMPLETION 满时验证 `EAGAIN`，检查非法描述符、唤醒标志、poll 和 sendto 恢复。宿主逐字节校验实际 TX，用户程序独立核对每次完成地址。
+- **XSK-06**　验证网卡 down/up、关闭 FD 后解除映射、子进程被 SIGKILL 后重绑。读取 `/proc/vmstat` 的固定页计数，SMP 先通过 `stat_refresh` 汇总各 CPU 差值。
 
 ### 构建与测试方法
 

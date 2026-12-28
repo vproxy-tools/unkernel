@@ -271,6 +271,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     int abi = !strcmp(test, "abi");
     int ebpf = !strcmp(test, "ebpf");
     int original = !strcmp(test, "xdp-control");
+    int xsk = !strcmp(test, "xsk");
     int xdp = original || !strcmp(test, "xdp");
 
     const char *probe = !strncmp(test, "kwsock-", 7) ? test + 7 : NULL;
@@ -281,7 +282,10 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                                      "console=hvc0 rdinit=/init"};
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
-    if (xdp) {
+    if (xsk) {
+        ops.device_call = xdp_device;
+        cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- xsk";
+    } else if (xdp) {
         ops.device_call = xdp_device;
         cfg.cmdline = original ? "console=hvc0 rdinit=/usr/bin/kwtest -- xdp-control" :
                                  "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp";
@@ -361,11 +365,13 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                               strstr(c.log, "ok   ebpf JIT policy") &&
                               strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
-            if (xdp) {
+            if (xsk) {
+                REQUIRE(!vm->bpf_pool && xsk_peer_ok() && strstr(c.log, "ok   AF_XDP"));
+            } else if (xdp) {
                 REQUIRE(!vm->bpf_pool && xdp_peer_ok(original) && (original || strstr(c.log, "ok   BPF hooks")) &&
                         strstr(c.log, "ok   kwnet XDP"));
             }
-            REQUIRE(pressure || probe || (smp || ebpf || xdp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
+            REQUIRE(pressure || probe || (smp || ebpf || xdp || xsk ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&
                     strstr(c.log, "child=42")));
@@ -375,7 +381,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         const char *reply = probe ? kwsock_ack(c.log, e.kind == UK_EXIT_IDLE) : NULL;
         if (reply)
             c.input = reply;
-        if (!probe && !smp && !abi && !ebpf && !xdp && !sent && strstr(c.log, " # ")) {
+        if (!probe && !smp && !abi && !ebpf && !xdp && !xsk && !sent && strstr(c.log, " # ")) {
             c.input = "uname -m; echo pipe_ok | tr a-z A-Z; sh -c 'echo child=$((6*7))'; poweroff\n";
             if (pressure)
                 c.input = !strcmp(test, "cluster") ? "/pressure cluster; poweroff\n" :

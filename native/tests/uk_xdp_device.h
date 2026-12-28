@@ -54,7 +54,7 @@ static struct {
     uint8_t packet[8192];
     uint64_t cpu, copied, begin;
     unsigned samples;
-    unsigned count, length, sequence, fault, sent, received, bad, batch, ordinary;
+    unsigned count, length, sequence, fault, sent, received, bad, batch, ordinary, xsk;
 } peer;
 
 static int32_t xdp_device(void *ud, uk_device_req_t *req)
@@ -116,6 +116,14 @@ static int32_t xdp_device(void *ud, uk_device_req_t *req)
                 return -22;
             }
             uk_raise_irq_mask(peer.vm, 1U << 2);
+        } else if (p[13] == 0xbb) {
+            static const uint8_t hdr[] = {2,0,0,0,0,2, 2,0,0,0,0,1};
+            if (n != 64 + peer.xsk || memcmp(p, hdr, sizeof(hdr)))
+                peer.bad++;
+            for (size_t i = 14; i < n; i++)
+                if (p[i] != (uint8_t)(peer.xsk + i))
+                    peer.bad++;
+            peer.xsk++;
         } else if (p[13] == 0xb8) {
             if (p[14] != peer.ordinary++)
                 peer.bad++;
@@ -152,6 +160,12 @@ static int32_t xdp_device(void *ud, uk_device_req_t *req)
     default:
         return -19;
     }
+}
+
+static int xsk_peer_ok(void)
+{
+    printf("XSK peer rx=%u tx=%u errors=%u pending=%u\n", peer.received, peer.xsk, peer.bad, peer.count);
+    return peer.received == 112 && peer.xsk == 90 && !peer.bad && !peer.count && !peer.sent;
 }
 
 static int xdp_peer_ok(int original)

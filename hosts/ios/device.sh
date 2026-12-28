@@ -35,6 +35,8 @@ case "$1" in
             grep -q '^PASS ebpf' "$log/$v-ebpf.log"
             launch "$v-xdp" DEVICECTL_CHILD_CHECK=xdp
             grep -q '^PASS xdp' "$log/$v-xdp.log"
+            launch "$v-xsk" DEVICECTL_CHILD_CHECK=xsk
+            grep -q '^PASS xsk' "$log/$v-xsk.log"
         done ;;
     xdp-control)
         for v in up smp; do

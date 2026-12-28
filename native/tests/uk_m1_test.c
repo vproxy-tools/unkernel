@@ -127,13 +127,15 @@ int main(int argc, char **argv)
                                strcmp(argv[3], "ebpf") && strcmp(argv[3], "ebpf-ring") && strcmp(argv[3], "ebpf-pool") &&
                                strcmp(argv[3], "ebpf-core") && strcmp(argv[3], "ebpf-jit") &&
                                strcmp(argv[3], "ebpf-far") && strcmp(argv[3], "xdp") && strcmp(argv[3], "xdp-jit") &&
-                               strcmp(argv[3], "xdp-control") &&
+                               strcmp(argv[3], "xdp-control") && strcmp(argv[3], "xsk") && strcmp(argv[3], "xsk-jit") &&
                                strcmp(argv[3], "interactive"))) {
         fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
-                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|ebpf-far|xdp|xdp-jit|xdp-control|interactive [--smp]\n");
+                "abi|shell|ebpf|ebpf-ring|ebpf-pool|ebpf-core|ebpf-jit|ebpf-far|xdp|xdp-jit|xdp-control|xsk|xsk-jit|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
+    int xsk_jit = !strcmp(argv[3], "xsk-jit");
+    int xsk = xsk_jit || !strcmp(argv[3], "xsk");
     int xdp_jit = !strcmp(argv[3], "xdp-jit");
     int original = !strcmp(argv[3], "xdp-control");
     int xdp = original || xdp_jit || !strcmp(argv[3], "xdp");
@@ -159,7 +161,7 @@ int main(int argc, char **argv)
         cfg.cmdline = ring ? "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-ring" :
                              "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf";
     cfg.flags = UK_CFG_FLAG_FORCE_HIGH_ARENA;
-    if (pool || xdp_jit)
+    if (pool || xdp_jit || xsk_jit)
         cfg.flags |= UK_CFG_FLAG_BPF_JIT;
     if (core) {
         cfg.flags |= UK_CFG_FLAG_NATIVE_ONLY;
@@ -172,7 +174,11 @@ int main(int argc, char **argv)
     }
     if (ring && !pool)
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
-    if (xdp) {
+    if (xsk) {
+        ops.device_call = xdp_device;
+        cfg.cmdline = xsk_jit ? "console=hvc0 rdinit=/usr/bin/kwtest -- xsk-jit" :
+                                "console=hvc0 rdinit=/usr/bin/kwtest -- xsk";
+    } else if (xdp) {
         ops.device_call = xdp_device;
         cfg.cmdline = original ? "console=hvc0 rdinit=/usr/bin/kwtest -- xdp-control" :
                       xdp_jit ? "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp-jit" :
@@ -215,7 +221,10 @@ int main(int argc, char **argv)
                 ok = ok && strstr(console.log, smp ? "ebpf indirect tail calls cpus=2" : "ebpf indirect tail calls cpus=1");
             if (core)
                 break;
-            if (xdp) {
+            if (xsk) {
+                ok = ok && xsk_peer_ok() && strstr(console.log, "ok   AF_XDP") &&
+                     strstr(console.log, "kwtest: 0 failure(s)") && !strstr(console.log, "FAIL ");
+            } else if (xdp) {
                 ok = ok && xdp_peer_ok(original) && (original || strstr(console.log, "ok   BPF hooks")) &&
                      strstr(console.log, "ok   kwnet XDP") && strstr(console.log, "kwtest: 0 failure(s)");
             } else if (abi)
@@ -236,7 +245,7 @@ int main(int argc, char **argv)
             break;
         if (!interactive && monotonic_ms() - start > 60000)
             break;
-        if (!interactive && !abi && !ebpf && !xdp && !sent && strstr(console.log, " # ")) {
+        if (!interactive && !abi && !ebpf && !xdp && !xsk && !sent && strstr(console.log, " # ")) {
             console.input = "uname -a; echo m1_pipe | tr a-z A-Z; "
                             "/bin/sh -c 'echo child=$((6*7))'; poweroff\n";
             sent = 1;
