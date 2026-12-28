@@ -5074,6 +5074,14 @@ int main(int argc, char **argv)
 	if (getpid() == 1)
 		mkdir("/tmp", 01777);
 #ifdef KW_NATIVE_TESTS
+	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-net"))) {
+		extern int kwxdp_checks(int net);
+
+		mkdir("/proc", 0555);
+		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xdp mount proc");
+		CHECK(!kwxdp_checks(!strcmp(argv[1], "xdp-net")), "kwnet XDP");
+		goto done;
+	}
 	if (argc > 1 && (!strcmp(argv[1], "ebpf") || !strcmp(argv[1], "ebpf-ring") ||
 			 !strcmp(argv[1], "ebpf-jit") || !strcmp(argv[1], "ebpf-denied"))) {
 		extern int kwbpf_checks(int jit);

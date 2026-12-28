@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../../native/tests/uk_xdp_device.h"
 
 #define REQUIRE(expr) do { if (!(expr)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #expr); abort(); } } while (0)
 
@@ -269,6 +270,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     int smp = !strcmp(test, "smp");
     int abi = !strcmp(test, "abi");
     int ebpf = !strcmp(test, "ebpf");
+    int xdp = !strcmp(test, "xdp");
 
     const char *probe = !strncmp(test, "kwsock-", 7) ? test + 7 : NULL;
     char cmdline[160];
@@ -278,6 +280,10 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                                      "console=hvc0 rdinit=/init"};
     if (smp)
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
+    if (xdp) {
+        ops.device_call = xdp_device;
+        cfg.cmdline = "console=hvc0 kwnet.xdp_test=1 rdinit=/usr/bin/kwtest -- xdp";
+    }
     if (ebpf) {
         cfg.flags |= UK_CFG_FLAG_BPF_JIT; /* never granted on iOS */
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
@@ -319,6 +325,11 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
     REQUIRE(vm);
     REQUIRE(!vm->bpf_pool);
     c.base = uk_arena_retain(vm, &c.size, &c.rw);
+    memset(&peer, 0, sizeof(peer));
+    peer.vm = vm;
+    peer.base = c.base;
+    peer.size = c.size;
+    peer.rw = c.rw;
     printf("VM ram=%u cpus=%u test=%s base=%p residue=%lu\n", mib, cfg.nr_cpus, test,
            c.base, (uintptr_t)c.base % 65536);
     boundaries(vm, &c);
@@ -348,7 +359,10 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
                               strstr(c.log, "ok   ebpf JIT policy") &&
                               strstr(c.log, "ok   ebpf interpreter") &&
                               strstr(c.log, "ok   ebpf ring buffer") && strstr(c.log, "ok   seccomp:")));
-            REQUIRE(pressure || probe || (smp || ebpf ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
+            if (xdp) {
+                REQUIRE(xdp_peer_ok() && strstr(c.log, "ok   kwnet XDP"));
+            }
+            REQUIRE(pressure || probe || (smp || ebpf || xdp ? strstr(c.log, "kwtest: 0 failure(s)") != NULL :
                     abi ? strstr(c.log, "abitest: 0 failure(s)") != NULL :
                     sent && strstr(c.log, "aarch64") && strstr(c.log, "PIPE_OK") &&
                     strstr(c.log, "child=42")));
@@ -358,7 +372,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         const char *reply = probe ? kwsock_ack(c.log, e.kind == UK_EXIT_IDLE) : NULL;
         if (reply)
             c.input = reply;
-        if (!probe && !smp && !abi && !ebpf && !sent && strstr(c.log, " # ")) {
+        if (!probe && !smp && !abi && !ebpf && !xdp && !sent && strstr(c.log, " # ")) {
             c.input = "uname -m; echo pipe_ok | tr a-z A-Z; sh -c 'echo child=$((6*7))'; poweroff\n";
             if (pressure)
                 c.input = !strcmp(test, "cluster") ? "/pressure cluster; poweroff\n" :

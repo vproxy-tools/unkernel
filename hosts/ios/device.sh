@@ -33,6 +33,8 @@ case "$1" in
             install_app "$v"
             launch "$v-ebpf" DEVICECTL_CHILD_CHECK=ebpf
             grep -q '^PASS ebpf' "$log/$v-ebpf.log"
+            launch "$v-xdp" DEVICECTL_CHILD_CHECK=xdp
+            grep -q '^PASS xdp' "$log/$v-xdp.log"
         done ;;
     I1)
         export DEVICECTL_CHILD_REPORT=off

@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 至 P4a 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生进程的基础 BPF 代理，以及模拟用户程序和 Linux 原生进程的正向 Ring Buffer。驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 至 P5a 已完成，包括解释器、宿主代码池、x86-64 和 AArch64 JIT、Linux 原生进程的基础 BPF 代理、两条用户路径的正向 Ring Buffer 以及 kwnet 驱动级 XDP 的解释器验收。XDP 集成和性能、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -222,7 +222,7 @@ JIT 性能、原生进程能否加载程序、数据包是否经过挂载点需�
 
 ### 7.1 现状、改动边界和数据流
 
-`drivers/net/kwnet.c` 目前注册一张以太网卡、一个 NAPI 实例和一条 RX 队列。IRQ 2 通知 NAPI，`kwnet_poll()` 查询长度后先分配 skb，再调用宿主接收、`eth_type_trans()` 和 GRO。现有 `kwnet_ops` 没有 `ndo_bpf` 和 `ndo_xdp_xmit`。SMP 下宿主设备调用集中在 CPU 0，其他 CPU 的常规发送经 `txq` 和 `tx_work` 转交 CPU 0。
+`drivers/net/kwnet.c` 注册一张以太网卡、一个 NAPI 实例和一条 RX 队列。IRQ 2 通知 NAPI。开启通用 BPF 的 Native 构建提供 `ndo_bpf` 和 `ndo_xdp_xmit`。无驱动程序时先分配 skb，挂载后使用 order-0 页。SMP 下宿主设备调用集中在 CPU 0，其他 CPU 的常规发送经 `txq` 和 `tx_work` 转交 CPU 0，重定向使用独立的 64 帧队列。
 
 ```text
 宿主 RX 队列 → IRQ / NAPI → 查询帧长
@@ -598,6 +598,17 @@ Linux 开启原生进程代理时，[加载器](native/memory/elf_loader.c) 在�
 - 非法范围、写保护、固定地址映射、禁止追加执行权限及拆分 VMA 均通过。每组重复 16 次保留最后一个 VMA，关闭 Map FD 后按 ID 重新打开，解除映射后确认 ID 消失。
 - WSL2 和 OrbStack 的 UP、双核 SMP 均通过普通文件映射和双 VM 生命周期回归。两个 VM 各持有 129 个映射，强制终止其中一个后另一个继续访问，最终活动映射数为 0。
 - 五个平台均通过 P3 回归。iPhone 真机 UP、SMP 保持解释执行，输入 ELF 的 SHA-256 分别为 `503278b711c544c0bb19e7f2475f0ea2541831f255ccc803033e99daa0ed0e68`、`f9027ef48d1c99240c839fb2ebbd415bdec845500c09440fdd769f6a5dd3b81d`。
+
+### P5a　kwnet 驱动级 XDP 验收
+
+**实测（2026-12-28）**　[guest 测试](guest/src/test/kwxdp.c) 使用 rtnetlink 和 BPF link，读取真实程序 ID 和 ethtool 统计。[宿主测试设备](native/tests/uk_xdp_device.h) 只在 `xdp` 模式启用，使用 `kwnet.xdp_test=1` 触发一次零预算轮询、65 帧提交及首个 skb 分配失败。正常启动不注入故障。
+
+WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XDP-01 至 XDP-08。Windows 双核额外连续通过 8 次。每次出队 743 帧，其中 736 帧执行驱动程序、3 帧走未挂载或 Generic 路径，4 帧分别因分配失败、短帧、超长和长度变化提前丢弃。共创建 13 个 skb。宿主收到 76 次 TX 或重定向发送请求（含短写和失败）、64 帧批次测试和 128 帧并行普通发送。结束时队列为空。
+
+- 实际检查默认模式、SKB 与 DRV 互斥、硬件拒绝、替换时旧 FD 不匹配、关闭 link、停启保留和 16 次停机换程序。非法返回 42 触发预期的单次提示。
+- 单页下实测最大 MTU 3500。检查头尾调整、TC ingress 读取元数据、VLAN、IPv6、IPv4 与 UDP 错误校验和、TC egress 阻断普通发送时的 XDP_TX。覆盖 veth 双向重定向、独立 netns、DEVMAP、DEVMAP_HASH、直接 ifindex、空槽、目标 down 和 CPUMAP。双核由 CPU 1 向 CPU 0 转交目标帧。63、64、65 帧按序接收，连续满批 DROP 和长度变化后正常收包。
+- 四个桌面环境各通过 [Go Device 测试](hosts/go/internal/netdev/xdp_test.go) 的 6 组 UP/SMP 与卸载配置组合。用绝对路径设置 `UK_XDP_BUILD`，指定当前动态库，执行 `go -C hosts/go test -count=1 ./internal/netdev -run TestXDPDevice`。这些是隔离设备的能力位测试，真实后端、JIT 和原生进程路径留给 P5b。
+- iOS 输入 ELF 的 SHA-256 分别为 UP `6a238622ecbfab13519c3ca659339f6eaf86cba219b00af71adfb5859679c250`、SMP `b41470d668cdd596a2b48c8f97fc5a1518e73419bd193d6680e217e57999a802`。两个模式均无动态代码池。
 
 ### 构建与测试方法
 
