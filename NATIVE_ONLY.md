@@ -191,8 +191,8 @@ Host Linux (x86-64 / AArch64)
 `go run`、`cc`、`pip` 等工具常在 `/tmp` 生成 ELF 并立即 `execve`，或通过 `memfd_create()` + `fexecve()` 执行。为确保**任何情况下绝不回退 `kwemu`**：
 
 1. **`--tmpfs-backend=auto`** 在 Native-Only 下选择 Host，在 Hybrid 下选择 Guest。两种模式都可以显式选择 `host` 或 `guest`。选择 Host 时，Go Host 通过 `UKN_TMPFS` 获取每实例私有的 Host tmpfs 目录 FD。挂载设置 `nodev,nosuid`，容量上限与实例配置的 RAM 大小相同。默认的 `/tmp`、`/dev/shm`（1777）、`/run`（0755）和显式 tmpfs 各用独立子目录，共用这一配额。目录通过 kwfilefs 导出，使用 Guest UID、GID 与权限。Native-Only 直接执行 Host FD。用户显式挂载优先。宿主进程异常退出时，最后一个引用释放后挂载自动销毁。嵌套实例没有挂载接口时，在父实例可执行的 tmpfs 中建立私有目录，共用父实例配额。
-2. 两个 CLI 都支持 `--mount type=tmpfs,target=/work,backend=host`。未指定 `backend` 时继承全局设置。SDK 使用 `Config.TmpfsBackend` 和 `MountConfig{Tmpfs: true, TmpfsBackend: "guest"}`。要使用已有目录，可指定 `--syscall-mount /path/to/dir:/tmp:x`。兼容参数 `--tmpfs-exec=host|shmem` 分别对应 `host` 和 `guest`。
-3. `--tmpfs-exec=auto|native|emu|noexec` 单独选择执行方式。`--mount type=tmpfs,target=/work,backend=guest,exec=native` 可以逐个覆盖，SDK 通过 `TmpfsExec` 设置。`noexec` 同时禁止直接执行脚本，Native-Only 拒绝 `emu`。Host tmpfs 使用已校验的文件描述符，Guest tmpfs 需要原生执行时使用暂存。自动策略在 x86-64 上按 ELF 架构选择加载器，在 ARM64 上保留调用进程的执行模式。显式选择的加载器失败后直接返回错误。Hybrid 的普通宿主目录仍由 `:x` 决定是否启用原生加载器。跨模式切换仍要求单线程组长独占文件描述符表。
+2. 两个 CLI 都支持 `--mount type=tmpfs,target=/work,backend=host`。未指定 `backend` 时继承全局设置。SDK 使用 `Config.TmpfsBackend` 和 `MountConfig{Tmpfs: true, TmpfsBackend: "guest"}`。要使用已有目录，可指定 `--syscall-mount /path/to/dir:/tmp:x`。`unkernel` 的兼容参数 `--tmpfs-exec=host|shmem` 分别对应 `host` 和 `guest`。
+3. `unkernel` 用 `--tmpfs-exec=auto|native|emu|noexec` 单独选择执行方式。两个 CLI 都支持按挂载设置，例如 `--mount type=tmpfs,target=/work,backend=guest,exec=native`，SDK 通过 `TmpfsExec` 设置。`undocker` 只支持逐挂载的 `exec=auto|native|noexec`。`noexec` 同时禁止直接执行脚本，Native-Only 拒绝 `emu`。Host tmpfs 使用已校验的文件描述符，Guest tmpfs 需要原生执行时使用暂存。自动策略在 x86-64 上按 ELF 架构选择加载器，在 ARM64 上保留调用进程的执行模式。显式选择的加载器失败后直接返回错误。Hybrid 的普通宿主目录仍由 `:x` 决定是否启用原生加载器。跨模式切换仍要求单线程组长独占文件描述符表。
 4. **通用内核兜底（Native Shmem Staging，`UKN_STAGE_MEMFD`）**：当 Native-Only 模式下 `search_binary_handler()` 遇到非 `kwfilefs` 文件系统（Guest `tmpfs`、`memfd`、`ext4`、`9p`）上的合法本机架构 ELF64 时，Guest 内核将镜像字节（默认上限 64 MiB）经 `UKN_STAGE_MEMFD` 传给 `unkernel.ko`，由后者复用 `shmem_file_setup("uk-memexec", ...)` + `dentry_open(O_RDONLY)` + `ukn_check_image()` 构造只读匿名 Host 文件后原生执行。
 
 ---
@@ -437,6 +437,79 @@ unkernel --native-only --syscall-mount ./rootfs:/:rx --pid1-mode idle --exec 'id
 - **加载**。加载器校验 ELF 架构、`UK_IMG_FLAG_USER_ABI_X64` 和 `UK_IMG_FLAG_NO_EMU`。模块、Guest 与运行库按 `UKN_VERSION 17` 握手。
 - **验收**。`bash native/tests/native-proxy/native-only-p3.sh` 在 UP 和双核 SMP 下使用静态程序直接发出系统调用，检查传统入口、结构布局、标志和事件缓冲区。再运行混合模式及嵌套套件。
 
+### 8.1 用 `undocker` 启动 OCI 镜像
+
+在 Linux 上安装匹配的 `unkernel.ko`，准备同架构的内核和 `libunkernel.so`。`pnpm build:native:go` 会同时构建 `undocker`，也可单独用 Go 构建。运行和拉取均不需要 Docker。以下示例在仓库根目录执行。
+
+```sh
+(cd hosts/go && go build -o ../../native/build/undocker ./cmd/undocker)
+u=native/build/undocker
+"$u" pull alpine:latest
+"$u" run -it alpine sh
+"$u" run -dit --name shell alpine sh
+"$u" ps
+"$u" stop -s SIGKILL shell
+"$u" run --pull never --network none --read-only -u nobody:nobody alpine id
+"$u" run -e MSG=hello -w /app alpine sh -c 'echo "$MSG in $PWD"'
+mkdir -p ./data
+pid=$("$u" run -d --name demo --network host --stdout ./out.log --stderr ./err.log \
+      --mount "type=bind,source=$PWD/data,target=/data" --env MSG=hello \
+      --entrypoint /bin/sh alpine -c 'echo ready; echo log >&2; exec sleep 60')
+"$u" exec "$pid" sh -c 'echo "$MSG" >/data/message'
+"$u" exec -it -u nobody:nobody -w /tmp demo sh
+"$u" logs --tail 100 demo
+"$u" stop -s TERM -t 10 demo
+```
+
+- **镜像和缓存**。短名称默认为 Docker Hub 的官方镜像，未指定标签时使用 `latest`。可指定注册表、标签或摘要。按 Linux 宿主 CPU 选择平台，校验清单、配置、压缩层摘要和解压后的 DiffID。支持 tar、gzip、zstd 及白化文件。默认按需拉取，`--pull always` 刷新，`--pull never` 仅使用本地缓存。仅在受信任的本地 HTTP 注册表使用 `--plain-http`。
+- **文件系统**。`$XDG_CACHE_HOME/unkernel/oci` 默认为 `~/.cache/unkernel/oci`，目录权限为 0700。需使用支持 `user.*` 扩展属性的本地文件系统和 GNU `cp`。每次启动独立复制一份根目录，支持写时复制，退出后删除。普通文件和目录的 UID、GID 及权限保存在 `user.unkernel.cred`，宿主文件归运行者。设备由 Guest 的 devtmpfs 提供。默认 Host tmpfs 支持共享映射和直接执行。
+- **挂载**。`--mount type=bind,src=HOST_DIR,dst=/path[,readonly]` 和 `-v HOST_DIR:/path[:ro]` 挂载已有目录。可使用 `source`、`target`、`destination` 和 `ro`。宿主权限限制实际访问，Guest 身份和权限变更通过扩展属性保存。`--mount type=volume,source=NAME,target=/path` 在 `oci/volumes/NAME` 保留数据，首次使用时从镜像目录复制初始内容。`--mount type=tmpfs,target=/path` 或 `--tmpfs /path` 挂载空的内存目录。可以多次指定，目标必须是互不嵌套的绝对路径，不能覆盖根目录。
+- **命令和身份**。默认组合镜像的 Entrypoint 和 Cmd。镜像名后的参数替换 Cmd，`--entrypoint` 覆盖入口并清空默认 Cmd。`-e`、`-w`、`-u USER[:GROUP]` 分别覆盖环境、工作目录及身份。指定组时清空附加组。`--env KEY=VALUE` 显式设置变量，`--env KEY` 从宿主导入，宿主未设置时移除镜像中的同名变量。`--env-file FILE` 逐行读取相同格式，跳过空行和注释。后面的值覆盖前面的值。所有启动均使用 Native-Only，不加载发行版磁盘和 `base.cpio`。
+- **网络**。`--net` 和 `--network` 只接受 `nat`、`none` 和 `host`。默认的 `nat` 使用 Go NAT，支持 `-p [HOST:]PORT:GUESTPORT` 转发 TCP。`none` 关闭外网。`host` 为初始网络命名空间启用宿主 TCP/UDP 直通，使用宿主 DNS。
+- **终端和生命周期**。前台默认转发标准流。`-i` 保持标准输入打开，`-t` 分配伪终端并将标准错误合并到标准输出。`-it` 支持交互、调整窗口和 Ctrl-C。`-d` 在启动成功后返回宿主 PID，`-dit` 可以让交互式 shell 在后台保持运行。入口程序是 Guest PID 1。它退出时 VM 自动关机，所有子进程和会话一起结束，前台返回 PID 1 的退出码。此模式用于可信镜像，不提供独立容器运行时的安全隔离。
+- **实例管理**。`undocker ps` 列出当前宿主用户在当前网络命名空间运行的实例，`-q` 只列出宿主 PID。`undocker stop [-s SIGNAL] [-t SECONDS] PID|NAME ...` 默认向 Guest PID 1 发送 SIGTERM，等待最多 10 秒，超时强制停止整个 VM。`undocker kill [-s SIGNAL] PID|NAME ...` 默认立即强制停止，指定其他信号时仅投递信号。两个命令都支持 `--signal`，接受 `TERM`、`SIGUSR1`、`9` 等名称或数字。指定 SIGKILL 或设置 `stop --timeout 0` 会直接强制停止。
+- **后台日志**。默认在 `$XDG_CACHE_HOME/unkernel/undocker/logs/<名称或宿主 PID>/` 下保存 `stdout.log` 和 `stderr.log`，未设置缓存目录时使用 `~/.cache`。每次运行单独保存，名称指向最近一次后台运行，退出后仍可按 PID 查看。使用 `--stdout FILE` 和 `--stderr FILE` 可分别追加写入指定文件，指定 `/dev/null` 可丢弃对应输出。`undocker logs [-f] [--tail N] PID|NAME` 按接收顺序回放本次运行写入的内容，`--tail` 只取最后 N 行，`-f` 或 `--follow` 持续跟踪到实例退出。回放依赖原日志文件，请勿在运行中替换或截断文件。
+
+同一宿主用户可用 `undocker exec [OPTIONS] PID|NAME COMMAND [ARG...]` 直接在运行中的 VM 内执行命令。用 `--name` 设置实例名。命令默认继承启动配置的用户、工作目录和环境，可用 `-u`、`-w`、`-e`、`--env-file` 覆盖。默认分别转发命令的标准输出和标准错误并返回退出码。`-i` 转发标准输入，`-it` 提供交互式伪终端。控制套接字随实例退出自动释放。
+
+### 8.2 Redis 客户端与服务端
+
+```sh
+"$u" pull redis:7-alpine
+"$u" run -d --network host --stdout redis.log --stderr redis.err redis:7-alpine redis-server --bind 127.0.0.1 --port 16379
+"$u" run --network host redis:7-alpine redis-cli -p 16379 PING
+"$u" run --network host redis:7-alpine redis-cli -p 16379 SHUTDOWN NOSAVE
+```
+
+镜像入口使用 `setpriv` 降权。用户、组和 capability 查询及变更由 Guest 内核处理。原生进程的匿名映射及 fork 写时复制由宿主维护。Hybrid 和 Native-Only 的原生任务对只读的 `/proc/self/smaps` 请求提供调用进程的真实映射统计，供 Redis 在 AArch64 上完成自检。这个描述符计入 `runtime_opens`，不授予对宿主库或其他进程的访问。
+
+### 8.3 MySQL 客户端与服务端
+
+下面的例子从空数据目录开始。预先设置并导出 `MYSQL_ROOT_PASSWORD`，等待服务端日志出现带端口 3306 的 `ready for connections` 后再连接。客户端与服务端运行在独立的 VM 中，TCP 只绑定宿主回环地址。
+
+```sh
+"$u" pull mysql:8.4
+pid=$("$u" run -d --memory 1024 -p 127.0.0.1:13306:3306 \
+  --stdout mysql.log --stderr mysql.err --env MYSQL_ROOT_PASSWORD mysql:8.4)
+MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$u" run --network host -e MYSQL_PWD \
+  mysql:8.4 mysql -h127.0.0.1 -P13306 -uroot -e 'SELECT VERSION()'
+MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$u" run --network host -e MYSQL_PWD \
+  mysql:8.4 mysqladmin -h127.0.0.1 -P13306 -uroot shutdown
+```
+
+也可以直接在实例内通过默认 Unix 套接字查询和关机。实例内的 `mysqladmin shutdown` 可能仍在等待 PID 文件消失时就随 VM 退出，导致 `exec` 收到 EOF。使用 SQL `SHUTDOWN` 可以先收到服务器的确认。
+
+```sh
+MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$u" exec -e MYSQL_PWD "$pid" mysql -uroot -e 'SELECT VERSION()'
+MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$u" exec -e MYSQL_PWD "$pid" mysql -uroot -e 'SHUTDOWN'
+```
+
+官方入口以 root 初始化目录，随后通过多线程 `gosu` 切换为 `mysql` 用户并执行默认命令。Native-Only 和 Hybrid 都允许线程组中的任意线程执行 Native → Native 替换，宿主执行成功后 Guest 等待同组线程退出通知，再完成 PID 接管和 CLOEXEC 清理。跨模式切换仍要求调用者是独占 FD 表的单线程组长。此例不保留数据。需要保留时，在镜像名前加入 `--mount type=volume,source=mysql-data,target=/var/lib/mysql`。默认数据目录的 UID 和 GID 取自镜像。
+
+`kwfilefs` 在同一挂载内按设备和 inode 识别同一普通文件，支持 POSIX 记录锁、`flock` 和 Linux 内置文件后端的预分配与打洞。超过 64 KiB 的标量读写沿用固定大小的传输槽，保持同一文件引用和文件位置，管道和套接字仍允许短读写。模块和统一内核的 `UKN_VERSION` 必须一致。
+
+---
+
 ## 9. 分阶段实施路线与双平台验收标准
 
 延续 [NATIVE_SYSCALL_PIDNS.md](NATIVE_SYSCALL_PIDNS.md) 的工程实践：**先在 WSL2（Linux 6.6 x86-64，IBT）与 Mac OrbStack（Linux 7.2 AArch64）双平台完成内核符号与最小原型验证，再按 P0–P6 逐阶段实施、验收并提交**。P0–P2 脚本接收预先解包的 musl 和 glibc 根目录。P4–P6 直接用 `undocker` 拉取并解包 OCI 镜像。
@@ -456,6 +529,9 @@ unkernel --native-only --syscall-mount ./rootfs:/:rx --pid1-mode idle --exec 'id
 | **P1** | 内嵌静态 Native `kwbox` 终极引导、零 `kwemu` 与 PID 1 退出码 | 1. 编译同架构静态 musl Native `kwbox`（~100–130 KiB，含 `kwbox init` + 完整 `tty`/`9p`/`mount`/`net`/`growfs`/`shutdown`）内嵌进 `libunkernel.so`，通过 `UKN_SET_KWBOX_IMAGE` 只读 `shmem` 零侵入释放；<br>2. 补齐第 5.5 节 Native `kwbox` 所需 Guest 系统调用转发（`mount`/`umount2`/`sethostname`/`reboot`/`AF_VSOCK`/PTY/网络配置/`setuid` 等）；<br>3. `uk_boot_spec` 传递、统一内核与运行期零 `kwemu` 门禁；<br>4. `kernel/exit.c` PID 1 优雅停机与 `UK_YIELD_HALT` 退出码透传；<br>5. Go CLI/SDK 接入 `--native-only`/`--init`/`--stdio`/`--workdir`/`--env`/`--user`，移除启动后 `setupSyscalls()` 依赖 | 1. 不带 `base.cpio`、使用统一内核对**完全未改动的只读/可写 `alpine` 与 `debian` 及 `scratch` 空目录**直接启动；<br>2. `-- /bin/sh -c 'exit 42'` 优雅退出且 CLI 返回精确退出码 `42`（零 panic）；<br>3. 容器内 `ps` 确认 PID 1 为目标程序本身，后台 Native `kwbox tty serve` 完整支撑 `vm.Exec`、`OpenPTY`（`vim`/`top` + `SIGWINCH`）、`ConnectGuest`、动态 `vm.Mount`/`Unmount`、`vm.Shutdown`；<br>4. 尝试执行异构架构 ELF 返回 `-ENOEXEC`，绝不进入 `kwemu` |
 | **P2** | Rootless 虚拟属主、`UKN_STAGE_MEMFD` 兜底与嵌套容器验收 | 1. `UK_FILE_EXPORT_ROOTLESS_MAP`（`user.unkernel.cred` xattr + 内存回退）；<br>2. `/tmp` 私有 tmpfs 导出与 `UKN_STAGE_MEMFD` 非 `kwfilefs` ELF 执行兜底；<br>3. 嵌套 Native-Only（`U0 -> U1 -> U2`）与真实镜像负载压测 | 1. 普通用户 `uid=1000` 解包并运行 `alpine`（`apk update && apk add curl`）、`debian`（`dpkg`/Python）、`golang`（`go run` 在 `/tmp` 编译并执行）、`nginx`、`redis`；<br>2. 非 root 下 `U0(debian) -> U1(alpine) -> U2(alpine)` 三层 Native-Only 嵌套全部 PASS，`pidns_active == 0`、`bindings == 0`、dmesg 零告警 |
 | **P3** | **x86-64 原生系统调用表直通** | 以 Linux x86-64 编号直接分派，使用同架构 stat 和 epoll 布局，检查模块与内核 ABI。 | 双平台运行原始调用号专项、P0–P2、Hybrid、嵌套及 I/O 基准。 |
+| **P4** | 独立的 `undocker` CLI | 直接拉取 OCI 镜像，按架构解包、映射属主，配置原生 PID 1 与宿主网络，支持前后台和分离日志。 | `go test ./internal/oci ./cmd/undocker` 和 `native/tests/native-proxy/` 下的 `undocker.py`、`undocker-exec.py`、`undocker-control.py`，覆盖分层、用户组、网络、缓存隔离、终端、日志、信号与退出。 |
+| **P5** | Redis 服务端和客户端 | 支持镜像默认入口的身份切换和 ARM64 写时复制检查。 | `undocker-redis.py` 通过两台 VM 验证 PING、SET、INCR、GET 和 SHUTDOWN。 |
+| **P6** | MySQL 服务端和客户端 | 支持大文件读写、记录锁、预分配、信号等待和进程计时。 | `native-only-p6.sh` 与 `undocker-mysql.py` 验证锁冲突、跨传输槽读写、InnoDB 初始化、TCP 认证、SQL 读写和正常停机。 |
 
 ---
 

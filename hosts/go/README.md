@@ -89,7 +89,8 @@ pnpm build:native:go              # native/build/unkernel.exe (Windows) or nativ
 
 `pnpm build:native:go` is shorthand for `node native/build.mjs go`: it builds
 `libunkernel` first if absent, then builds the CLI with `CGO_ENABLED=0` on
-Windows and `CGO_ENABLED=1` on Linux and macOS.
+Windows and `CGO_ENABLED=1` on Linux and macOS. On Linux this also builds the
+[undocker OCI CLI](../../NATIVE_ONLY.md) in `native/build/`.
 
 ### Direct build (without Node.js)
 

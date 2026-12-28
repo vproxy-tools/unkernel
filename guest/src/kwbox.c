@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <linux/fs.h>
@@ -93,6 +94,26 @@ static int shutdown_main(int argc, char **argv)
 	return 0;
 }
 
+#ifdef KWBOX_EMBEDDED
+/* Keep instance control independent of the image's userspace and PATH. */
+static int signal_init_main(int argc, char **argv)
+{
+	char *end;
+	long sig;
+
+	if (argc != 2)
+		return 2;
+	sig = strtol(argv[1], &end, 10);
+	if (*end || sig < 1 || sig >= NSIG)
+		return 2;
+	if (kill(1, (int)sig)) {
+		perror("signal PID 1");
+		return 1;
+	}
+	return 0;
+}
+#endif
+
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "configure", "kwboot", kwboot_main },
 	{ "tty", "kwtty", kwtty_main },
@@ -102,7 +123,9 @@ static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "umount", "umount", umount_main },
 	{ "shutdown", "shutdown", shutdown_main },
 	{ "init", "kwinit", kwinit_main },
-#ifndef KWBOX_EMBEDDED
+#ifdef KWBOX_EMBEDDED
+	{ "signal-init", "signal-init", signal_init_main },
+#else
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
 	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
 	{ "hotplug", "kwhotplug", kwhotplug_main },

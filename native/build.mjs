@@ -306,6 +306,14 @@ function buildGo() {
 		env: { ...process.env, CGO_ENABLED: isWin ? "0" : "1" },
 	});
 	console.log(`Built Go host CLI: ${outBin}`);
+	if (process.platform === "linux") {
+		const undocker = path.join(nativeDir, "build", "undocker");
+		run("go", ["build", "-o", undocker, "./cmd/undocker"], {
+			cwd: goHostDir,
+			env: { ...process.env, CGO_ENABLED: "1" },
+		});
+		console.log(`Built undocker: ${undocker}`);
+	}
 }
 
 function runCTests() {

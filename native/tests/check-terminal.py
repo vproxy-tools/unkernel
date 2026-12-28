@@ -19,7 +19,7 @@ else:
     import termios
 
 
-def terminal(cmd, shutdown, direct=False):
+def terminal(cmd, shutdown, direct=False, force=False):
     size = (31, 101)
     if windows:
         proc = PtyProcess.spawn(cmd, dimensions=size)
@@ -79,7 +79,11 @@ def terminal(cmd, shutdown, direct=False):
         expect('39 113')
         send('\x03')
         expect('# ')
-        send('exit 7\r')
+        if force:
+            subprocess.run([cmd[0], 'stop', '-s', 'SIGKILL', str(proc.pid)],
+                           check=True, timeout=10, stdout=subprocess.PIPE)
+        else:
+            send('exit 7\r')
         if direct:
             assert pid == '1', output[-600:]
         else:
@@ -89,7 +93,7 @@ def terminal(cmd, shutdown, direct=False):
             assert expect(r'NEW=(\d+)-kept')[1] != pid
             expect('# ')
             send(shutdown)
-        expected = 7 if direct else 0
+        expected = 137 if force else (7 if direct else 0)
         if windows:
             deadline = time.monotonic() + 10
             while proc.isalive() and time.monotonic() < deadline:
@@ -135,3 +139,9 @@ for cpus in (1, 2):
         terminal([*args, '--syscall-mount', f'{root}:/:rx', '--stdio', 'pty',
                   '--no-tty-daemon', '--', '/bin/sh', '-i'], None, direct=True)
         print(f'PASS cpus={cpus} PID 1 terminal, resize, Ctrl-C and exit', flush=True)
+    if not windows and os.environ.get('UK_TEST_UNDOCKER'):
+        cmd = [os.environ['UK_TEST_UNDOCKER'], 'run', '--pull=never', '--net=none',
+               '--cpus', str(cpus), '-it', 'alpine', 'sh', '-i']
+        terminal(cmd, None, direct=True)
+        terminal(cmd, None, direct=True, force=True)
+        print(f'PASS undocker run -it cpus={cpus} PID 1, resize, Ctrl-C, exit and SIGKILL', flush=True)
