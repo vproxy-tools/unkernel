@@ -343,9 +343,12 @@ function runCTests(extendedBpf = false) {
 	} finally {
 		unlinkSync(bad);
 	}
+	if (extendedBpf) {
+		run(path.join(host, "uk_bpf_pool_test" + exe), [path.join(out, prefix + ".elf")]);
+	}
 	for (const smp of [false, true]) {
 		const kernel = path.join(out, prefix + (smp ? "-smp.elf" : ".elf"));
-		for (const mode of ["abi", "shell", extendedBpf ? "ebpf-ring" : "ebpf"]) {
+		for (const mode of ["abi", "shell", ...(extendedBpf ? ["ebpf-ring", "ebpf-pool"] : ["ebpf"])]) {
 			run(path.join(host, "uk_m1_test" + exe), [kernel, path.join(out, "base.cpio"), mode, ...(smp ? ["--smp"] : [])]);
 		}
 	}

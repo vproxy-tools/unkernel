@@ -42,6 +42,7 @@ endif()
 # Shared library: libunkernel.dll / libunkernel.so / libunkernel.dylib (zero V8 / Node / libuv dependencies)
 add_library(libunkernel SHARED
     memory/arena.c
+    memory/bpf_pool.c
     memory/elf_loader.c
     runtime/veh.c
     runtime/vm.c
@@ -168,6 +169,9 @@ endif()
 # M1 native kernel + kwemu + console smoke test
 add_executable(uk_m1_test tests/uk_m1_test.c)
 target_link_libraries(uk_m1_test PRIVATE libunkernel)
+add_executable(uk_bpf_pool_test tests/uk_bpf_pool_test.c memory/bpf_pool.c)
+target_include_directories(uk_bpf_pool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(uk_bpf_pool_test PRIVATE libunkernel)
 add_executable(uk_socket_test tests/uk_socket_test.c)
 add_executable(uk_file_test tests/uk_file_test.c)
 add_executable(uk_stop_test tests/uk_stop_test.c)
@@ -181,6 +185,7 @@ target_link_libraries(uk_stop_test PRIVATE libunkernel)
 add_executable(uk_irq_test tests/uk_irq_test.c)
 target_link_libraries(uk_irq_test PRIVATE libunkernel)
 if(NOT WIN32)
+    target_link_libraries(uk_bpf_pool_test PRIVATE Threads::Threads)
     target_link_libraries(uk_irq_test PRIVATE Threads::Threads)
     target_link_libraries(uk_socket_test PRIVATE Threads::Threads)
     target_link_libraries(uk_file_test PRIVATE Threads::Threads)

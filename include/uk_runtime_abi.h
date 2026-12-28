@@ -41,6 +41,14 @@
 #define UK_BOOT_FLAG_NATIVE_ONLY    (1U << 5)
 #define UK_BOOT_FLAG_NATIVE_ROOTFS  (1U << 6) /* Host installed an isolated interpreter root */
 #define UK_BOOT_FLAG_KWBOX          (1U << 7) /* initrd slot carries a static AArch64 ELF */
+#define UK_BOOT_FLAG_BPF_JIT        (1U << 8) /* host offers UK_YIELD_BPF_CODE */
+
+#define UK_BPF_POOL_BYTES (16U << 20)
+enum uk_bpf_code_op {
+    UK_BPF_CODE_ALLOC = 1, /* (0, bytes) -> RW kernel VA or negative Linux errno */
+    UK_BPF_CODE_PUBLISH,   /* (VA, original bytes) -> RX, flush instruction cache */
+    UK_BPF_CODE_FREE,      /* (VA, original bytes) -> inaccessible */
+};
 
 struct uk_host_socket_req {
     uint32_t size, op, reserved;
@@ -137,6 +145,7 @@ enum uk_yield_kind {
     UK_YIELD_NATIVE_RING_WAKE = 31, /* a0: ring slot index, a1: 0, a2: 0 */
     UK_YIELD_NATIVE_PID_MAX = 32, /* returns host /proc/sys/kernel/pid_max */
     UK_YIELD_NATIVE_STAGE_MMAP = 33, /* a0: uk_native_mmap_arg GPA -> 0 or -errno */
+    UK_YIELD_BPF_CODE = 34, /* a0: uk_bpf_code_op, a1: VA, a2: bytes */
 };
 
 struct uk_native_mmap_arg {

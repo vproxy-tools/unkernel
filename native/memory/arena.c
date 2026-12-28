@@ -114,8 +114,8 @@ static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align
 }
 #endif
 
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
-                           char *err, uint64_t err_cap)
+static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_high,
+                                   size_t prefix, char *err, uint64_t err_cap)
 {
     if (size < 0x40000ULL) {
         uk_set_err(err, err_cap, "arena size too small (%llu bytes)", (unsigned long long)size);
@@ -133,6 +133,9 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
         return NULL;
     }
 
+    /* Reserve code and RAM together for relative calls. The prefix is
+     * outside the GPA space and preserves the kernel alignment. */
+    size += prefix;
     uint8_t *base = NULL;
 
 #ifdef _WIN32
@@ -142,7 +145,7 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
         return NULL;
     }
 
-    DWORD alloc_flags = MEM_RESERVE | MEM_COMMIT;
+    DWORD alloc_flags = MEM_RESERVE | (prefix ? 0 : MEM_COMMIT);
     if (force_high) {
         base = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)size, alloc_flags | MEM_TOP_DOWN, PAGE_READWRITE);
         if (base && (uintptr_t)base <= 0x100000000ULL) {
@@ -185,7 +188,8 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
 
     /* Protect [0x00000 .. 0x10000) as NOACCESS guard region */
     DWORD old_prot = 0;
-    if (!VirtualProtect(base, 0x10000, PAGE_NOACCESS, &old_prot)) {
+    if ((prefix && !VirtualAlloc(base + prefix, size - prefix, MEM_COMMIT, PAGE_READWRITE)) ||
+        !VirtualProtect(base + prefix, 0x10000, PAGE_NOACCESS, &old_prot)) {
         DWORD le = GetLastError();
         VirtualFree(base, 0, MEM_RELEASE);
         uk_set_err(err, err_cap, "VirtualProtect guard region failed: %lu", (unsigned long)le);
@@ -236,7 +240,7 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
     }
 
     /* Protect [0x00000 .. 0x10000) as PROT_NONE guard region */
-    if (mprotect(base, 0x10000, PROT_NONE) != 0) {
+    if (mprotect(base, prefix + 0x10000, PROT_NONE) != 0) {
         int e = errno;
         munmap(base, (size_t)size);
         uk_set_err(err, err_cap, "mprotect guard region failed: %s", strerror(e));
@@ -256,12 +260,24 @@ uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high,
     }
 
     a->refcnt = 1;
-    a->base = base;
-    a->size = size;
+    a->code_prefix = prefix;
+    a->base = base + prefix;
+    a->size = size - prefix;
     a->rw_start = 0x10000ULL;
     a->alignment = min_align;
     arena_register(a);
     return a;
+}
+
+uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, int want_code,
+                           char *err, uint64_t err_cap)
+{
+    if (want_code) {
+        uk_arena_t *a = arena_try_alloc(size, min_align, force_high, UK_BPF_POOL_BYTES, NULL, 0);
+        if (a)
+            return a;
+    }
+    return arena_try_alloc(size, min_align, force_high, 0, err, err_cap);
 }
 
 #endif
@@ -286,9 +302,9 @@ void uk_arena_unref(uk_arena_t *arena)
 #else
         if (arena->base) {
 #ifdef _WIN32
-            VirtualFree(arena->base, 0, MEM_RELEASE);
+            VirtualFree(arena->base - arena->code_prefix, 0, MEM_RELEASE);
 #else
-            munmap(arena->base, (size_t)arena->size);
+            munmap(arena->base - arena->code_prefix, (size_t)arena->size + arena->code_prefix);
 #endif
         }
 #endif

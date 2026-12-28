@@ -556,6 +556,14 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
             req->basic.ret = vc->ctx.yield_ret = vm_native_call(vm, vc->cpu_id, req);
             continue;
 #endif
+        case UK_YIELD_BPF_CODE:
+#ifdef UK_IOS
+            req->basic.ret = vc->ctx.yield_ret = -1;
+#else
+            req->basic.ret = vc->ctx.yield_ret =
+                uk_bpf_code(vm->bpf_pool, req->basic.a0, req->basic.a1, req->basic.a2);
+#endif
+            continue;
         case UK_YIELD_HOST_SOCKET:
         case UK_YIELD_HOST_FILE:
             vm_handle_syscall(vm, vc, req);
@@ -732,6 +740,9 @@ static void vm_finalize_free(uk_vm_t *vm)
     vm_stop_syscalls(vm);
     vm_stop_secondaries(vm);
     vm_detach_syscalls(vm);
+#ifndef UK_IOS
+    uk_bpf_pool_destroy(vm->bpf_pool);
+#endif
     vm_free_syscalls(vm);
 #ifdef __linux__
     vm_native_free(vm);
@@ -832,6 +843,13 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
     vm->arena                 = loaded.arena;
 #ifdef UK_IOS
     uk_a_inc_i32(&vm->arena->vcpus);
+#else
+    if (effective.flags & UK_CFG_FLAG_BPF_JIT) {
+        struct uk_boot_info *boot = (struct uk_boot_info *)(uintptr_t)loaded.boot_info_va;
+        vm->bpf_pool = uk_bpf_pool_create(vm->arena, boot->host_page_size);
+        if (vm->bpf_pool)
+            boot->flags |= UK_BOOT_FLAG_BPF_JIT;
+    }
 #endif
     vm->image_flags           = loaded.image_info.flags;
     vm->vcpus[0].ctx.entry_va = loaded.entry_va;
@@ -1213,6 +1231,14 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             continue;
         }
 
+        case UK_YIELD_BPF_CODE:
+#ifdef UK_IOS
+            req->basic.ret = cpu0->ctx.yield_ret = -1;
+#else
+            req->basic.ret = cpu0->ctx.yield_ret =
+                uk_bpf_code(vm->bpf_pool, req->basic.a0, req->basic.a1, req->basic.a2);
+#endif
+            continue;
 #ifdef UK_IOS
         case UK_YIELD_REPORT_FREE:
             handle_report(vm, cpu0, req);

@@ -3,7 +3,7 @@
 
 # Native eBPF 与上游 JIT 接入计划
 
-**状态**　P0 解释器和 P0a 内核向模拟用户程序输出 Ring Buffer 事件已通过第 9 节的平台验证。JIT 仍处于试编译阶段。原生进程代理、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
+**状态**　P0 解释器、P0a 正向 Ring Buffer 和 P1 宿主代码池已通过第 9 节的平台验证。上游 JIT 后端仍处于试编译阶段。原生进程代理、驱动级 XDP、AF_XDP 和其余挂载点按第 9 节逐项验收。
 
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
@@ -116,7 +116,7 @@ CONFIG_DEBUG_INFO_BTF=y
 
 目标是每种 UP/SMP 配置各构建一份同时包含解释器和 JIT 后端的 AArch64 ELF。Linux 直接加载对应 ELF，iOS 复用该 ELF，经 [hosts/ios/build.sh](hosts/ios/build.sh) 转换并签名为 Mach-O Framework。iOS 固定使用解释器，避免维护 iOS 专用内核分支。
 
-1. **宿主决定上限。** 建议在 [启动 ABI](include/uk_runtime_abi.h) 中新增可选的 `UK_BOOT_FLAG_BPF_JIT` 能力位，按现有 ABI 规则同步内核和 Runtime。每次启动前确定该 VM 是否具备可执行代码发布能力。iOS、旧 Runtime 或不支持动态代码的环境默认不传此位。
+1. **宿主决定上限。** [启动 ABI](include/uk_runtime_abi.h) 使用可选的 `UK_BOOT_FLAG_BPF_JIT` 能力位。桌面 Runtime 收到 `UK_CFG_FLAG_BPF_JIT` 请求且成功创建代码池后才传此位。iOS 和旧 Runtime 不授予该能力。结构布局保持不变。
 2. **内核尽早应用策略。** 保持 `CONFIG_BPF_JIT_DEFAULT_ON` 关闭，在首次分配 BPF 程序前读取宿主能力。允许 JIT 的 VM 可用 [Linux sysctl](https://docs.kernel.org/admin-guide/sysctl/net.html#bpf-jit-enable) 控制后续加载。无能力的 VM 固定 `net.core.bpf_jit_enable=0`，拒绝写入非零值，即使 guest 具备管理权限也不允许开启。
 3. **禁止创建动态代码。** 无能力时跳过代码池预留和可执行映射，拒绝 BPF 可执行内存分配、代码发布及动态修补，覆盖 dispatcher 和 trampoline 等路径。普通程序走解释器，依赖 JIT 的程序明确返回不支持。iOS 的启动和基础 BPF 功能不得依赖任何 JIT 专用宿主接口成功。
 4. **运行时切换只影响新程序。** `kernel/bpf/core.c` 在分配程序时记录 `jit_requested`。关闭 sysctl 不会撤销已有机器码，重新开启也不会自动编译已有的解释执行程序。要切换已挂载程序，需重新加载并替换挂载，按生命周期释放旧引用。宿主能力在 VM 生命周期内保持不变。
@@ -536,6 +536,14 @@ P7a–P7d 根据依赖提前实施，编号用于跟踪验收，均无需等待 
 | --- | --- | --- | --- | --- |
 | 64 KiB | 256 KiB | 35 | 143616 | 143640 |
 | 256 KiB | 1 MiB | 131 | 536832 | 536856 |
+
+### P1　宿主代码池验收
+
+[代码池](native/memory/bpf_pool.c) 和 [物理内存](native/memory/arena.c) 一次预留。每个启用的 VM 在物理内存起点之前保留 16 MiB，独立于 guest RAM 和 GPA 范围。预留失败时退回普通内存分配。按宿主页独占分配，运行时在锁内检查所属 VM、块起点、原始长度及状态。只允许从不可访问变为 RW，再由 RW 发布为 RX，发布后同步指令缓存。释放撤销访问。VM 销毁时停止所有 vCPU 再收回代码，即使外部仍持有 RAM 引用。
+
+**实测（2026-12-28）**　同 P0 平台和编译器。运行 `test-ebpf`，桌面四端各通过 UP、双核 SMP 的允许及禁用路径，共 16 组。每个允许路径通过 `kw.bpf_pool_test=1` 在同一地址发布、执行、释放 32 次，各 CPU 均读到当轮预期返回值。[宿主测试](native/tests/uk_bpf_pool_test.c) 同时创建两个启用 VM 和一个禁用 VM，检查宿主实际页权限、配额耗尽、跨 VM 操作拒绝、错误地址与长度、重复发布和释放、64 次复用清零、保留 RAM 引用时销毁 VM。
+
+iOS 真机 UP、SMP 均主动请求该能力，Runtime 仍未创建代码池，内核验证禁用路径。全部 18 组同时通过 P0 与 P0a 回归。WSL2 另通过 Native-Only 启动与 ABI 回归。AArch64 三端输入 ELF 的 SHA-256 为 UP `38cbbc53ddd551a1decd928f41eab05288316c40e9358a47bdc0552fafa3de93`、SMP `17131289b5639342f54aab90df842a02e93498d914e3f950b5cbc9c29c9f241c`。P1 只执行固定测试指令。BPF 程序仍为解释执行，上游二进制分配、发布和 RCU 释放接口随 P2、P3 接入。
 
 ### 构建与测试方法
 
