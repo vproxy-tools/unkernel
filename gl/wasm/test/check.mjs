@@ -26,7 +26,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, normalize, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../../..');
@@ -83,7 +83,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 // The capsets the SDK's device offers without the module (id:version:size,...).
-const { VIRGL_CAPSETS } = await import(join(root, 'js/core/gl-gpu.ts'));
+const { VIRGL_CAPSETS } = await import(pathToFileURL(join(root, 'js/core/gl-gpu.ts')).href);
 const capsets = VIRGL_CAPSETS.map((c) => `${c.id}:${c.version}:${c.size}`).join(',');
 const url = `http://127.0.0.1:${server.address().port}/test/index.html?report=1&capsets=${capsets}${args.includes('--glcheck') ? '&glcheck=1' : ''}`;
 

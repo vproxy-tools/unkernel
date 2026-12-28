@@ -171,6 +171,7 @@ echo "base id: base-$id"
 tstage="$out/base-test-root"
 rm -rf "$tstage"
 mkdir -p "$tstage/usr/bin"
+install_common "$tstage"
 for t in kwtest kwbench kwrec kwcap; do
 	"${cc_guest[@]}" -o "$tstage/usr/bin/$t" "$guest/src/test/$t.c"
 done

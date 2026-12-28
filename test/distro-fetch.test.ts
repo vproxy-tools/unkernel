@@ -16,6 +16,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DistroFetchError, RELEASE_REPO, defaultCacheDir, fetchDistroFrom, type FetchDistroProgress } from "../js/node/distro-fetch.ts";
@@ -29,6 +30,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 // os.tmpdir() follows TMPDIR: the default cache's fallback lands in here.
 process.env.TMPDIR = path.join(tmp, "tmpdir");
 fs.mkdirSync(process.env.TMPDIR);
+if (process.platform === "win32") process.env.TEMP = process.env.TMPDIR;
 
 // An installed package: package.json, no kernel/build.sh.
 const pkg = path.join(tmp, "pkg");
@@ -178,7 +180,7 @@ test("custom release URL: the index is read each time, the image only when it ch
 
 	const a = await fetchWith("alpine", { cacheDir, releaseUrl: rel.url });
 	assert.equal(a.done.cached, false);
-	assert.match(path.relative(cacheDir, a.file), /^url-[0-9a-f]{12}\/alpine\.erofs$/);
+	assert.match(path.relative(cacheDir, a.file).split(path.sep).join("/"), /^url-[0-9a-f]{12}\/alpine\.erofs$/);
 	assert.deepEqual(rel.requests, ["/distros.json", "/alpine.erofs"]);
 
 	// Again: the index only (the location can change), the image trusted from its record.
@@ -212,14 +214,26 @@ test("custom release URL: the index is read each time, the image only when it ch
 		(e: unknown) => e instanceof DistroFetchError && e.offline);
 });
 
-test("a cache that cannot be written still serves its images", { skip: process.getuid?.() === 0 && "root writes anyway" }, async (t) => {
+test("a cache that cannot be written still serves its images", async (t) => {
 	const rel = await new Release().start();
 	t.after(() => rel.stop());
 	rel.put("alpine");
 	const cacheDir = fs.mkdtempSync(path.join(tmp, "cache-"));
 	const a = await fetchWith("alpine", { cacheDir, releaseUrl: rel.url });
-	fs.chmodSync(path.dirname(a.file), 0o555);
-	t.after(() => fs.chmodSync(path.dirname(a.file), 0o755));
+	const dir = path.dirname(a.file);
+	if (process.platform === "win32" || process.getuid?.() === 0) {
+		// chmod cannot deny directory writes on Windows or to root.
+		const access = fs.accessSync;
+		const mock = t.mock.method(fs, "accessSync", (p: fs.PathLike, mode = 0) => {
+			if (p === dir && (mode & fs.constants.W_OK)) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			access(p, mode);
+		});
+		syncBuiltinESMExports();
+		t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+	} else {
+		fs.chmodSync(dir, 0o555);
+		t.after(() => fs.chmodSync(dir, 0o755));
+	}
 	const b = await fetchWith("alpine", { cacheDir, releaseUrl: rel.url });
 	assert.equal(b.file, a.file);
 	assert.equal(b.done.cached, true);

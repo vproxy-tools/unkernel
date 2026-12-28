@@ -29,7 +29,7 @@ const BUSY_OUT = "19999900000\n";
 type BootOptions = NonNullable<Parameters<typeof createKernel>[0]>;
 const boot = async (t: { after(fn: () => unknown): void }, opts: BootOptions) => {
 	const logs: string[] = [];
-	const vm = await createKernel({ kernel: testKernel, log: (m) => logs.push(m), ...opts });
+	const vm = await createKernel({ kernel: testKernel, memoryMiB: 256, log: (m) => logs.push(m), ...opts });
 	t.after(() => vm.stop({ reason: "test cleanup" }));
 	return { vm, logs };
 };
@@ -168,8 +168,15 @@ test("profile: samples name the file and offset, roll up across processes; anony
 
 test("profile on 2 CPUs (SMP kernel, worker): time and instruction samples, awk dominant, tiers named", { skip: !hasSmp && "the bundle has no SMP kernel (kernel/build.sh smp)" }, async (t) => {
 	const { vm } = await boot(t, { worker: true, cpus: 2, profile: { hz: 1000, insns: 1000000 } });
-	assert.equal((await vm.exec("awk", BUSY)).stdout, BUSY_OUT);
-	const p = (await vm.profile())!;
+	// Coarse host timers can deliver fewer samples per workload. Keep the
+	// same sample requirements and collect more work when necessary.
+	let p;
+	for (let i = 0; i < 6; i++) {
+		assert.equal((await vm.exec("awk", BUSY)).stdout, BUSY_OUT);
+		p = (await vm.profile())!;
+		if (p.totals.ticks > 1000 && p.totals.user > 500) break;
+	}
+	assert.ok(p);
 	assert.equal(p.timeSampling, true);
 	assert.equal(p.cpus, 2);
 	assert.ok(p.totals.ticks > 1000, `${p.totals.ticks} ticks`);

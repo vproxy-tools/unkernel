@@ -157,9 +157,11 @@ const scenarios = {
 		// Clipboard: a paste into the terminal reaches the shell, and a selected row copies as its text.
 		await page.evaluate(`(() => {
 			const dt = new DataTransfer();
-			dt.setData("text/plain", "echo pasted-$((40+2))\\r");
+			dt.setData("text/plain", "echo pasted-$((40+2))");
 			document.querySelector("#term textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
 		})()`);
+		// Bracketed paste inserts text without submitting the command.
+		await page.type("\r");
 		await page.waitScreen("/^pasted-42\\s*$/m", "pasted command output");
 		// wterm selects only painted rows (its renderer refuses while a repaint is
 		// pending), and the output was read from the terminal core before the
@@ -209,7 +211,8 @@ const scenarios = {
 			// Distro: none (the base shell) is always there; the default is the radio checked now.
 			const distroDefault = document.querySelector("#opt-distro input:checked")?.id;
 			// Guest GL, before the distro: its box is disabled with another distro (and without a renderer or WebGL2), its value kept.
-			check("opt-gl", true);
+			const glDefault = $("opt-gl").checked;
+			check("opt-gl", !glDefault);
 			check("opt-distro-none", true);
 			// Suspend in the background: this device's default is the radio checked now; Ask before closing is on.
 			const autoDefault = document.querySelector("#opt-autosuspend input:checked")?.id;
@@ -226,10 +229,10 @@ const scenarios = {
 			if (distroDefault) check(distroDefault, true);
 			if (autoDefault) check(autoDefault, true);
 			check("opt-askleave", true);
-			check("opt-gl", false);
+			check("opt-gl", glDefault);
 			check("opt-tailscale", false); set("opt-tsauthkey", "", "input");
 			await tick();
-			return { before, all, wispShown, label, off, reset: KW.ui.nextSettings(), wispHidden: $("opt-wisp-row").hidden, cpus, distroDefault, autoDefault, workerDefault: KW.config.workerDefault, cpuNext: !KW.config.smpBlocked && KW.config.cpuSuggested || 1 };
+			return { before, all, glDefault, wispShown, label, off, reset: KW.ui.nextSettings(), wispHidden: $("opt-wisp-row").hidden, cpus, distroDefault, autoDefault, workerDefault: KW.config.workerDefault, cpuNext: !KW.config.smpBlocked && KW.config.cpuSuggested || 1 };
 		})()`);
 		const q = new URLSearchParams(opts.all);
 		// The page runs at ?worker=0&cpus=1 (lib.mjs goto()): only those, where they differ from the defaults.
@@ -237,7 +240,7 @@ const scenarios = {
 		if (JSON.stringify(opts.before) !== JSON.stringify(opts.reset) || [...home.keys()].some((k) => k !== "worker" && k !== "cpus") || !opts.wispShown || !opts.wispHidden || opts.label !== "Reboot to apply"
 			|| q.get("mem") !== "64" || q.get("wisp") !== "wss://a.example/,wss://b.example/" || q.get("jit") !== "0" || q.get("verbose") !== "1"
 			|| q.get("append") !== "console=hvc0 rdinit=/bin/sh" || q.get("data") !== "0" || q.get("root") !== "initramfs" || q.get("worker") !== (opts.workerDefault ? null : "1") || q.get("cpus") !== (opts.cpus && opts.cpuNext !== 2 ? "2" : null) || opts.distroDefault !== "opt-distro-debian" || q.get("distro") !== "none" || opts.off.wisp !== "0"
-			|| opts.autoDefault !== "opt-autosuspend-0" || q.get("autosuspend") !== "30" || q.get("askleave") !== "0" || q.get("gl") !== "1" || q.get("tailscale") !== "1" || JSON.stringify(opts.all).includes("tskey-auth-test"))
+			|| opts.autoDefault !== "opt-autosuspend-0" || q.get("autosuspend") !== "30" || q.get("askleave") !== "0" || q.get("gl") !== (opts.glDefault ? "0" : "1") || q.get("tailscale") !== "1" || JSON.stringify(opts.all).includes("tskey-auth-test"))
 			throw new Error(`options do not map to the settings: ${JSON.stringify(opts)}`);
 		console.log(`  options -> ${q}`);
 		await page.click('#system [data-tab="log"]');
@@ -358,7 +361,17 @@ const scenarios = {
 		console.log(`  System open=${r.open}, status icon=${r.dot}, message: ${r.msg}`);
 		if (!r.open) throw new Error("System's window did not open on the fatal error");
 		if (!/JSPI/.test(r.msg) || !/137/.test(r.hint)) throw new Error("System's Errors do not explain the missing JSPI");
-		if (r.dot !== "rgb(255, 97, 102)") throw new Error("the status icon is not red");
+		// The error red depends on the active colour scheme. The button
+		// transitions into it after the error state is set.
+		await page.waitFor(`(() => {
+			const button = document.getElementById("tb-status");
+			const probe = document.createElement("span");
+			probe.style.color = "var(--color-err)";
+			button.append(probe);
+			const red = getComputedStyle(probe).color;
+			probe.remove();
+			return getComputedStyle(button).color === red;
+		})()`, "the status icon to turn red", 3000);
 		if (r.moduleLoaded) throw new Error("the boot module was loaded although the preflight failed");
 		await checkLayout(page, "phone error");
 		await page.shot("mobile-error-nojspi.png");

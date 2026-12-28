@@ -387,7 +387,8 @@ console.log(stdout.trim());
 		const file = kernelFile;
 		const bytes = new Uint8Array(readFileSync(file));
 		const module = await WebAssembly.compile(bytes);
-		const panics = { cmdline: "console=hvc0 rdinit=/bin/true", log: () => {} };
+		// These boots run concurrently. Avoid committing 2 GiB per VM on Windows.
+		const panics = { memoryMiB: 256, cmdline: "console=hvc0 rdinit=/bin/true", log: () => {} };
 		await Promise.all([
 			...[path.relative(process.cwd(), file), bytes, module].map(async (kernel) => {
 				const vm = await boot(t, { worker: true, kernel, ...panics });
@@ -403,7 +404,7 @@ console.log(stdout.trim());
 			// The bundled root fs as an explicit initrd: same boot.
 			(async () => {
 				const initrd = bundledBoot(module).initrd!;
-				const vm = await boot(t, { worker: true, kernel: module, initrd, cmdline: "console=hvc0 rdinit=/init", log: () => {} });
+				const vm = await boot(t, { worker: true, kernel: module, initrd, memoryMiB: 256, cmdline: "console=hvc0 rdinit=/init", log: () => {} });
 				await screen(vm).waitFor(PROMPT);
 				vm.write("poweroff\n");
 				assert.equal((await vm.exited).code, 0);
@@ -427,7 +428,7 @@ console.log(stdout.trim());
 		const runs = [{ kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: true },
 			...(smp ? [{ kernel: smp, cpus: 2, worker: false }] : [])];
 		await Promise.all(runs.map(async (o) => {
-			const vm = await boot(t, { ...o, log: () => {} });
+			const vm = await boot(t, { ...o, memoryMiB: 256, log: () => {} });
 			const { stdout, exitCode } = await vm.exec("nproc");
 			assert.equal(exitCode, 0);
 			assert.equal(stdout.trim(), String(o.cpus), `${o.cpus} CPU(s)${o.worker ? " in a worker" : ""}`);
@@ -2442,6 +2443,9 @@ console.log(stdout.trim());
 		assert.ok(vm instanceof sdk.KernelInstance);
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
+		// Measure growth from this kernel's boot footprint. SMP has more
+		// live pages, each of which can retain a whole 64 KiB encoded chunk.
+		const baseline = sdk.encodeSnapshot(await vm.snapshot()).length;
 		// 64 MiB of random data written and removed: free pages that are not zero.
 		vm.write("dd if=/dev/urandom of=/tmp/big bs=1M count=64 2>/dev/null; head -c 4194304 /tmp/big > /tmp/keep; rm /tmp/big; " +
 			"(while :; do usleep 50000; done) & echo sum-$(md5sum < /tmp/keep | cut -c1-32)-done\n");
@@ -2450,7 +2454,8 @@ console.log(stdout.trim());
 		const snap = await vm.snapshot({ stop: true });
 		assert.ok((snap.freeBytes ?? 0) > 256 * 1048576, `free pages left out: ${snap.freeBytes}`);
 		const bytes = sdk.encodeSnapshot(snap);
-		assert.ok(bytes.length < 64 * 1048576, `snapshot of ${bytes.length} bytes, the freed 64 MiB must not be in it`);
+		const growth = bytes.length - baseline;
+		assert.ok(growth < 32 * 1048576, `snapshot grew by ${growth} bytes after freeing 64 MiB`);
 
 		const vm2 = await boot(t, { vsock: false, restore: sdk.decodeSnapshot(bytes), log: () => {} });
 		const b = screen(vm2);
@@ -2674,9 +2679,13 @@ console.log(stdout.trim());
 
 	// Detachable terminal sessions (kwtty's DETACH and ATTACH, tty.ts attachPty()): the restore's
 	// reset of every vsock connection detaches them, and attach() takes them over.
+	// Windows charges the whole allocation against the system commit limit.
+	// Bound tests that keep multiple VMs and snapshots live together.
+	const multiSnapshotMiB = process.platform === "win32" ? 512 : 2048;
+
 	for (const { worker, name } of MODES) test(`snapshot() with detachable terminal sessions: attach() after the restore gets the same shell, jobs and pty (replay, resize, input, exit status); close(), the timeout and a plain session hang up; a snapshot without stop leaves them connected; restored twice (${name})`,
 		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
-		const vm = await boot(t, { worker, log: () => {} });
+		const vm = await boot(t, { worker, memoryMiB: multiSnapshotMiB, log: () => {} });
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
 		const isNoEnt = (re?: RegExp) => (e: Error & { code?: string }) => e.name === "PtyError" && e.code === "ENOENT" && (!re || re.test(e.message));
@@ -3025,7 +3034,7 @@ console.log(stdout.trim());
 			open.push(d);
 			return d;
 		};
-		const vm = await boot(t, { worker, kernel: module, vsock: false, disks: [disk()], log: () => {} } as BootOptions);
+		const vm = await boot(t, { worker, memoryMiB: multiSnapshotMiB, kernel: module, vsock: false, disks: [disk()], log: () => {} } as BootOptions);
 		const a = screen(vm), sh = shell(vm, a);
 		await a.waitFor(PROMPT);
 		await sh("X=kept; (i=0; while :; do i=$((i+1)); echo $i > /tmp/n; usleep 20000; done) & echo one > /data/one; sync");
@@ -3046,7 +3055,7 @@ console.log(stdout.trim());
 			return new Promise((_, reject) => setTimeout(() => reject(new Error("no room")), 200));
 		} }).catch((e: unknown) => e);
 		assert.ok(e1 instanceof sdk.SnapshotCommitError && /no room/.test(e1.message) && /runs on/.test(e1.message) && !e1.timedOut, String(e1));
-		assert.equal(held?.memory.byteLength, 2048 * 1048576, "the commit got the snapshot");
+		assert.equal(held?.memory.byteLength, multiSnapshotMiB * 1048576, "the commit got the snapshot");
 		assert.match(String(await second), /one is in progress/);
 		await runsOn("a rejected commit");
 
@@ -3072,7 +3081,7 @@ console.log(stdout.trim());
 		let bytes: Uint8Array | undefined;
 		const snap = await vm.snapshot({ commit: (s) => { bytes = sdk.encodeSnapshot(s); } });
 		assert.equal((await vm.exited).kind, "stopped", "stopped once committed");
-		assert.equal(snap.memory.byteLength, 2048 * 1048576);
+		assert.equal(snap.memory.byteLength, multiSnapshotMiB * 1048576);
 
 		const vm2 = await boot(t, { worker, kernel: module, vsock: false, disks: [disk()], restore: sdk.decodeSnapshot(bytes!), log: () => {} } as BootOptions);
 		const b = screen(vm2), sh2 = shell(vm2, b);
@@ -3107,7 +3116,7 @@ console.log(stdout.trim());
 			open.push(d);
 			return d;
 		};
-		const vm = await boot(t, { worker, kernel: module, disks: [disk()], log: () => {} } as BootOptions);
+		const vm = await boot(t, { worker, memoryMiB: multiSnapshotMiB, kernel: module, disks: [disk()], log: () => {} } as BootOptions);
 		const a = screen(vm), sh = shell(vm, a);
 		await a.waitFor(PROMPT);
 		assert.match(await sh("grep ' /data ' /proc/mounts"), / ext4 /);
@@ -3164,7 +3173,7 @@ console.log(stdout.trim());
 			},
 		});
 		const heldS = (performance.now() - h1) / 1000;
-		assert.equal(snap.memory.byteLength, 2048 * 1048576, "resolved with the snapshot");
+		assert.equal(snap.memory.byteLength, multiSnapshotMiB * 1048576, "resolved with the snapshot");
 		// True, and not through the kernel (held, it would not flush: false after sync()'s 3 s).
 		assert.ok(during.sync === true && during.syncMs! < 2500, `sync() during the hold: ${during.sync} after ${during.syncMs?.toFixed(0)} ms`);
 		assert.match(String(during.second), /one is in progress/);
@@ -3211,7 +3220,7 @@ console.log(stdout.trim());
 		const m = await heldMachine(t, worker);
 		let bytes: Uint8Array | undefined;
 		const snap = await m.quietly({ commit: (s) => { bytes = sdk.encodeSnapshot(s); }, hold: () => new Promise((r) => setTimeout(() => r("stop"), 500)) });
-		assert.equal(snap.memory.byteLength, 2048 * 1048576);
+		assert.equal(snap.memory.byteLength, multiSnapshotMiB * 1048576);
 		assert.equal((await m.vm.exited).reason, "stopped after a snapshot");
 		const vm2 = await boot(t, { worker, kernel: m.module, disks: [m.disk()], restore: sdk.decodeSnapshot(bytes!), log: () => {} } as BootOptions);
 		const re = await vm2.attach(m.d.sessionId!);
@@ -3287,16 +3296,16 @@ console.log(stdout.trim());
 			return file;
 		};
 		const slow = await image("slow.img"), failing = await image("failing.img");
-		const vm = await create({ kernel: module, vsock: false, cpus: testCpus, disks: [{ kind: "sealhook", path: slow, delayMs: 11000 } as never], log: () => {} });
+		const vm = await create({ kernel: module, vsock: false, cpus: testCpus, memoryMiB: multiSnapshotMiB, disks: [{ kind: "sealhook", path: slow, delayMs: 11000 } as never], log: () => {} });
 		t.after(() => vm.stop({ reason: "test cleanup" }));
-		const vm2 = await create({ kernel: module, vsock: false, cpus: testCpus, disks: [{ kind: "sealhook", path: failing, delayMs: 100, fail: true } as never], log: () => {} });
+		const vm2 = await create({ kernel: module, vsock: false, cpus: testCpus, memoryMiB: multiSnapshotMiB, disks: [{ kind: "sealhook", path: failing, delayMs: 100, fail: true } as never], log: () => {} });
 		t.after(() => vm2.stop({ reason: "test cleanup" }));
 		const a = screen(vm), b = screen(vm2), sh2 = shell(vm2, b);
 		await Promise.all([a.waitFor(PROMPT), b.waitFor(PROMPT)]);
 
 		const t0 = performance.now();
 		const snap = await vm.snapshot({ stop: true });
-		assert.ok(performance.now() - t0 >= 11000 && snap.memory.byteLength === 2048 * 1048576, "resolved once the disk was durable");
+		assert.ok(performance.now() - t0 >= 11000 && snap.memory.byteLength === multiSnapshotMiB * 1048576, "resolved once the disk was durable");
 		assert.equal((await vm.exited).reason, "stopped after a snapshot");
 
 		await sh2("echo before > /data/f; sync");
@@ -3321,7 +3330,7 @@ console.log(stdout.trim());
 	test("SMP: snapshot() of a machine busy on every CPU (saved while running, repeatedly), restored with as many CPUs; every task continues, kwtest's SMP checks pass in it and across its own snapshot, restored again; another CPU count is refused",
 		{ skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, async (t) => {
 		const cpus = testCpus && testCpus > 1 ? testCpus : 4;
-		const vm = await boot(t, { cpus, vsock: false, log: () => {} });
+		const vm = await boot(t, { cpus, memoryMiB: 512, vsock: false, log: () => {} });
 		assert.equal(vm.stats().cpus, cpus);
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
@@ -3436,7 +3445,7 @@ console.log(stdout.trim());
 			v.write("echo up-$((6*7))\n");
 			await a.waitFor(/up-42/);
 		};
-		const vm = await boot(t, { kernel: up, cpus: 1, vsock: false, log: () => {} });
+		const vm = await boot(t, { kernel: up, cpus: 1, vsock: false, memoryMiB: multiSnapshotMiB, log: () => {} });
 		await settled(vm);
 		const snap = await vm.snapshot({ stop: true });
 		assert.equal(snap.cpus, 1);
@@ -3459,7 +3468,7 @@ console.log(stdout.trim());
 		vmOld.write("echo old-file-$((6*7))\n");
 		await o.waitFor(/old-file-42/);
 		await vmOld.stop({ reason: "test" });
-		const vmSmp = await boot(t, { kernel: smp, cpus: 2, vsock: false, log: () => {} });
+		const vmSmp = await boot(t, { kernel: smp, cpus: 2, vsock: false, memoryMiB: multiSnapshotMiB, log: () => {} });
 		await settled(vmSmp);
 		const snapSmp = await vmSmp.snapshot({ stop: true });
 		assert.equal(snapSmp.cpus, 2);

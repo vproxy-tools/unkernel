@@ -65,7 +65,7 @@ const storageStatus = (p) => p.evaluate("document.getElementById('data-status').
 const port = 23000 + Math.floor(Math.random() * 1000);
 const base = `http://127.0.0.1:${port}/`;
 /** The page on the alpine image (the default is debian): these checks name Alpine's upper layer. */
-const home = `${base}?distro=alpine`;
+const home = `${base}?distro=alpine&mem=256`;
 const downloads = mkdtempSync(path.join(tmpdir(), "kw-data-dl-"));
 const server = await startServer({ port, host: "127.0.0.1" });
 console.log(`server: ${server.kind}, ${base}`);
@@ -151,11 +151,11 @@ try {
 
 	if (await a.evaluate("!!document.getElementById('opt-distro-debian')")) {
 		console.log("== 2c. another distro keeps its own changes");
-		await load(a, `${base}?distro=debian`);
+		await load(a, `${base}?distro=debian&mem=256`);
 		r = await a.run(`cat /usr/lib/kw-distro; ${BASE}; cat /etc/kw-overlay-test 2>&1 | head -1; echo deb-${marker} | sudo tee /etc/kw-overlay-test-debian >/dev/null; sync`);
 		check("debian: its own upper, Alpine's change not there", /^debian$/m.test(r.out) && /^data$/m.test(r.out) && !r.out.includes(`\n${marker}`), r.out.replace(/\n/g, " | "));
 		await a.evaluate("KW.sync({ timeout: 2000 })");
-		await load(a, `${base}?distro=debian`);
+		await load(a, `${base}?distro=debian&mem=256`);
 		r = await a.run("cat /etc/kw-overlay-test-debian; ls /data/distros | tr '\\n' ' '");
 		check("debian: its change survives a reload, /data/distros has both", r.out.includes(`deb-${marker}`) && /alpine debian/.test(r.out), r.out.replace(/\n/g, " | "));
 		await load(a, home);

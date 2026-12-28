@@ -265,7 +265,12 @@ export function nodeFs(dir: string): Fs {
 			await lock.swap(() => (isDir ? fsp.rmdir(real(p)) : fsp.unlink(real(p))));
 		},
 		async rename(from, to) {
-			await lock.swap(() => fsp.rename(real(from), real(to)));
+			await lock.swap(async () => {
+				// Windows rejects a directory rename onto itself. Still check
+				// that the source exists without following the final symlink.
+				if (from === to) await lstat(real(from));
+				else await fsp.rename(real(from), real(to));
+			});
 		},
 		async link(target, p) {
 			// A hard link names a file for good, so neither path may lead outside this directory: every

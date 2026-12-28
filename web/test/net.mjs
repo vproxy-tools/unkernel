@@ -9,10 +9,10 @@
 //
 // Runs against the built output (web/.output, `pnpm build:web` first), or
 // with --dev against the Vite dev server. The page is opened from
-// http://127.0.0.1, an origin the default Wisp server accepts, with
+// http://127.0.0.1, an origin the Wisp server accepts, with
 // ?distro=alpine (apk and wget are Alpine's; the default image is debian).
 // The console runs as the distro's user, so apk runs through sudo.
-//   wisp      the default Wisp server (wss://wisp.unkernel.dev:6680/): DHCP, DNS,
+//   wisp      the Wisp server (wss://wisp.unkernel.dev:6680/): DHCP, DNS,
 //             sudo apk update + apk add, http and https wget, a large download
 //             (throughput), and an unresolvable name failing.
 //   nonet     ?wisp=0: the guest boots without a network device, and wget
@@ -20,7 +20,7 @@
 import { PROMPT, opt, openPage, startServer } from "./lib.mjs";
 
 const only = opt("only", "wisp,nonet").split(",");
-const big = opt("big", "http://cachefly.cachefly.net/50mb.test");
+const big = opt("big", "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz");
 
 async function withPage(env, fn, query = "") {
 	const port = 19000 + Math.floor(Math.random() * 1000);
@@ -31,7 +31,7 @@ async function withPage(env, fn, query = "") {
 		page.on((msg) => {
 			if (msg.method === "Runtime.exceptionThrown") console.error("  [exception]", msg.params.exceptionDetails.exception?.description);
 		});
-		await page.goto(`http://127.0.0.1:${port}/?distro=alpine${query ? `&${query}` : ""}`);
+		await page.goto(`http://127.0.0.1:${port}/?distro=alpine&mem=256${query ? `&${query}` : ""}`);
 		await page.waitScreen(PROMPT, "shell prompt", 180000);
 		await fn({ run: page.run, hostLog: async () => page.consoleLines.join("\n") });
 	} finally {
@@ -63,13 +63,15 @@ if (only.includes("wisp")) await attempt("wisp", async () => {
 		check("wget http", r.rc === 0 && /Example Domain/.test(r.out), r.out);
 		r = await run("wget -q -O- https://example.com | grep -o '<title>[^<]*'");
 		check("wget https", r.rc === 0 && /Example Domain/.test(r.out), `${r.out} (${r.secs.toFixed(1)} s)`);
-		r = await run(`wget -O /dev/null '${big}' 2>&1 | tail -1; grep eth0 /proc/net/dev | awk '{print $2}'`, 600000);
+		r = await run(`set -o pipefail; wget -O- '${big}' 2>/dev/null | wc -c`, 600000);
 		const bytes = Number(r.out.split(/\s+/).pop());
 		check("large download", r.rc === 0 && bytes > 1e6,
-			`${r.out.split("\n")[0]}; ${(bytes / 1048576).toFixed(1)} MiB received on eth0 in total; this download took ${r.secs.toFixed(1)} s incl. shell round trip`);
-		r = await run("wget -q -T 10 -O- http://nonexistent.invalid/ 2>&1", 60000);
+			`${(bytes / 1048576).toFixed(1)} MiB downloaded; this download took ${r.secs.toFixed(1)} s incl. shell round trip`);
+		// Wisp reports the lookup failure after the TCP handshake. GNU wget
+		// retries that reset by default, so time one connection attempt.
+		r = await run("wget -q -t 1 -T 10 -O- http://nonexistent.invalid/ 2>&1", 60000);
 		check("unresolvable name fails", r.rc !== 0 && r.secs < 30, `${r.out} (${r.secs.toFixed(1)} s)`);
-	});
+	}, new URLSearchParams({ wisp: process.env.UNKERNEL_TEST_WISP || "wss://wisp.unkernel.dev:6680/" }).toString());
 });
 
 if (only.includes("nonet")) await attempt("nonet", async () => {

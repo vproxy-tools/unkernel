@@ -3,6 +3,8 @@
 // kwblk backends that need Node (see core/block.ts for the protocol).
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { readKwsparse } from "../core/kwsparse.ts";
@@ -218,6 +220,11 @@ export async function createImageFromKwsparse(path: string, bytes: Uint8Array | 
 	const tmp = `${path}.tmp-${process.pid}`;
 	const fd = fs.openSync(tmp, "wx");
 	try {
+		// NTFS otherwise allocates the whole logical size on truncate.
+		// Set the flag before extending the new file, never an existing disk.
+		if (process.platform === "win32") {
+			execFileSync(join(process.env.SystemRoot!, "System32", "fsutil.exe"), ["sparse", "setflag", tmp], { windowsHide: true });
+		}
 		fs.ftruncateSync(fd, img.size);
 		img.indices.forEach((b, i) => writeAt(fd, img.block(i), b * img.blockSize));
 		fs.fsyncSync(fd);

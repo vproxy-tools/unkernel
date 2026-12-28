@@ -4,7 +4,9 @@
 // Boot the kernel with Node's own node:wasi (uvwasi) providing every
 // wasi_snapshot_preview1 import, instead of the SDK's js/core/wasi.ts. This checks
 // that the kernel works with a third-party WASI preview 1 implementation.
-// Only the `unkernel` imports come from here: task switching (JSPI) and
+// On Windows uvwasi cannot poll a named pipe. The shell case uses Node's
+// stream for stdin on that platform. Otherwise only the `unkernel` imports
+// come from here: task switching (JSPI) and
 // stubs for no block device, no network device and no JIT (kwemu interprets).
 //
 //   node test/wasi-node.ts [--verbose]
@@ -152,10 +154,53 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		kw_host_jit_compile: () => -1,
 		kw_host_jit_free: () => {},
 	};
+	const imports = { ...wasi.wasiImport };
+	if (process.platform === "win32" && args.includes("--pipe")) {
+		// uvwasi returns ENOTCONN for a Windows pipe. Handle only the guest
+		// console's stdin subscription (first, optionally followed by a
+		// relative clock). Keep clock-only polling and file I/O in uvwasi.
+		const input = process.stdin;
+		const ready = () => input.readableLength || input.readableEnded;
+		input.read(0);
+		imports.poll_oneoff = new WebAssembly.Suspending(async (p: number, out: number, n: number, count: number) => {
+			const dv = new DataView(memory.buffer);
+			if (!n || dv.getUint8(p + 8) !== 1 || dv.getUint32(p + 16, true) !== 0)
+				return wasi.wasiImport.poll_oneoff!(p, out, n, count);
+			if (!ready()) {
+				const ms = n > 1 ? Number(dv.getBigUint64(p + 48 + 24, true)) / 1e6 : Infinity;
+				if (ms > 0) await new Promise<void>((resolve) => {
+					const wake = () => {
+						clearTimeout(timer);
+						input.off("readable", wake);
+						input.off("end", wake);
+						resolve();
+					};
+					const timer = Number.isFinite(ms) ? setTimeout(wake, Math.ceil(ms)) : undefined;
+					input.once("readable", wake);
+					input.once("end", wake);
+				});
+			}
+			const sub = ready() ? p : p + 48;
+			new Uint8Array(memory.buffer, out, 32).fill(0);
+			dv.setBigUint64(out, dv.getBigUint64(sub, true), true);
+			dv.setUint8(out + 10, dv.getUint8(sub + 8));
+			if (sub === p) dv.setBigUint64(out + 16, BigInt(input.readableLength), true);
+			dv.setUint32(count, 1, true);
+			return 0;
+		});
+		imports.fd_read = (fd: number, iov: number, n: number, count: number) => {
+			if (fd !== 0) return wasi.wasiImport.fd_read!(fd, iov, n, count);
+			const dv = new DataView(memory.buffer);
+			const len = n ? Math.min(input.readableLength, dv.getUint32(iov + 4, true)) : 0;
+			if (len) new Uint8Array(memory.buffer, dv.getUint32(iov, true), len).set(input.read(len));
+			dv.setUint32(count, len, true);
+			return 0;
+		};
+	}
 	const instance = new WebAssembly.Instance(module, {
 		env: { memory },
 		unkernel,
-		wasi_snapshot_preview1: wasi.wasiImport,
+		wasi_snapshot_preview1: imports,
 	} as unknown as WebAssembly.Imports);
 	retFromFork = WebAssembly.promising(instance.exports.ret_from_fork as () => unknown);
 	WebAssembly.promising(instance.exports._start as () => unknown)().then(
@@ -217,7 +262,7 @@ async function test(): Promise<void> {
 function boot(c: Case, verbose: boolean, timeoutMs = 120000): Promise<{ code: number | string; out: string }> {
 	return new Promise((resolve) => {
 		const child = spawn(process.execPath,
-			["--no-warnings", fileURLToPath(import.meta.url), "--run", c.kernel, c.initrd, c.cmdline ?? "console=hvc0", String(c.mib ?? 256)],
+			[...process.execArgv.filter((a) => a === "--experimental-wasm-jspi"), "--no-warnings", fileURLToPath(import.meta.url), "--run", c.kernel, c.initrd, c.cmdline ?? "console=hvc0", String(c.mib ?? 256), ...(c.script ? ["--pipe"] : [])],
 			{ stdio: [c.script ? "pipe" : "ignore", "pipe", "pipe"] });
 		let out = "";
 		let step = 0;

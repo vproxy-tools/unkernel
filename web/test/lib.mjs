@@ -6,7 +6,7 @@
 // WebSocket and fetch, and Playwright's cached Chromium if there is one
 // (--chrome PATH or CHROME= otherwise).
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,16 +68,20 @@ export async function startServer({ port, host, dev = flag("dev"), env = {}, out
  * closing the first page ends the browser.
  */
 export async function openPage(name, { shots, profile } = {}) {
-	const dport = 30000 + Math.floor(Math.random() * 20000);
+	let dport;
 	profile ??= path.join(tmpdir(), `kw-chrome-${process.pid}-${name}`);
 	const chrome = spawn(findChrome(), [
-		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", `--remote-debugging-port=${dport}`,
+		"--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--remote-debugging-port=0",
 		`--user-data-dir=${profile}`, "about:blank",
 	], { stdio: ["ignore", "ignore", "pipe"] });
 	let target;
 	for (let i = 0; i < 100 && !target; i++) {
 		await sleep(100);
-		try { target = (await (await fetch(`http://127.0.0.1:${dport}/json/list`)).json()).find((t) => t.type === "page"); } catch {}
+		try {
+			// Chromium chooses a free port, avoiding Windows reserved ranges.
+			dport = Number(readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]);
+			target = (await (await fetch(`http://127.0.0.1:${dport}/json/list`)).json()).find((t) => t.type === "page");
+		} catch {}
 	}
 	if (!target) { chrome.kill(); throw new Error("chrome did not start"); }
 	const page = await attachTarget(target, name, { shots });
@@ -175,7 +179,7 @@ async function attachTarget(target, name, { shots } = {}) {
 		async run(cmd, ms = 120000) {
 			const tag = `KW${++n}`;
 			const t0 = performance.now();
-			await page.type(`clear; echo ${tag}-BEGIN; ${cmd}; echo ${tag}-END-$?\r`);
+			await page.type(`clear; echo ${tag}-BEGIN; ${cmd}; printf '\\n${tag}-END-%d\\n' $?\r`);
 			const s = await page.waitScreen(new RegExp(`^${tag}-END-\\d+`, "m"), `${tag} (${cmd})`, ms);
 			const out = s.slice(s.lastIndexOf(`${tag}-BEGIN`) + tag.length + 7, s.search(new RegExp(`^${tag}-END`, "m"))).trim();
 			const rc = Number(s.match(new RegExp(`^${tag}-END-(\\d+)`, "m"))[1]);

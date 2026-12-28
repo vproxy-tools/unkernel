@@ -223,7 +223,7 @@ async function run() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "glimmer-check-"));
 	const frame = path.join(dir, "frame.ppm"), wav = path.join(dir, "sound.wav");
 	const cmd = `${mode ? `GLIMMER_MODE=${mode} ` : ""}glimmer --test 10`;
-	const input = `{${boot}}${cmd}\\n{4}{fb=${frame}}{1}${INJECT}{9}poweroff\\n`;
+	const input = `{${boot}}${cmd}\\n{4}{fb=${frame.split(path.sep).join("/")}}{1}${INJECT}{9}poweroff\\n`;
 	const cli = [path.join(root, "js/cli.ts"), "--display", "--no-net", "--timeout", String(boot + 60), "--input", input];
 	if (sound) cli.push("--sound-wav", wav);
 	if (opt("kernel")) cli.push("--kernel", opt("kernel"));
