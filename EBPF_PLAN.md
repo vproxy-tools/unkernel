@@ -333,20 +333,20 @@ TX    用户填充 UMEM → TX 环 → sendto/poll → xsk_generic_xmit → skb 
 
 **目标**　用 [xdp-project/xdp-tutorial](https://github.com/xdp-project/xdp-tutorial) 验收公开接口。优先保留应用源码、可执行文件、libxdp 调用和命令行。单独标记需要额外运行环境的情形。第 7.4 节的连续页要求仍然适用。
 
-**构建记录（2026-12-28）**　在 WSL x86-64 上使用教程 main 分支及其指定的 libbpf、xdp-tools 子模块。临时补齐 libpcap 和多架构开发头，将旧版 libbpf 的 const 限定符编译错误降为告警。未修改上游源码。basic01–04、packet01–03、experiment01 和 advanced03 共九个 BPF 源文件均生成对象，部分解析代码有编译告警。另用教程构建脚本链接了 x86-64 的 `af_xdp_user` 并验证 `--help`。未在 unkernel 中加载程序或验证收发，AArch64 用户程序仍需按目标 ABI 构建。
+**构建记录（2026-12-28）**　在 WSL x86-64 和 OrbStack Linux AArch64 上使用教程 main 分支及其指定的 libbpf、xdp-tools 子模块。补齐 libpcap 和多架构开发头，将旧版 libbpf 的 const 限定符编译错误降为告警。未修改上游源码。构建和运行方式见第 9 节 P6c。
 
 #### UMEM 分配方案
 
 [advanced03 用户程序](https://github.com/xdp-project/xdp-tutorial/blob/main/advanced03-AF_XDP/af_xdp_user.c) 调用 `posix_memalign()` 申请 4096 个帧，按 [libxdp 默认帧大小](https://github.com/xdp-project/xdp-tools/blob/main/headers/xdp/xsk.h) 每帧 4096 字节，共 **16 MiB**。应用把原始指针交给 `xsk_umem__create()`，收发时仍以该地址为基准，退出时调用 `free()`。页对齐、预触页和锁页均不能保证物理连续。4 KiB guest 页下该区域需要连续 4096 页，即 order 12。当前默认 `MAX_PAGE_ORDER=10`，一次普通伙伴分配上限为 4 MiB。原程序没有调整帧数的命令行参数。直接用原分配器只能尽力注册，不能承诺稳定成功。
 
-1. **提供可选的连续页分配入口。** 建议在 guest 增加专用设备（暂名 `/dev/kwumem`），用 fd 和 `mmap(MAP_SHARED)` 返回页对齐的可写映射。先验证按 VM 可选的启动期连续页池，按需启用，足以容纳一整块 16 MiB UMEM。评估 `alloc_contig_pages()` 作为后续按需方案，先核对 `CONFIG_CONTIG_ALLOC` 及内存隔离依赖。池耗尽或没有足够长的区间时返回 `ENOMEM`。避免对所有匿名内存分配施加连续性限制。
+1. **可选的连续页分配入口。** 使用 guest 的 `/dev/kwumem` 和 `mmap(MAP_SHARED)`。启动参数 `kwumem=16M` 请求预留一块连续内存。VM 内存不足 64 MiB 时不预留。大于 4 MiB 的请求需要独占这块池，未预留、耗尽或申请超过 16 MiB 均返回 `ENOMEM`。普通匿名内存的分配策略不变。
 2. **证明分配页可以长期固定。** 使用受管理的普通 RAM 页，验证 VMA、写权限和 `pin_user_pages(FOLL_WRITE | FOLL_LONGTERM)`。直接用 `VM_IO` 或 `VM_PFNMAP` 映射会被 `mm/gup.c` 拒绝。检查映射、socket 和页固定引用的不同释放顺序，最后一个引用消失后才允许复用，跨申请清零。原生代理还需 P6b 保证宿主进程映射同一组 guest 页。
-3. **动态链接程序优先试验按进程加载的分配器适配库。** 本次生成的 ELF 静态链接 libxdp/libbpf，动态引用 libc 的 `posix_memalign` 和 `free`。在专用启动环境中用 `LD_PRELOAD` 为指定尺寸和对齐的申请调用上述设备，准确记录映射并配对释放。普通分配透传，禁止只凭大小在系统范围内替换分配。注册后检查用户指针与内核 UMEM 对同一帧双向可见。禁止把应用已有堆缓冲区静默替换为另一块私有内存。
-4. **限制与替代。** 适配库尚未实现，且只面向允许动态预加载、满足该分配约定的程序。完全静态链接或禁用预加载时，可在构建时包装分配和释放函数，或只替换应用的分配与释放两处。保留原有 AF_XDP API。分别报告原环境直接运行、原二进制加适配库、重新链接三个结果。
+3. **动态链接程序按进程加载分配器适配库。** 本次生成的 ELF 静态链接 libxdp/libbpf，动态引用 libc 的 `posix_memalign` 和 `free`。在专用启动环境中用 `LD_PRELOAD` 为指定尺寸和对齐的申请调用上述设备，准确记录映射并配对释放。普通分配透传，禁止只凭大小在系统范围内替换分配。注册后检查用户指针与内核 UMEM 对同一帧双向可见。禁止把应用已有堆缓冲区静默替换为另一块私有内存。
+4. **限制与替代。** [适配库](native/tests/xdp-tutorial/umem.c) 的预加载版本面向 glibc，仅处理本程序的 4096 字节对齐、16 MiB 的申请。其他分配透传。禁用预加载时可在重新链接时包装分配和释放函数，保留 AF_XDP API。
 
 #### 兼容验收
 
-先按 [教程测试环境](https://github.com/xdp-project/xdp-tutorial/blob/main/testenv/testenv.sh) 在 guest 准备 netns、veth、IPv6 邻居和 bpffs，确认 `ip`、`tc`、`ethtool`、`ping` 可用。随后在隔离的 kwnet 接口重复，避免把管理流量全部重定向。下列命令是待验收用例，前提是 guest 具备相应权限、依赖库和 BPF 对象。
+先按 [教程测试环境](https://github.com/xdp-project/xdp-tutorial/blob/main/testenv/testenv.sh) 在 guest 准备 netns、veth、IPv6 邻居和 bpffs，确认 `ip`、`tc`、`ethtool`、`ping` 可用。随后在隔离的 kwnet 接口重复，避免把管理流量全部重定向。下列命令是验收用例，前提是 guest 具备相应权限、依赖库和 BPF 对象。
 
 ```sh
 ./af_xdp_user -d veth-adv03
@@ -649,13 +649,42 @@ WSL2、Windows、OrbStack、macOS 和 iPhone 真机 UP、双核 SMP 均通过 XD
 
 原生应用先在 guest 打开 `/dev/kwumem`，使用 `O_RDWR | O_CLOEXEC`。第一次以偏移 0 调用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`，分配一个按页清零的连续区间。一个打开的文件描述对应一块内存，可再映射其中的页对齐子区间。设备节点权限为 0600。默认伙伴分配上限是 4 MiB，碎片化时更小的申请也可能失败。16 MiB 另见 P6c。
 
-注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 18，需要匹配的模块、运行库与内核。
+注册仍用标准 `XDP_UMEM_REG`，传入用户指针。整个区间须在当前 VM 的同一个可写 UMEM 映射内。普通宿主堆或匿名内存返回 `EOPNOTSUPP`，只读和越界区间返回 `EFAULT`。宿主模块传递映射标识与字节偏移，guest 临时映射同一文件，沿用 Linux 长期固定、配额检查和释放路径。映射与 socket 各自持有引用。四环按实际页数映射，无 BPF Ring Buffer 的数据区别名。UP 也使用跨宿主 CPU 的内存屏障。Linux 传输协议 `UKN_VERSION` 为 19，需要匹配的模块、运行库与内核。
 
 2026-12-28，运行 [原生代理测试](native/tests/native-proxy/ebpf.sh)。[Go 对端](hosts/go/xdp_linux_test.go)在 WSL2 x86-64 的 Native-Only 和 Hybrid 各跑 4 组，OrbStack Linux AArch64 跑 4 组，均包含 UP、双核 SMP、解释器和实际 JIT。每组独立通过 XSK-01 至 XSK-06，设备注入 112 帧，逐字节验证 90 个 TX，覆盖 Generic、DRV、poll、epoll 和 sendto。
 
 - 用两份映射双向读写，注册有偏移的子区间。关闭分配器、解除原始映射后通过第二份映射继续收发，再先解除别名、后关闭 socket。验证越界、匿名内存、只读映射、禁止执行和锁页配额。离散 guest 页在 P6a 直接构造，原生分配器仅返回连续页。
 - 映射关闭通知异步到达，等待长期固定页计数平衡后核对空槽回退。注册检查后固定和释放各 3 页，完整收发、SIGKILL 和重新绑定后各 33 页，`/proc/kw_native_maps` 回到 0。再刻意保留 socket 和五个映射退出，检查模块 `active_maps` 恢复。两套 Linux 另通过普通文件映射、SIGBUS、双 VM 并发、运行时退出和批量解除映射。
 - Windows、macOS 和 iOS 没有 Linux 原生进程代理。对应平台复测模拟 AArch64 用户程序，iOS 真机仅运行解释器。反向重定向用例以协议和标记隔离 veth 背景流量，并验证其他标记仍可正常接收。
+
+### P6c　xdp-tutorial 验收
+
+2026-12-28，WSL2 和 Windows x86-64、OrbStack Linux 和 macOS AArch64 使用 AArch64 用户程序，各跑 UP/SMP 和解释器/JIT 四组。iPhone SE 真机用相同的 AArch64 内核和教程归档，跑 UP/SMP 解释器两组。Linux 原生代理在 WSL2 的 Native-Only、Hybrid 和 OrbStack 上分别跑四组。每组对 20 个程序检查实际执行模式，真机同时检查无代码池。
+
+**运行条件**　[构建脚本](native/tests/xdp-tutorial/build.sh) 接收已构建的教程目录和专用输出根目录。两套 Ubuntu 26.04 使用 clang 21、GCC、libelf、zlib、libpcap、多架构开发头、iproute2、ethtool、iputils-ping。内核样例从 `KSRC` 读取。先在教程目录初始化递归子模块并执行以下命令。
+
+```sh
+./configure
+make -C lib libbpf LIBBPF_CFLAGS="-O2 -Wno-error=discarded-qualifiers -fPIC"
+make -C lib libxdp
+make -C advanced03-AF_XDP EXTRA_CFLAGS="-I/usr/include/$(gcc -print-multiarch)"
+```
+
+回到本仓库执行 `bash native/tests/xdp-tutorial/build.sh "$TUTORIAL" "$ROOT"`，输出目录需在独立位置。模拟程序在 AArch64 Linux 上打包 `(cd "$ROOT" && find . -print0 | cpio --null -o -H newc --owner=0:0) > tutorial.cpio`。将归档追加到基础 initramfs 的测试副本，向 `uk_m1_test` 传内核、合并归档、`tutorial` 或 `tutorial-jit`，SMP 加 `--smp`。iOS 将归档放到 `native/build/linux-arm64/tutorial.cpio`，构建 UP/SMP 和执行 `hosts/ios/device.sh ebpf` 时设置 `KW_TUTORIAL=1`。原生进程使用当前 Linux ABI 的输出根目录，加载匹配的模块后设置 `UK_XDP_ROOT`、`UK_XDP_BUILD` 和 `UNKERNEL_SO` 为绝对路径，运行 `go -C hosts/go test -count=1 -v -run '^TestNativeTutorial$' .`。
+
+[测试入口](native/tests/xdp-tutorial/runner.c) 启用 `kwumem=16M`，挂载 bpffs，准备独立 netns、veth、双向 IPv6 静态邻居，检查 tc 和 ping。原生路径直接用 `setns(CLONE_NEWNET)` 进入对端，避免 `ip -n` 额外创建挂载命名空间。模拟程序用 ethtool 关闭 VLAN 卸载，原生代理对该工具仅验版本，libxdp 的队列枚举走 sysfs 回退。此处验证测试环境需要的功能，未运行完整的 testenv shell 脚本。
+
+| 用例 | 结果与条件 |
+| --- | --- |
+| T01 | 原程序使用普通分配器时，模拟路径本轮注册返回 `ENOMEM`，原生堆返回 `EOPNOTSUPP`。对原 glibc 二进制单独指定 `LD_PRELOAD=/tutorial/umem.so` 后默认程序在 veth 和 eth0 各收 8 帧。保持原有帧数、环大小和 memlock 调用。额外验证先解除映射再关 socket，固定期间不能复用，释放后逐页检查清零 |
+| T02 | 查询程序引用的 XSKMAP 和 Per-CPU Array。每批 8 帧在一个 CPU 上计数 8，奇数序号的 4 帧 PASS，另外 4 帧由教程接收。veth 使用忙轮询，eth0 使用队列 0、copy 和 poll。各组另由 kwnet 接收 3 个课程测试帧，宿主核对总计 27 帧 |
+| T03 | 用 netlink 读回程序 ID 和实际模式，4 次 DRV、1 次 Generic。每次发送 SIGINT，检查退出码、统计、卸载和下次重绑。预加载版本显式设置 `LIBXDP_SKIP_DISPATCHER=1`、`LIBXDP_OBJECT_PATH=/tutorial`。重新链接版本用 `--wrap` 包装分配和释放，未指定跳过 dispatcher，单程序回退可用。多程序 dispatcher 未通过验收 |
+| T04 basic01–04 | [课程加载器](native/tests/xdp-tutorial/lessons.c) 用教程 libbpf 加载原始对象，按函数名选择。验证放行、丢弃、计数和关闭加载器对象后从 bpffs 重开 Map，读回 1 包 64 字节 |
+| T04 packet01–03 | packet01 原练习只检查 1 字节，验证器拒绝。用 packet02 提供的解析解答检查 ICMP 偶数丢弃、奇数放行。端口改写练习仅放行，另用 packet-solutions 实测 UDP 目的端口减 1 和校验和加 1。packet03 的 Map 重定向在另一对 veth 收到改写目标 MAC 的帧。依赖 `bpf_printk` 的入口留给 D04 |
+| T04 experiment01、advanced01 | 以 XDP 类型加载旧节名的 `tailgrow_pass`，kwnet 收到 74 字节，输入 64 字节。advanced01 引用的 Linux 样例使用 `BPF_F_ANY_ALIGNMENT` 加载，TCX ingress 无 XDP 时写入 mark 41，有元数据时写入 42，接收端逐帧核验 |
+| T04 tracing01–04 | 跟踪事件和 perf 输出尚不支持。调试打印单列 D04，不能代替完整跟踪 |
+
+libxdp 的默认对象依赖可映射的 Array 全局数据。flat 内核为其分配独占整页，原生路径通过文件 mmap 验权后仅导出值区。代理还支持按调用方容量查询程序 Map ID 和通过 generic netlink 查询设备。完整跨页映射和冻结测试见 P7a。
 
 ### 构建与测试方法
 

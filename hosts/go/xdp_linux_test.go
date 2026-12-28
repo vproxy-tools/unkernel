@@ -24,6 +24,10 @@ func TestNativeXSK(t *testing.T) {
 	testNativeNetwork(t, "xsk", "PASS native XSK")
 }
 
+func TestNativeTutorial(t *testing.T) {
+	testNativeNetwork(t, "tutorial", "PASS xdp-tutorial advanced03")
+}
+
 func testNativeNetwork(t *testing.T, test, marker string) {
 	root, build := os.Getenv("UK_XDP_ROOT"), os.Getenv("UK_XDP_BUILD")
 	if root == "" || build == "" {
@@ -41,12 +45,17 @@ func testNativeNetwork(t *testing.T, test, marker string) {
 					defer cancel()
 					dev := &testnet.XDPPeer{}
 					var out, errout, console bytes.Buffer
+					init, args, cmd := "/ebpf", []string{mode, test}, ""
+					if test == "tutorial" {
+						init, args = "/tutorial/check", []string{"native", mode}
+						cmd = "console=hvc0 root=kwfile:1 rootfstype=kwfilefs ro kwumem=16M"
+					}
 					v, err := Start(ctx, Config{
 						DLLPath:    os.Getenv("UNKERNEL_SO"),
 						KernelPath: filepath.Join(build, image+suffix+".elf"),
 						CPUs:       uint32(i + 1), MemoryMiB: 512, AllowBPFJIT: mode == "jit",
 						SyscallMounts: []MountConfig{{HostPath: root, GuestPath: "/", NativeExec: true, ReadOnly: true}},
-						NetDevice:     dev, Init: "/ebpf", InitArgs: []string{mode, test},
+						NetDevice:     dev, Init: init, InitArgs: args, Cmdline: cmd,
 						NoTTYDaemon: true, Stdio: "pipes", Stdout: &out, Stderr: &errout, ConsoleOut: &console,
 					})
 					if err != nil {
@@ -58,7 +67,11 @@ func testNativeNetwork(t *testing.T, test, marker string) {
 					if err != nil || r.Err != nil || r.Code != 0 || !bytes.Contains(out.Bytes(), []byte(marker)) {
 						t.Fatalf("%v %+v\n%s\n%s\n%s", err, r, out.Bytes(), errout.Bytes(), console.Bytes())
 					}
-					if test == "xsk" {
+					if test == "tutorial" {
+						if stats.RxFrames != 27 || stats.RxDropped != 0 || len(dev.Sent) != 0 {
+							t.Fatalf("stats %+v, TX %x", stats, dev.Sent)
+						}
+					} else if test == "xsk" {
 						if stats.RxFrames != 112 || stats.RxDropped != 0 || len(dev.Sent) != 90 {
 							t.Fatalf("stats %+v, TX count %d", stats, len(dev.Sent))
 						}

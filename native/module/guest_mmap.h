@@ -241,7 +241,7 @@ static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __use
 	if (!sm.id || !sm.task || !sm.generation || sm.slot >= s->task_limit ||
 	    !PAGE_ALIGNED(sm.positions) || !PAGE_ALIGNED(sm.ring_size) ||
 	    !sm.ring_size || PAGE_SIZE != UKN_PAGE_SIZE || !(sm.flags & UKN_MMAP_F_NOEXEC) ||
-	    (kind != UKN_MMAP_F_RING && kind != UKN_MMAP_F_XSK && kind != UKN_MMAP_F_UMEM) ||
+	    (kind != UKN_MMAP_F_RING && kind != UKN_MMAP_F_PAGES && kind != UKN_MMAP_F_UMEM) ||
 	    (kind == UKN_MMAP_F_RING && !is_power_of_2(sm.ring_size)))
 		return -EINVAL;
 	map = kzalloc(sizeof(*map), GFP_KERNEL);

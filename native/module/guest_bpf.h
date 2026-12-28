@@ -37,6 +37,8 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 	u32 cmd = args[0], size = args[2], capacity, input;
 	void __user *arrays[4];
 	void __user *dest = NULL;
+	u64 map_ids = 0;
+	u32 map_count = 0;
 	int err;
 
 	BUILD_BUG_ON(sizeof(*attr) > sizeof(w->attr));
@@ -130,13 +132,29 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 			return -E2BIG;
 		dest = u64_to_user_ptr(attr->info.info);
 		w->output = attr->info.info_len;
-		/* Only the initial, zero-initialized metadata query is supported.
-		 * Never forward embedded pointers for second-pass arrays.
+		/* libxdp enumerates a program's maps with a second query.
+		 * Only send the count. The caller's pointer stays here.
 		 */
 		if (copy_from_user(w->bytes, dest, w->output))
 			return -EFAULT;
+		if (w->output >= offsetofend(struct bpf_prog_info, map_ids)) {
+			struct bpf_prog_info *info = (void *)w->bytes;
+
+			map_count = info->nr_map_ids;
+			map_ids = info->map_ids;
+			if (map_count > (UKN_BPF_BYTES - w->output) / sizeof(u32))
+				return -E2BIG;
+			if (map_count && !map_ids)
+				return -EFAULT;
+			if (!map_count && map_ids)
+				return -EOPNOTSUPP;
+			info->nr_map_ids = 0;
+			info->map_ids = 0;
+		}
 		if (memchr_inv(w->bytes, 0, w->output))
 			return -EOPNOTSUPP;
+		w->layout = map_count;
+		w->output += map_count * sizeof(u32);
 		attr->info.info = 0;
 		break;
 	default:
@@ -167,6 +185,19 @@ static long guest_bpf(struct binding *b, struct ukn_slot *slot, const unsigned l
 			    put_user(attr->query.attach_flags, &user->query.attach_flags) ||
 			    (size >= offsetofend(union bpf_attr, query.revision) &&
 			     put_user(attr->query.revision, &user->query.revision)))
+				return -EFAULT;
+		} else if (cmd == BPF_OBJ_GET_INFO_BY_FD && map_count) {
+			struct bpf_prog_info *info = (void *)w->bytes;
+			u32 bytes = map_count * sizeof(u32);
+			u32 actual;
+
+			if (w->output < bytes + offsetofend(struct bpf_prog_info, map_ids))
+				return -EPROTO;
+			actual = w->output - bytes;
+			info->map_ids = map_ids;
+			bytes = min(map_count, info->nr_map_ids) * sizeof(u32);
+			if (copy_to_user(u64_to_user_ptr(map_ids), w->bytes + actual, bytes) ||
+			    copy_to_user(dest, info, actual) || put_user(actual, &user->info.info_len))
 				return -EFAULT;
 		} else if (w->output && copy_to_user(dest, w->bytes, w->output))
 			err = -EFAULT;
