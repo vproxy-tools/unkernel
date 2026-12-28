@@ -173,7 +173,23 @@ rm -rf "$tstage"
 mkdir -p "$tstage/usr/bin"
 install_common "$tstage"
 for t in kwtest kwbench kwrec kwcap; do
-	"${cc_guest[@]}" -o "$tstage/usr/bin/$t" "$guest/src/test/$t.c"
+	extra=()
+	if [[ "$t" == kwtest && -n "${KW_NATIVE_TESTS:-}" ]]; then
+		# Build the pinned kernel's libbpf for the guest. Keep its tools
+		# headers local to libbpf and link only the ring consumer's code.
+		tools="${KSRC:?Native guest tests require a kernel checkout}/tools"
+		extra=(-DKW_NATIVE_TESTS -I"$tools/lib/bpf" "$guest/src/test/kwbpf.c"
+		       "$guest/src/test/kwring.c" -Wl,--gc-sections)
+		mkdir -p "$out/libbpf"
+		for unit in bpf ringbuf libbpf libbpf_utils; do
+			"${cc_guest[@]}" -ffunction-sections -fdata-sections \
+				-I"$tools/lib/bpf" -I"$tools/include" -I"$tools/include/uapi" \
+				-include "$tools/include/linux/compiler.h" -idirafter /usr/include \
+				-c "$tools/lib/bpf/$unit.c" -o "$out/libbpf/$unit.o"
+			extra+=("$out/libbpf/$unit.o")
+		done
+	fi
+	"${cc_guest[@]}" -o "$tstage/usr/bin/$t" "$guest/src/test/$t.c" "${extra[@]}"
 done
 if [ -n "${KW_NATIVE_TESTS:-}" ]; then
 	for t in kwsock kwfile; do

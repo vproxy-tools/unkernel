@@ -123,12 +123,15 @@ int main(int argc, char **argv)
 {
     int smp = argc == 5 && !strcmp(argv[4], "--smp");
     if ((argc != 4 && !smp) || (strcmp(argv[3], "abi") && strcmp(argv[3], "shell") &&
+                               strcmp(argv[3], "ebpf") && strcmp(argv[3], "ebpf-ring") &&
                                strcmp(argv[3], "interactive"))) {
         fprintf(stderr, "usage: uk_m1_test vmlinux.elf base.cpio "
-                "abi|shell|interactive [--smp]\n");
+                "abi|shell|ebpf|ebpf-ring|interactive [--smp]\n");
         return 2;
     }
     int abi = !strcmp(argv[3], "abi");
+    int ring = !strcmp(argv[3], "ebpf-ring");
+    int ebpf = ring || !strcmp(argv[3], "ebpf");
     int interactive = !strcmp(argv[3], "interactive");
     uk_host_ops_t ops = {0};
     ops.console_write = output;
@@ -141,6 +144,9 @@ int main(int argc, char **argv)
     cfg.kernel_path = argv[1];
     cfg.initrd_path = argv[2];
     cfg.cmdline = abi ? "console=hvc0 rdinit=/usr/bin/abitest" : "console=hvc0 rdinit=/init";
+    if (ebpf)
+        cfg.cmdline = ring ? "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf-ring" :
+                             "console=hvc0 rdinit=/usr/bin/kwtest -- ebpf";
     cfg.flags = UK_CFG_FLAG_FORCE_HIGH_ARENA;
     cfg.ops = &ops;
     char error[512];
@@ -164,6 +170,10 @@ int main(int argc, char **argv)
                  (!smp || strstr(console.log, "Brought up 1 node, 2 CPUs"));
             if (abi)
                 ok = ok && strstr(console.log, "abitest: 0 failure(s)") && !strstr(console.log, "FAIL ");
+            else if (ebpf)
+                ok = ok && strstr(console.log, "ok   ebpf interpreter") && strstr(console.log, "ok   seccomp:") &&
+                     (!ring || strstr(console.log, "ok   ebpf ring buffer")) &&
+                     strstr(console.log, "kwtest: 0 failure(s)") && !strstr(console.log, "FAIL ");
             else if (!interactive)
                 ok = ok && sent && strstr(console.log, " aarch64 ") &&
                      strstr(console.log, "M1_PIPE") && strstr(console.log, "child=42");
@@ -173,7 +183,7 @@ int main(int argc, char **argv)
             break;
         if (!interactive && monotonic_ms() - start > 60000)
             break;
-        if (!interactive && !abi && !sent && strstr(console.log, " # ")) {
+        if (!interactive && !abi && !ebpf && !sent && strstr(console.log, " # ")) {
             console.input = "uname -a; echo m1_pipe | tr a-z A-Z; "
                             "/bin/sh -c 'echo child=$((6*7))'; poweroff\n";
             sent = 1;

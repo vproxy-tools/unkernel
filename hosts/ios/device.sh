@@ -28,6 +28,12 @@ launch() {
     grep -E '^START |^VM |^PASS |^RESULT |^BENCH |canary OK|^halt=' "$file"
 }
 case "$1" in
+    ebpf)
+        for v in up smp; do
+            install_app "$v"
+            launch "$v-ebpf" DEVICECTL_CHILD_CHECK=ebpf
+            grep -q '^PASS ebpf' "$log/$v-ebpf.log"
+        done ;;
     I1)
         export DEVICECTL_CHILD_REPORT=off
         install_app up

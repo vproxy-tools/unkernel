@@ -122,7 +122,7 @@ esac
 # Keep the exact kernel revision in step with the host ABI.
 LINUX_REPO="${LINUX_REPO:-https://github.com/vproxy-tools/unkernel-linux.git}"
 LINUX_BRANCH=linux-7.3.4
-LINUX_COMMIT=48988b37114260025899eda3a4a51c5923481cdf
+LINUX_COMMIT=2bc238cefdc963418bb131979e5c9228705066f5
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
@@ -400,6 +400,11 @@ build_native() {
 	local k=(make -C "$ksrc" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc KW_NATIVE="$arch"
 		KW_INCLUDE="$root/include" KWEMU="$emulator" -j"$jobs")
 	"${k[@]}" "${frags[@]}"
+	# Apply last so SMP's reduced cgroup filter is replaced on Native only.
+	local bpf="$root/kernel/native-bpf.config"
+	"$ksrc/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$bpf"
+	"${k[@]}" olddefconfig
+	frags+=("$bpf")
 	check_config "$out" "${frags[@]}"
 	grep -qx CONFIG_KW_NATIVE=y "$out/.config"
 	if [[ $arch == x86_64 && -z "$emulator" ]]; then
@@ -430,7 +435,7 @@ build_native() {
 	llvm-nm -u "$out/vmlinux" >"$out/undefined"
 	if [ -s "$out/undefined" ]; then cat "$out/undefined" >&2; return 1; fi
 	if [[ "$variant" == up && -n "$emulator" ]]; then
-		KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
+		KSRC="$ksrc" KW_NATIVE_TESTS=1 KW_BASE_OUT="$out/initramfs" \
 			KW_VK=0 KW_VA=0 KW_RELEASE=0 "$root/guest/build.sh" base
 		cp "$out/initramfs/base.cpio" "$dest/"
 	fi

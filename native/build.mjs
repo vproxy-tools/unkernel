@@ -4,7 +4,7 @@
 // Build and check the Native host artifacts (libunkernel.{dll,so,dylib}, unkernel_node.node, unkernel[.exe])
 // and the Native Linux kernels (vmlinux.elf, vmlinux-smp.elf, base.cpio via kernel/build.sh native[-smp]).
 //
-//   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test|test-go]   (default: all)
+//   node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test-ebpf|test|test-go]   (default: all)
 //
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
@@ -319,7 +319,7 @@ function buildGo() {
 	}
 }
 
-function runCTests() {
+function runCTests(extendedBpf = false) {
 	linuxBuild("m0");
 	const out = path.join(nativeDir, "build");
 	const host = path.join(out, isWin ? "win64" : "unix", config);
@@ -345,7 +345,7 @@ function runCTests() {
 	}
 	for (const smp of [false, true]) {
 		const kernel = path.join(out, prefix + (smp ? "-smp.elf" : ".elf"));
-		for (const mode of ["abi", "shell"]) {
+		for (const mode of ["abi", "shell", extendedBpf ? "ebpf-ring" : "ebpf"]) {
 			run(path.join(host, "uk_m1_test" + exe), [kernel, path.join(out, "base.cpio"), mode, ...(smp ? ["--smp"] : [])]);
 		}
 	}
@@ -410,7 +410,8 @@ switch (cmd) {
 		run("bash", ["native/tests/arm64-deps.sh"]);
 		break;
 	case "test-c":
-		runCTests();
+	case "test-ebpf":
+		runCTests(cmd === "test-ebpf");
 		break;
 	case "all":
 		buildDll();
@@ -429,6 +430,6 @@ switch (cmd) {
 		runGoTests();
 		break;
 	default:
-		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test|test-go]");
+		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test-ebpf|test|test-go]");
 		process.exit(2);
 }
