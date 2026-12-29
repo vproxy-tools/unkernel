@@ -376,11 +376,15 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         uk_set_err(err, err_cap, "kernel lacks CONFIG_KW_DPDK");
         goto cleanup;
     }
-    int force_high = (cfg->flags & UK_CFG_FLAG_FORCE_HIGH_ARENA) != 0;
-    arena = uk_arena_alloc(cfg->memory_bytes, img_info.thread_size, force_high,
-                           cfg->flags, err, err_cap);
-    if (!arena)
+    if (cfg->memory_bytes < 0x40000ULL) {
+        uk_set_err(err, err_cap, "arena size too small (%llu bytes)", (unsigned long long)cfg->memory_bytes);
         goto cleanup;
+    }
+    if (cfg->memory_bytes > UK_MAX_MEMORY_BYTES) {
+        uk_set_err(err, err_cap, "arena size exceeds %llu GiB per-VM limit (%llu bytes)",
+                   (unsigned long long)(UK_MAX_MEMORY_BYTES >> 30), (unsigned long long)cfg->memory_bytes);
+        goto cleanup;
+    }
 
     uint64_t max_non_rw_end = 0x10000ULL;
     uint64_t max_load_end   = 0x10000ULL;
@@ -409,14 +413,14 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         }
         if (ph->p_filesz > ph->p_memsz ||
             ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset ||
-            ph->p_vaddr > arena->size || ph->p_memsz > arena->size - ph->p_vaddr) {
+            ph->p_vaddr > cfg->memory_bytes || ph->p_memsz > cfg->memory_bytes - ph->p_vaddr) {
             uk_set_err(err, err_cap, "PT_LOAD segment out of bounds (vaddr=0x%llx memsz=0x%llx)",
                        (unsigned long long)ph->p_vaddr, (unsigned long long)ph->p_memsz);
             goto cleanup;
         }
 
         uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz, page);
-        if ((ph->p_vaddr & (page - 1)) || seg_end > arena->size) {
+        if ((ph->p_vaddr & (page - 1)) || seg_end > cfg->memory_bytes) {
             uk_set_err(err, err_cap, "PT_LOAD incompatible with host page size %llu",
                        (unsigned long long)page);
             goto cleanup;
@@ -434,12 +438,6 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
             valid_entry = 1;
 #endif
         }
-        memcpy(arena->base + ph->p_vaddr, file_buf + ph->p_offset, (size_t)ph->p_filesz);
-        if (ph->p_memsz > ph->p_filesz) {
-            memset(arena->base + ph->p_vaddr + ph->p_filesz, 0,
-                   (size_t)(ph->p_memsz - ph->p_filesz));
-        }
-
         if (seg_end > max_load_end)
             max_load_end = seg_end;
         if ((ph->p_flags & PF_W) == 0 && seg_end > max_non_rw_end)
@@ -449,6 +447,20 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
     if (!valid_entry) {
         uk_set_err(err, err_cap, "invalid ELF entry point");
         goto cleanup;
+    }
+
+    /* Only RAM beyond the validated image may use a different page size. */
+    arena = uk_arena_alloc(cfg, img_info.thread_size, max_load_end, err, err_cap);
+    if (!arena)
+        goto cleanup;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || !ph->p_memsz)
+            continue;
+        memcpy(arena->base + ph->p_vaddr, file_buf + ph->p_offset, (size_t)ph->p_filesz);
+        if (ph->p_memsz > ph->p_filesz)
+            memset(arena->base + ph->p_vaddr + ph->p_filesz, 0,
+                   (size_t)(ph->p_memsz - ph->p_filesz));
     }
 
     /* Apply ELF relocations from PT_DYNAMIC */

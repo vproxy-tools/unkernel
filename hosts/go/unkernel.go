@@ -165,6 +165,9 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	if cfg.MemoryMiB == 0 {
 		cfg.MemoryMiB = 256
 	}
+	if cfg.MemoryMiB > abi.MaxMemoryBytes>>20 {
+		return nil, fmt.Errorf("unkernel: memory %d MiB exceeds %d GiB limit", cfg.MemoryMiB, abi.MaxMemoryBytes>>30)
+	}
 	var temp temporaryRoot
 	defer temp.close()
 	calls, direct, err := prepareSyscalls(&cfg, &temp)
@@ -317,6 +320,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		BootSpec:             bootSpec,
 		Cmdline:              cfg.Cmdline,
 		MemoryBytes:          cfg.MemoryMiB * 1024 * 1024,
+		HugePages:            cfg.HugePages,
 		CPUs:                 cpus,
 		DPDK:                 dpdk,
 		ForceHighArena:       cfg.ForceHighArena,

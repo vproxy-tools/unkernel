@@ -197,6 +197,7 @@ typedef struct uk_arena {
     uint64_t         rw_start;
     uint64_t         alignment;
     size_t           code_prefix;
+    size_t           mapping_size; /* includes code prefix and any HugeTLB tail padding */
 #ifdef UK_DPDK
     int              dpdk;
 #endif
@@ -323,7 +324,7 @@ void uk_set_err(char *buf, uint64_t cap, const char *fmt, ...);
 
 /* Arena helpers (native/memory/arena.c) */
 #define UK_BPF_FAR_PREFIX (UK_BPF_POOL_BYTES + (128U << 20))
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, uint32_t flags,
+uk_arena_t *uk_arena_alloc(const uk_config_t *cfg, uint64_t min_align, uint64_t image_end,
                            char *err, uint64_t err_cap);
 void        uk_arena_ref(uk_arena_t *arena);
 void        uk_arena_unref(uk_arena_t *arena);

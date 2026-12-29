@@ -89,7 +89,8 @@ uk_arena_t *uk_arena_borrow(uint8_t *base, uint64_t size, uint64_t rw,
 }
 #else
 #ifndef _WIN32
-static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align)
+static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align,
+                                   size_t align_offset)
 {
     long ps = sysconf(_SC_PAGESIZE);
     uint64_t page_sz = (ps > 0) ? (uint64_t)ps : 4096ULL;
@@ -102,7 +103,8 @@ static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align
         return NULL;
 
     uintptr_t raw = (uintptr_t)raw_p;
-    uintptr_t aligned = (raw + (uintptr_t)min_align - 1U) & ~((uintptr_t)min_align - 1U);
+    uintptr_t mask = (uintptr_t)min_align - 1U;
+    uintptr_t aligned = ((raw + align_offset + mask) & ~mask) - align_offset;
     if (aligned > raw) {
         munmap((void *)raw, (size_t)(aligned - raw));
     }
@@ -116,30 +118,17 @@ static uint8_t *posix_mmap_aligned(void *hint, uint64_t size, uint64_t min_align
 #endif
 
 static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_high,
-                                   size_t prefix, char *err, uint64_t err_cap)
+                                   size_t prefix, size_t ram_offset, size_t ram_align,
+                                   char *err, uint64_t err_cap)
 {
-    if (size < 0x40000ULL) {
-        uk_set_err(err, err_cap, "arena size too small (%llu bytes)", (unsigned long long)size);
-        return NULL;
-    }
-    if (size > UK_MAX_MEMORY_BYTES) {
-        uk_set_err(err, err_cap, "arena size exceeds %llu GiB per-VM limit (%llu bytes)",
-                   (unsigned long long)(UK_MAX_MEMORY_BYTES >> 30), (unsigned long long)size);
-        return NULL;
-    }
-    if (min_align < 65536ULL)
-        min_align = 65536ULL;
-    if ((min_align & (min_align - 1ULL)) != 0) {
-        uk_set_err(err, err_cap, "arena alignment must be power of two (%llu)", (unsigned long long)min_align);
-        return NULL;
-    }
-
     /* Reserve code and RAM together for relative calls. The prefix is
      * outside the GPA space and preserves the kernel alignment. */
     size += prefix;
     uint8_t *base = NULL;
 
 #ifdef _WIN32
+    (void)ram_offset;
+    (void)ram_align;
     /* Windows VirtualAlloc granularity is 64 KiB. */
     if (min_align > 65536ULL) {
         uk_set_err(err, err_cap, "arena alignment > 64 KiB not supported yet (%llu)", (unsigned long long)min_align);
@@ -197,12 +186,11 @@ static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_
         return NULL;
     }
 #else
-    if (min_align > (16ULL << 20)) {
-        uk_set_err(err, err_cap, "arena alignment too large (%llu)", (unsigned long long)min_align);
-        return NULL;
-    }
-
-    base = posix_mmap_aligned(NULL, size, min_align);
+    /* Align the RAM boundary, so even a 1 GiB page can immediately follow
+     * the image. Both prefix and ram_offset are multiples of min_align. */
+    size_t align = ram_align > min_align ? ram_align : min_align;
+    size_t offset = ram_align ? prefix + ram_offset : 0;
+    base = posix_mmap_aligned(NULL, size, align, offset);
     if (force_high && base && (uintptr_t)base <= 0x100000000ULL) {
         munmap(base, (size_t)size);
         base = NULL;
@@ -211,7 +199,7 @@ static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_
         for (uint64_t hint = 0x0000000200000000ULL;
              hint < 0x0000010000000000ULL;
              hint += 0x0000000100000000ULL) {
-            base = posix_mmap_aligned((void *)(uintptr_t)hint, size, min_align);
+            base = posix_mmap_aligned((void *)(uintptr_t)hint, size, align, offset);
             if (base && (uintptr_t)base > 0x100000000ULL)
                 break;
             if (base) {
@@ -262,24 +250,101 @@ static uk_arena_t *arena_try_alloc(uint64_t size, uint64_t min_align, int force_
 
     a->refcnt = 1;
     a->code_prefix = prefix;
+    a->mapping_size = size;
     a->base = base + prefix;
-    a->size = size - prefix;
     a->rw_start = 0x10000ULL;
     a->alignment = min_align;
-    arena_register(a);
     return a;
 }
 
-uk_arena_t *uk_arena_alloc(uint64_t size, uint64_t min_align, int force_high, uint32_t flags,
+#ifdef __linux__
+static int back_ram(uk_arena_t *a, size_t start, unsigned shift, int thp,
+                    char *err, uint64_t err_cap)
+{
+    uint8_t *ram = a->base + start;
+    size_t len = a->mapping_size - a->code_prefix - start;
+    if (thp) {
+        if (madvise(ram, len, MADV_HUGEPAGE)) {
+            uk_set_err(err, err_cap, "MADV_HUGEPAGE for guest RAM failed: %s", strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "Guest RAM THP requested offset=%zu bytes=%zu\n", start, len);
+        return 0;
+    }
+
+    /* Replace only the untouched tail of our own reservation. Keep the
+     * guard, JIT and every PT_LOAD on independently protectable pages. */
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_HUGETLB | (shift << MAP_HUGE_SHIFT);
+    if (mmap(ram, len, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED) {
+        int e = errno;
+        const char *reason = e == EINVAL || e == ENODEV ? "page size unsupported by host" : strerror(e);
+        uk_set_err(err, err_cap, "HugeTLB %u MiB x %zu for guest RAM failed: %s. "
+                   "Check /sys/kernel/mm/hugepages/hugepages-%ukB/free_hugepages",
+                   1U << (shift - 20), len >> shift, reason, 1U << (shift - 10));
+        return -1;
+    }
+    fprintf(stderr, "Guest RAM HugeTLB page=%uMiB pages=%zu offset=%zu bytes=%zu\n",
+            1U << (shift - 20), len >> shift, start, len);
+    return 0;
+}
+#endif
+
+uk_arena_t *uk_arena_alloc(const uk_config_t *cfg, uint64_t min_align, uint64_t image_end,
                            char *err, uint64_t err_cap)
 {
+    uint32_t flags = cfg->flags;
+    int force_high = (flags & UK_CFG_FLAG_FORCE_HIGH_ARENA) != 0;
+    size_t size = cfg->memory_bytes, start = 0, align = 0;
+    if (min_align < 65536ULL)
+        min_align = 65536ULL;
+    if (min_align > (16ULL << 20) || (min_align & (min_align - 1))) {
+        uk_set_err(err, err_cap, "invalid arena alignment (%llu)", (unsigned long long)min_align);
+        return NULL;
+    }
+#ifdef __linux__
+    unsigned shift = 0;
+    switch (flags & UK_CFG_HUGEPAGE_MASK) {
+    case 0: break;
+    case UK_CFG_FLAG_THP:
+    case UK_CFG_FLAG_HUGE_2M:   shift = 21; break;
+    case UK_CFG_FLAG_HUGE_512M: shift = 29; break;
+    case UK_CFG_FLAG_HUGE_1G:   shift = 30; break;
+    default:
+        uk_set_err(err, err_cap, "conflicting guest RAM huge page flags");
+        return NULL;
+    }
+    if (shift) {
+        align = (size_t)1 << shift;
+        start = (image_end + min_align - 1) & ~(min_align - 1);
+        if (start >= size) {
+            uk_set_err(err, err_cap, "no guest RAM after the kernel image");
+            return NULL;
+        }
+        if (!(flags & UK_CFG_FLAG_THP))
+            size = start + ((size - start + align - 1) & ~(align - 1));
+    }
+#else
+    (void)image_end;
+#endif
+    uk_arena_t *a = NULL;
     if (flags & UK_CFG_FLAG_BPF_JIT) {
         size_t prefix = (flags & UK_CFG_FLAG_BPF_FAR_TEST) ? UK_BPF_FAR_PREFIX : UK_BPF_POOL_BYTES;
-        uk_arena_t *a = arena_try_alloc(size, min_align, force_high, prefix, NULL, 0);
-        if (a)
-            return a;
+        a = arena_try_alloc(size, min_align, force_high, prefix, start, align, NULL, 0);
     }
-    return arena_try_alloc(size, min_align, force_high, 0, err, err_cap);
+    if (!a)
+        a = arena_try_alloc(size, min_align, force_high, 0, start, align, err, err_cap);
+    if (!a)
+        return NULL;
+#ifdef __linux__
+    if (shift && back_ram(a, start, shift, flags & UK_CFG_FLAG_THP, err, err_cap)) {
+        uk_arena_unref(a);
+        return NULL;
+    }
+#endif
+    /* Keep the final page's padding out of GPA, DMA and retained slices. */
+    a->size = cfg->memory_bytes;
+    arena_register(a);
+    return a;
 }
 
 #endif
@@ -306,8 +371,7 @@ void uk_arena_unref(uk_arena_t *arena)
 #ifdef _WIN32
             VirtualFree(arena->base - arena->code_prefix, 0, MEM_RELEASE);
 #else
-            int status = munmap(arena->base - arena->code_prefix,
-                                (size_t)arena->size + arena->code_prefix);
+            int status = munmap(arena->base - arena->code_prefix, arena->mapping_size);
 #ifdef UK_DPDK
             if (arena->dpdk)
                 fprintf(stderr, "DPDK final arena_refs=0 munmap=%d\n", status);

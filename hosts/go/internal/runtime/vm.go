@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,7 @@ type Options struct {
 	BootSpec             []byte
 	Cmdline              string
 	MemoryBytes          uint64
+	HugePages            string
 	CPUs                 uint32
 	DPDK                 *abi.DPDKConfig
 	ForceHighArena       bool
@@ -159,6 +161,23 @@ type VM struct {
 	closeOnce sync.Once
 }
 
+func hugePageFlag(mode string) (uint32, error) {
+	switch strings.ToLower(mode) {
+	case "", "off":
+		return 0, nil
+	case "thp":
+		return abi.CfgFlagTHP, nil
+	case "2m":
+		return abi.CfgFlagHuge2M, nil
+	case "512m":
+		return abi.CfgFlagHuge512M, nil
+	case "1g":
+		return abi.CfgFlagHuge1G, nil
+	default:
+		return 0, fmt.Errorf("unkernel: invalid hugepages %q (expected off, thp, 2M, 512M or 1G)", mode)
+	}
+}
+
 // Start loads libunkernel (if not already loaded), creates the VM, retains its
 // Arena, and launches the dedicated CPU 0 goroutine locked to an OS thread.
 func Start(parentCtx context.Context, opts Options) (*VM, error) {
@@ -178,6 +197,10 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 		opts.CPUs = 1
 	}
 
+	pageFlag, err := hugePageFlag(opts.HugePages)
+	if err != nil {
+		return nil, err
+	}
 	lib, err := abi.Load(opts.DLLPath)
 	if err != nil {
 		return nil, err
@@ -215,7 +238,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	vm.vmID = abi.RegisterHandler(vm)
 	ops := abi.DefaultHostOps(vm.vmID)
 
-	var flags uint32 = abi.CfgFlagCIdleWait
+	flags := abi.CfgFlagCIdleWait | pageFlag
 	if opts.ForceHighArena {
 		flags |= abi.CfgFlagForceHighArena
 	}

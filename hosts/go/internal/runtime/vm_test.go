@@ -22,6 +22,22 @@ import (
 	"unkernel-host/internal/abi"
 )
 
+func TestHugePageFlag(t *testing.T) {
+	for mode, want := range map[string]uint32{
+		"": 0, "off": 0, "thp": abi.CfgFlagTHP,
+		"2M": abi.CfgFlagHuge2M, "512m": abi.CfgFlagHuge512M, "1G": abi.CfgFlagHuge1G,
+	} {
+		if got, err := hugePageFlag(mode); err != nil || got != want {
+			t.Errorf("hugePageFlag(%q) = %#x, %v, want %#x", mode, got, err, want)
+		}
+	}
+	for _, mode := range []string{"0", "512K", "2M,1G", "auto"} {
+		if _, err := hugePageFlag(mode); err == nil {
+			t.Errorf("accepted invalid hugepages %q", mode)
+		}
+	}
+}
+
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()

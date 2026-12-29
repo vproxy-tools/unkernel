@@ -144,6 +144,10 @@ type Config struct {
 	Cmdline string
 	// MemoryMiB sets guest RAM size in MiB (default 256, max 65536).
 	MemoryMiB uint64
+	// HugePages requests Linux host backing for RAM beyond the kernel image.
+	// "" or "off" keeps host defaults, "thp" advises transparent huge pages.
+	// "2M", "512M" and "1G" require the specified HugeTLB size.
+	HugePages string
 	// CPUs sets guest vCPU count (default 1; > 1 selects an SMP image).
 	CPUs uint32
 	// DPDK reserves Linux SMP worker vCPUs. The embedding process must

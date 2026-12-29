@@ -896,6 +896,12 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
                    cfg->abi_version, UK_PUBLIC_ABI_VERSION);
         return NULL;
     }
+#ifndef __linux__
+    if (cfg->flags & UK_CFG_HUGEPAGE_MASK) {
+        uk_set_err(err_buf, err_cap, "guest RAM huge pages require a Linux host");
+        return NULL;
+    }
+#endif
     if (!cfg->kernel_path || cfg->kernel_path[0] == '\0') {
         uk_set_err(err_buf, err_cap, "uk_config.kernel_path is required");
         return NULL;

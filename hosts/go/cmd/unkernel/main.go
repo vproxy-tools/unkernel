@@ -153,6 +153,7 @@ func run(args []string) int {
 		dpdkDMA               = fs.String("dpdk-dma", "", "DPDK DMA policy: auto, pool or full")
 		dpdkPorts             multiFlag
 		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
+		hugePages             = fs.String("hugepages", "off", "Linux guest RAM backing: off, thp (hint), or required HugeTLB size 2M, 512M, 1G")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
 		nativeOnly            = fs.Bool("native-only", false, "run all userspace natively without kwemu or base.cpio")
 		allowBPFJIT           = fs.Bool("allow-bpf-jit", false, "permit the guest to enable the BPF JIT via net.core.bpf_jit_enable")
@@ -371,6 +372,7 @@ func run(args []string) int {
 		NAT:           natCfg,
 		Cmdline:       *cmdline,
 		MemoryMiB:     *memoryMiB,
+		HugePages:     *hugePages,
 		CPUs:          uint32(*cpus),
 		DPDK:          dpdk,
 		ConsoleOut:    conOut,

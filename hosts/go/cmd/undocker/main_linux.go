@@ -102,6 +102,7 @@ func (o *options) parse(args []string) ([]string, error) {
 	fs.StringVar(&cfg.DLLPath, "dll", "", "path to libunkernel.so")
 	fs.StringVar(&cfg.KernelPath, "kernel", "", "path to Native-Only vmlinux ELF")
 	fs.Uint64Var(&cfg.MemoryMiB, "memory", 512, "guest RAM in MiB")
+	fs.StringVar(&cfg.HugePages, "hugepages", "off", "Linux guest RAM backing: off, thp (hint), or required HugeTLB size 2M, 512M, 1G")
 	fs.Func("cpus", "number of guest CPUs", func(v string) error {
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil || n == 0 {
