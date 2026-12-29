@@ -5,6 +5,8 @@
 
 **状态**　P0 至 P7e 已完成。第 9 节记录各里程碑的实测结果，P7e 列出最终 30 组执行矩阵。Native 默认解释执行。桌面宿主可选择开启 JIT，iOS 真机仅使用解释器。
 
+**下一阶段已选方案 C，尚未实施。** 按[第 10 节](#10-方案-c移除-linux-原生用户程序的-ebpfxdp-代理)移除 Linux 原生用户程序的 eBPF/XDP 代理。本轮为原生程序新增的网络接口只保留 ping socket 和 ethtool 统计查询。第 6 至 9 节中的原生代理要求和实测数据适用于移除前的版本，后续验收以第 10 节为准。
+
 **目标**　在 Native x86-64 和 AArch64 内核中启用 Linux 通用 eBPF，直接复用上游对应架构的 JIT，在 `kwnet` 实现驱动级 Native XDP，并支持 guest 用户程序通过 AF_XDP 复制模式收发帧。首版同时交付第 8.6 节的 Map、程序测试与统计、网络扩展、内核 BTF、CO-RE、调试输出、双向事件通道和 kfunc。保留解释器，覆盖 UP 和 SMP。仅涉及 Native 构建，保持 Wasm 构建及 kwemu JIT 不变。
 
 **建议**　先打通解释器和可执行内存管理，再分别接入两个后端。以两份上游 `bpf_jit_comp.c` 零修改为首选。若必须改变生成的指令，优先提取小型架构接口，避免复制整份后端或在构建期间替换源码文本。
@@ -843,3 +845,70 @@ kernel/build.sh native-smp
 - [x] 记录机器、宿主系统、编译器、日期、内核配置、程序集和样本量。按 [Native 构建说明](native/README.md) 运行对应回归，保留未开启通用 eBPF 的默认构建作对照。
 
 **使用限制**　运行时关闭 JIT 只影响随后加载的程序。部署时还需按第 1 节核实程序类型和 helper，按第 7.4 节为 AF_XDP 预留连续 UMEM。
+
+## 10. 方案 C：移除 Linux 原生用户程序的 eBPF/XDP 代理
+
+### 10.1 范围
+
+仅撤回本轮为 Linux 原生进程经 `unkernel.ko` 使用 guest eBPF/XDP 增加的功能及配套扩展。以两个仓库各自开始接入 eBPF 前的源码为基线。原有的原生程序执行、系统调用转发、文件映射、网络和 seccomp 行为保持不变。
+
+| 路径 | 目标 |
+| --- | --- |
+| 原生 ping socket | 保留 IPv4、IPv6 的 ICMP 数据报 socket、消息收发和 guest 权限检查 |
+| 原生 ethtool | 保留 `SIOCETHTOOL` 的 `ETHTOOL_GSTATS`、嵌套缓冲区复制和长度检查，只查询 guest 设备 |
+| 其余原生代理新增内容 | 全部移除，包括 `bpf()`、BPF FD、共享 Map、双向 Ring Buffer、XDP 挂载、AF_XDP、UMEM 映射和注册，以及新增的 `AF_PACKET`、`NETLINK_GENERIC`、Classic BPF、TUN/TAP、iptables 替换和 `RLIMIT_MEMLOCK` 设置扩展。保留基线已有的 `NETLINK_ROUTE` 等能力 |
+| 模拟 AArch64 用户程序 | 保留 eBPF、libbpf、libxdp、BTF、CO-RE、Map、双向环、网络挂载点、AF_XDP 复制模式及教程。JIT 专用功能沿用第 8.6 节限制 |
+| Native 内核及驱动 | 保留解释器、双架构 JIT、宿主代码池、运行时开关、kwnet 驱动级与 Generic XDP、连续 UMEM 和 `/dev/kwumem`。Wasm 范围不变 |
+
+Hybrid 中由模拟程序加载的策略仍可处理原生程序经 kwnet 收到的流量。宿主直连流量仍按原有路径处理。x86-64 Native-Only 没有模拟用户程序，移除后不提供原生进程直接管理 guest BPF 的入口。
+
+### 10.2 保存与提交
+
+1. 实施前分别记录主仓库和 `~/unkernel-linux` 的完整功能版本，核实主仓库的 `LINUX_COMMIT` 与对应内核一致。可在两仓库各建一个本地保留分支，例如 `codex/keep-native-bpf`，指向这对版本。保留分支用于恢复完整能力，与下文的开发前基线分开。
+2. 在现有历史之上新增移除提交。按文件和补丁块区分共享实现与原生代理，避免整笔撤销混合提交。不做 rebase、squash、历史重写或强推。移除提交与无关工作分开，记录两仓库的对应关系，便于日后配对恢复。
+3. 先通过 `KSRC="$HOME/unkernel-linux"` 联调并完成下述验收。内核可先本地提交，稳定并在上游分支可用后再更新主仓库的 `LINUX_COMMIT`，取消 `KSRC` 复核固定版本。主仓库的实现、测试、文档和内核版本一起交付。
+
+### 10.3 实施清单
+
+- [ ] **Linux 通用代码**　恢复上游 Map、Program、Link、BTF 和统计 FD 的创建及发布路径，删除 `bpf_anon_fd()`、原生调用入口、代理专用的环地址导出、XSK 队列屏障替换和 memlock 扩展。保留模拟程序需要的平坦内存分配、跨尾处理、用户页别名和 AF_XDP 队列。
+- [ ] **Linux 架构代码**　删除两份 `native_bpf.h` 和 `native_maps.h` 中新增的映射、页引用与 UMEM 转换。逐段清理 `native_user.c`、`native_socket.h`、`native_msg.h`，相对基线只留下 ping socket 和 ethtool 所需改动。
+- [ ] **宿主模块和运行库**　删除 BPF 参数协议、FD 安装分支、`UKN_STAGE_RING`、专用映射标志及相关页管理。撤回为共享 BPF 页新增的自动启用 `UK_CFG_FLAG_NATIVE_STAGE` 和共享 RAM 重映射。保留基线的普通文件映射、原生请求队列、已有 staging 功能及本轮 JIT 代码池。
+- [ ] **ABI**　按基线恢复已移除的字段、保留位、命令号和仅由代理引起的版本变化。核对宿主模块、运行库和 guest 对协议的理解一致，验证完整代理版与精简版混用时按版本拒绝。若同期存在独立 ABI 变更，保留其版本要求。
+- [ ] **测试和文档**　删除专为原生 BPF 新增的测试入口、构建依赖、日志要求和共享测试中的原生分支。保留模拟用例、独立的 ping 和 ethtool 验证。同步更新 `NATIVE_SYSCALL.md`、本计划及矩阵校验工具，消除已移除能力的交付声明和失效链接。
+
+### 10.4 净差异验收
+
+**以开发前基线与移除后的最终树做双端比较。** 对已移除的功能，最终 `git diff` 应与从未引入过该功能时一致。不能只检查移除提交自身，也不能通过默认关闭、编译开关、空实现、注释旧代码或跳过测试来达标。
+
+在主仓库根目录确定两份基线。首次加入本计划的提交早于实现，其父提交固定的内核版本就是 Linux 侧基线。实施前确认这两个位置，保存供最终验收使用。
+
+```sh
+plan_start=$(git log -1 --diff-filter=A --format=%H -- EBPF_PLAN.md)
+main_base=$(git rev-parse "${plan_start}^")
+linux_base=$(git show "${main_base}:kernel/build.sh" | sed -n 's/^LINUX_COMMIT=//p')
+ksrc="$HOME/unkernel-linux"
+git -C "$ksrc" cat-file -e "${linux_base}^{commit}"
+```
+
+以下路径本轮只涉及应移除的功能。两仓库分别完成本地提交后，在各自的实施分支上检查最终树。两条命令均须无输出且返回 0。基线中不存在的专用文件应从最终树消失。
+
+```sh
+git -C "$ksrc" diff --exit-code "$linux_base" HEAD -- \
+  arch/wasm/include/asm/native_bpf.h arch/wasm/kernel/native_bpf.h \
+  arch/wasm/kernel/native_maps.h include/linux/bpf.h kernel/bpf/syscall.c \
+  kernel/bpf/btf.c kernel/sys.c net/xdp/xsk_queue.h
+git diff --exit-code "$main_base" HEAD -- \
+  include/uk_native.h include/uk_native_bpf.h native/module/guest_bpf.h \
+  native/module/guest_fds.h native/module/guest_mmap.h native/module/unkernel.c \
+  native/runtime/native_spawn.c native/runtime/syscall.c \
+  native/tests/native-proxy/ebpf.c native/tests/native-proxy/ebpf.sh \
+  hosts/go/xdp_linux_test.go NATIVE_SYSCALL.md
+```
+
+逐段审查两仓库完整的 `git diff "$base" HEAD`，其中 `base` 分别取对应基线。对混合文件核实每个剩余改动都能归入保留范围。重点检查 `kernel/bpf/ringbuf.c`、原生 socket 和 ioctl、`native/module/guest_socket.h`、`include/uk_runtime_abi.h`、`native/memory/elf_loader.c`、共用测试及校验脚本。检查文件模式、构建引用、未跟踪文件和工作区状态。若有独立变更，单列核实，不覆盖无关工作。
+
+### 10.5 运行验收
+
+- [ ] **模拟程序 18 组**　Ubuntu-WSL2、Windows、经 Windows SSH 连接 Mac 上的 OrbStack Linux 和 macOS 各跑 UP、双核 SMP 的解释器及实际 JIT。iOS 真机跑 UP、双核 SMP 的解释器与 JIT 拒绝测试。复核第 8.6 节模拟路径、kwnet、AF_XDP、连续 UMEM 和 xdp-tutorial。移除 P4、P4a、P6b、RB-05 及原生代理 12 组的成功要求，校验工具须对缺失的模拟组报错。
+- [ ] **原生程序**　WSL2 的 x86-64 Native-Only、Hybrid 和 OrbStack 的 AArch64 均跑 UP、SMP。实测 IPv4/IPv6 ping 收发、权限限制、ethtool 统计读回和非法长度。复核普通 socket、seccomp、文件映射、SIGBUS、进程退出和资源释放。用外部验收用例核对撤回的接口恢复基线行为，原生程序无法借代理加载 guest BPF 或注册 AF_XDP，调用不会意外转发给宿主 BPF。
+- [ ] **混合运行**　在 Hybrid 中用模拟程序挂载 kwnet XDP，向原生服务注入流量，核对放行、丢弃、计数和解绑后的恢复。另测宿主直连对照。确认两仓库净差异检查和运行验收均通过后再标记完成。
