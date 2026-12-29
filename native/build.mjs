@@ -424,6 +424,15 @@ switch (cmd) {
 	case "test-ebpf":
 		runCTests(cmd === "test-ebpf");
 		break;
+	case "test-dpdk": {
+		if (process.platform !== "linux") throw new Error("Run test-dpdk inside Linux with libdpdk installed");
+		const suites = process.argv.slice(3);
+		if (!suites.length)
+			suites.push("prototype", "isolation", "smoke", "coexist", "buffers", "faults", "xdp", "lifecycle", "polling");
+		for (const suite of suites)
+			run("bash", ["native/tests/dpdk/run.sh", "--suite", suite, "--cpus", "4", "--workers", "2-3"]);
+		break;
+	}
 	case "all":
 		buildDll();
 		buildNode();
@@ -441,6 +450,6 @@ switch (cmd) {
 		runGoTests();
 		break;
 	default:
-		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test-ebpf|test|test-go]");
+		console.error("usage: node native/build.mjs [check|abi|dll|node|go|kernel|kernel-smp|all|m0|fixtures|deps|test-c|test-ebpf|test-dpdk|test|test-go]");
 		process.exit(2);
 }

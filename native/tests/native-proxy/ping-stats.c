@@ -50,7 +50,50 @@ static int ping(int family)
     return close(fd);
 }
 
-int main(void)
+static int dpdk(int fd)
+{
+    struct ifreq req = { .ifr_name = "dpdk0" };
+    struct sockaddr_in ip = { .sin_family = AF_INET };
+    int on = 1;
+    CHECK(!ioctl(fd, SIOCGIFFLAGS, &req));
+    req.ifr_flags |= IFF_UP;
+    CHECK(!ioctl(fd, SIOCSIFFLAGS, &req));
+    CHECK(inet_pton(AF_INET, "192.0.2.1", &ip.sin_addr) == 1);
+    memcpy(&req.ifr_addr, &ip, sizeof(ip));
+    CHECK(!ioctl(fd, SIOCSIFADDR, &req));
+    CHECK(inet_pton(AF_INET, "255.255.255.0", &ip.sin_addr) == 1);
+    memcpy(&req.ifr_netmask, &ip, sizeof(ip));
+    CHECK(!ioctl(fd, SIOCSIFNETMASK, &req));
+    CHECK(!setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)));
+    CHECK(inet_pton(AF_INET, "192.0.2.255", &ip.sin_addr) == 1);
+    ip.sin_port = htons(42000);
+    enum { per_queue = 15, count = 2 * per_queue };
+    struct {
+        uint32_t cmd, n;
+        uint64_t values[count];
+    } stats = { .cmd = ETHTOOL_GSTATS, .n = count };
+    req.ifr_data = (void *)&stats;
+    CHECK(!ioctl(fd, SIOCETHTOOL, &req) && stats.n == count);
+    uint64_t rx = stats.values[2] + stats.values[per_queue + 2];
+    uint64_t tx = stats.values[3] + stats.values[per_queue + 3];
+    CHECK(sendto(fd, "ring", 4, 0, (void *)&ip, sizeof(ip)) == 4);
+    for (int i = 0; ; ++i) {
+        CHECK(i < 200);
+        usleep(10000);
+        CHECK(!ioctl(fd, SIOCETHTOOL, &req) && stats.n == count);
+        if (stats.values[2] + stats.values[per_queue + 2] > rx &&
+            stats.values[3] + stats.values[per_queue + 3] > tx)
+            break;
+    }
+    CHECK(!stats.values[1] && !stats.values[per_queue + 1]);
+    CHECK(!ioctl(fd, SIOCGIFFLAGS, &req));
+    req.ifr_flags &= ~IFF_UP;
+    CHECK(!ioctl(fd, SIOCSIFFLAGS, &req));
+    puts("PASS native DPDK UDP, IPv4/IPv6 ping, link and queue stats");
+    return close(fd);
+}
+
+int main(int argc, char **argv)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq lo = { .ifr_name = "lo" }, eth = { .ifr_name = "eth0" };
@@ -58,6 +101,8 @@ int main(void)
     lo.ifr_flags |= IFF_UP;
     CHECK(!ioctl(fd, SIOCSIFFLAGS, &lo));
     CHECK(!ping(AF_INET) && !ping(AF_INET6));
+    if (argc == 2 && !strcmp(argv[1], "dpdk0"))
+        return dpdk(fd);
 
     /* GSTATS requires the exact count from the kwnet driver. */
     enum { counters = 25 };

@@ -215,8 +215,8 @@ static int bind_queue(int fd, int idx, int q, int flags)
 	return bind(fd, (void *)&a, sizeof(a));
 }
 
-static int setup(struct xsk *x, unsigned char *p, unsigned bytes, unsigned chunk,
-		 int direction, int flags, int idx)
+static int setup_queue(struct xsk *x, unsigned char *p, unsigned bytes, unsigned chunk,
+		       int direction, int flags, int idx, int queue, int queues)
 {
 	struct xdp_mmap_offsets o;
 	struct xdp_options opt;
@@ -232,11 +232,11 @@ static int setup(struct xsk *x, unsigned char *p, unsigned bytes, unsigned chunk
 	if (direction & OUT)
 		CHECK(!map_ring(fd, XDP_TX_RING, RING, XDP_PGOFF_TX_RING, &o.tx, &x->out));
 	CHECK(bind_queue(fd, 0, 0, flags) < 0 && errno == ENODEV);
-	CHECK(bind_queue(fd, idx, 1, flags) < 0 && errno == EINVAL);
+	CHECK(bind_queue(fd, idx, queues, flags) < 0 && errno == EINVAL);
 	CHECK(bind_queue(fd, idx, 0, XDP_ZEROCOPY) < 0 && errno == EOPNOTSUPP);
 	CHECK(bind_queue(fd, idx, 0, XDP_USE_SG) < 0 && errno == EOPNOTSUPP);
 	CHECK(bind_queue(fd, idx, 0, XDP_SHARED_UMEM) < 0 && errno == EOPNOTSUPP);
-	for (int i = 0; bind_queue(fd, idx, 0, flags); i++) {
+	for (int i = 0; bind_queue(fd, idx, queue, flags); i++) {
 		CHECK(errno == EBUSY && i < 500);
 		usleep(1000);
 	}
@@ -244,6 +244,12 @@ static int setup(struct xsk *x, unsigned char *p, unsigned bytes, unsigned chunk
 	CHECK(!getsockopt(fd, SOL_XDP, XDP_OPTIONS, &opt, &len) && len == sizeof(opt));
 	CHECK(!(opt.flags & XDP_OPTIONS_ZEROCOPY));
 	return 0;
+}
+
+static int setup(struct xsk *x, unsigned char *p, unsigned bytes, unsigned chunk,
+		 int direction, int flags, int idx)
+{
+	return setup_queue(x, p, bytes, chunk, direction, flags, idx, 0, 1);
 }
 
 static int finish(struct xsk *x)
@@ -292,6 +298,37 @@ static int consume(struct xsk *x, unsigned addr, unsigned count, unsigned seq, u
 	for (unsigned j = sizeof(hdr); j < len; j++)
 		CHECK(!x->mem[d.addr + j]);
 	publish(r->consumer, i + 1);
+	return 0;
+}
+
+/* Exercise an arbitrary RX queue on a connected pair of test ports.
+ * Reuse the same copy-mode rings and descriptor checks as kwnet. */
+int kwxsk_queue(int from, int to, unsigned int queue, unsigned int queues, int jit)
+{
+	unsigned char packet[64] = {2,0,0,0,0,1, 2,0,0,0,0,2, 0x88,0xb6,
+				    1, 0, 64, 0, TAG, 0, 0};
+	unsigned char *mem = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct xsk x;
+	int map = array(BPF_MAP_TYPE_XSKMAP, 4), prog = tagged_redirect(map, TAG);
+
+	CHECK(mem != MAP_FAILED && map >= 0 && prog >= 0);
+	CHECK(!execution_mode(prog, BPF_PROG_TYPE_XDP, jit));
+	CHECK(!setup_queue(&x, mem, PAGE, 2048, IN, XDP_COPY, to, queue, queues));
+	CHECK(!fill(&x, 0) && !element(BPF_MAP_UPDATE_ELEM, map, queue, &x.fd));
+	CHECK(!attach(to, prog, XDP_FLAGS_DRV_MODE, 0));
+	control = socket(AF_PACKET, SOCK_RAW, 0);
+	CHECK(control >= 0 && !setsockopt(control, SOL_SOCKET, SO_PRIORITY,
+					  &queue, sizeof(queue)));
+	CHECK(!transmit(from, packet, sizeof(packet)));
+	CHECK(!consume(&x, 0, 1, 0, sizeof(packet)));
+	CHECK(!attach(to, -1, XDP_FLAGS_DRV_MODE, 0));
+	CHECK(!element(BPF_MAP_DELETE_ELEM, map, queue, NULL));
+	CHECK(!finish(&x) && !munmap(mem, PAGE));
+	close(control);
+	close(prog);
+	close(map);
+	printf("PASS XSKMAP copy queue=%u\n", queue);
 	return 0;
 }
 
