@@ -299,7 +299,7 @@ static int tool(char **args)
 }
 
 #define RUN(...) CHECK(!tool((char *[]){__VA_ARGS__, NULL}))
-static int testenv(int guest)
+static int testenv(void)
 {
 	CHECK(!mount("tmpfs", "/run", "tmpfs", 0, NULL));
 	RUN("ip", "netns", "add", "test");
@@ -316,10 +316,7 @@ static int testenv(int guest)
 	RUN("ip", "-n", "test", "neigh", "add", "fd00:1::1", "lladdr", "02:00:00:00:01:01",
 	    "dev", "veth0", "nud", "permanent");
 	RUN("tc", "qdisc", "show", "dev", "lab");
-	if (guest)
-		RUN("ethtool", "-K", "lab", "rxvlan", "off", "txvlan", "off");
-	else
-		RUN("ethtool", "--version");
+	RUN("ethtool", "-K", "lab", "rxvlan", "off", "txvlan", "off");
 	CHECK(!write_setting("/proc/sys/net/ipv4/ping_group_range", "0 0"));
 	/* Wait for the veth carrier transition before probing. The lab is
 	 * only for IPv6 reachability. Frame accounting starts separately. */
@@ -341,20 +338,18 @@ static int testenv(int guest)
 	return 0;
 }
 
-static int checks(int jit, int guest)
+static int checks(int jit)
 {
-	if (guest) {
-		mkdir("/dev", 0755);
-		mkdir("/proc", 0755);
-		mkdir("/sys", 0755);
-		CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
-		CHECK(!mount("proc", "/proc", "proc", 0, NULL));
-	}
+	mkdir("/dev", 0755);
+	mkdir("/proc", 0755);
+	mkdir("/sys", 0755);
+	CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
+	CHECK(!mount("proc", "/proc", "proc", 0, NULL));
 	if (access("/sys/class/net", F_OK))
 		CHECK(!mount("sysfs", "/sys", "sysfs", 0, NULL));
 	CHECK(!mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL));
 	CHECK(!chdir("/tutorial"));
-	CHECK(!testenv(guest));
+	CHECK(!testenv());
 	if (jit)
 		CHECK(!write_setting("/proc/sys/net/core/bpf_jit_enable", "1"));
 	CHECK(!write_setting("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1"));
@@ -384,10 +379,7 @@ static int checks(int jit, int guest)
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
-	int guest = argc >= 2 && !strcmp(argv[1], "guest");
-	int jit = argc >= 3 && !strcmp(argv[2], "jit");
-	int result = checks(jit, guest);
-	if (guest)
-		reboot(result ? RB_HALT_SYSTEM : RB_POWER_OFF);
+	int result = checks(argc >= 2 && !strcmp(argv[1], "jit"));
+	reboot(result ? RB_HALT_SYSTEM : RB_POWER_OFF);
 	return !!result;
 }

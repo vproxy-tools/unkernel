@@ -24,7 +24,7 @@ trap 'rm -f "$uapi/uapi"; rmdir "$uapi"' EXIT
 ln -s /usr/include "$uapi/uapi"
 clang -O2 -g -target bpf -I"$src/lib/install/include" -I"/usr/include/$(gcc -print-multiarch)" \
       -I"$uapi" -c "${KSRC:-$HOME/unkernel-linux}/samples/bpf/xdp2skb_meta_kern.c" -o "$d/meta.o"
-# Share the generated headers to run identical BPF bytecode on both Linux ABIs.
+# Reuse generated skeletons when rebuilding the AArch64 guest archive.
 skeleton() {
     local name=$1 header=$2
     if [[ -n $header ]]; then

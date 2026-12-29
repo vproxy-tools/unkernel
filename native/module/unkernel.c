@@ -18,7 +18,6 @@
 #include <linux/futex.h>
 #include <linux/hashtable.h>
 #include <linux/if.h>
-#include <uapi/linux/if_tun.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/kref.h>
@@ -183,10 +182,6 @@ struct guest_mapping {
 	struct session *session;
 	u64 token;
 	bool noexec;
-	struct page **ring;
-	unsigned int ring_pages, pinned_pages;
-	unsigned long first_pgoff;
-	bool linear, umem, user_producer;
 	struct native_event event;
 };
 
@@ -1421,7 +1416,7 @@ static bool can_install(u32 nr)
 	return is_open_call(nr) || is_dup_call(nr) || nr == __NR_fcntl ||
 	       nr == __NR_socket || is_accept_call(nr) || is_epoll_create(nr) ||
 	       is_eventfd_call(nr) || nr == __NR_pidfd_open ||
-	       nr == __NR_memfd_create || nr == __NR_bpf || nr == __NR_ioctl;
+	       nr == __NR_memfd_create || nr == __NR_ioctl;
 }
 
 static bool exec_call(u32 nr)
@@ -1546,10 +1541,6 @@ static bool valid_transition(const struct binding *b, const struct ukn_response 
 	if (req->type == UKN_FAULT)
 		return resp->action == UKN_RETURN && !resp->len && !resp->arg &&
 		       resp->result <= 0 && (resp->result || pushed);
-	if (req->type == UKN_SYSCALL && req->nr == __NR_bpf)
-		return !resp->arg && resp->len <= b->pushed_len &&
-		       ((resp->action == UKN_RETURN && resp->result <= 0) ||
-			(resp->action == UKN_INSTALL_FD && !resp->result));
 	if (req->type == UKN_SYSCALL && req->nr == __NR_mmap)
 		return resp->action == UKN_RETURN && !resp->len &&
 		       !(resp->arg & ~(UKN_MMAP_F_NOEXEC | UKN_MMAP_F_HOST_BACKED)) &&
@@ -1971,7 +1962,6 @@ static int provide_exec(struct session *s, const struct ukn_provide_exec __user 
 static int add_native_lib(struct session *s, const struct ukn_native_lib __user *arg);
 static int set_rootfs_ioctl(struct session *s, const struct ukn_rootfs __user *uarg);
 static int stage_mmap_ioctl(struct session *s, const struct ukn_stage_mmap __user *arg);
-static int stage_ring_ioctl(struct session *s, const struct ukn_stage_ring __user *arg);
 static int register_ring(struct session *s, const struct ukn_ring_config __user *uarg);
 static int ring_wait_vcpu(struct session *s, struct ukn_ring_wait __user *uarg);
 static int ring_commit_slot(struct session *s, u32 slot_idx);
@@ -2087,8 +2077,6 @@ static long session_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return set_rootfs_ioctl(s, (const struct ukn_rootfs __user *)arg);
 	case UKN_STAGE_MMAP:
 		return stage_mmap_ioctl(s, (const struct ukn_stage_mmap __user *)arg);
-	case UKN_STAGE_RING:
-		return stage_ring_ioctl(s, (const struct ukn_stage_ring __user *)arg);
 	case UKN_SLOT_STATE:
 		if (get_user(slot, (u32 __user *)arg))
 			return -EFAULT;
@@ -2751,8 +2739,6 @@ static unsigned int ioctl_input_size(u32 cmd)
 		return sizeof(struct termios2);
 	case TIOCSWINSZ:
 		return sizeof(struct winsize);
-	case TUNSETFILTEREBPF:
-	case TUNSETSTEERINGEBPF:
 	case FIOASYNC:
 	case FIONBIO:
 	case TIOCSPTLCK:
@@ -2976,7 +2962,6 @@ static u32 prepare_resident_io(struct ukn_slot *slot, const unsigned long *args,
 }
 
 #include "guest_fds.h"
-#include "guest_bpf.h"
 #include "guest_exec.h"
 #include "guest_pidns.h"
 #include "guest_rights.h"
@@ -3270,8 +3255,6 @@ static long proxy_call(struct binding *b, unsigned int nr, const unsigned long *
 		return result;
 	if (nr == __NR_mount)
 		return guest_mount(b, slot, args);
-	if (nr == __NR_bpf)
-		return guest_bpf(b, slot, args);
 	if (nr == __NR_memfd_create) {
 		struct ukn_response mresp;
 		int mlen, merr;

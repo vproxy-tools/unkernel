@@ -18,7 +18,7 @@ int load(enum bpf_prog_type type, const struct bpf_insn *insns, unsigned count);
 int load_hook(enum bpf_prog_type type, enum bpf_attach_type hook,
 	      const struct bpf_insn *insns, unsigned count);
 int kwdirect_checks(int jit);
-int kwhooks_checks(int jit, int native);
+int kwhooks_checks(int jit);
 int execution_mode(int fd, enum bpf_prog_type type, int jit);
 int kwbpf_basic_checks(int jit);
 int kwmaps_checks(int jit);

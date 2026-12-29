@@ -248,8 +248,7 @@ static int setting(const char *path, const char *value)
 
 static int split_cpus(void)
 {
-	/* Pin guest tasks even when the calling processes are native
-	 * and their host scheduler is independent of the VM. */
+	/* Keep the two consumers on different guest CPUs. */
 	CHECK(!mkdir(CPU_ROOT, 0700) && !mount("none", CPU_ROOT, "cgroup2", 0, NULL));
 	CHECK(!setting(CPU_ROOT "/cgroup.subtree_control", "+cpuset"));
 	CHECK(!mkdir(FIRST, 0700) && !mkdir(SECOND, 0700));
@@ -407,9 +406,6 @@ static int redirect_unix(struct commands *s, int group)
 	return 0;
 }
 
-/* Native callers have a separate host PID. Get the child task ID
- * from the TC program in its guest execution context.
- */
 static int exit_race(struct commands *s)
 {
 	int start[2], ready[2];

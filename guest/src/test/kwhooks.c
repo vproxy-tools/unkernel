@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
-/* Exercise the same hooks in kwemu and in a Linux native process. */
+/* Exercise network hooks in the guest. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -173,11 +173,11 @@ static int filters(int packet)
 	return 0;
 }
 
-static int maps(int native)
+static int maps(void)
 {
 	cpu_set_t mask, single;
 	CHECK(!sched_getaffinity(0, sizeof(mask), &mask));
-	int cpus = native ? 1 : CPU_COUNT(&mask);
+	int cpus = CPU_COUNT(&mask);
 	int types[] = { BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_PERCPU_ARRAY };
 	for (unsigned t = 0; t < COUNT(types); t++) {
 		int per = types[t] == BPF_MAP_TYPE_PERCPU_ARRAY;
@@ -193,20 +193,17 @@ static int maps(int native)
 		int fd = program(BPF_PROG_TYPE_SOCKET_FILTER, 0, f, COUNT(f));
 		CHECK(fd >= 0 && !setsockopt(pair[1], SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)));
 		for (int i = 0; i < cpus; i++) {
-			if (!native) {
-				CPU_ZERO(&single);
-				CPU_SET(i, &single);
-				CHECK(!sched_setaffinity(0, sizeof(single), &single));
-			}
+			CPU_ZERO(&single);
+			CPU_SET(i, &single);
+			CHECK(!sched_setaffinity(0, sizeof(single), &single));
 			for (int j = 0; j <= i; j++) {
 				char c;
 				CHECK(send(pair[0], "a", 1, 0) == 1 && recv(pair[1], &c, 1, MSG_DONTWAIT) == 1);
 			}
 		}
-		if (!native)
-			CHECK(!sched_setaffinity(0, sizeof(mask), &mask));
+		CHECK(!sched_setaffinity(0, sizeof(mask), &mask));
 		CHECK(!elem(BPF_MAP_LOOKUP_ELEM, m, 0, data));
-		if (per && !native)
+		if (per)
 			CHECK(data[0] == 1 && data[1] == (cpus == 2 ? 2 : 0));
 		CHECK(data[0] + data[1] == (cpus == 2 ? 3 : 1));
 		close(fd);
@@ -630,7 +627,7 @@ static int select_socket(int type, int lookup)
 	}
 	CHECK(value(hits, 0) >= 2);
 	CHECK(!close(server[1]));
-	/* A pending reference can outlive close, especially with a proxy.
+	/* A pending reference can outlive close.
 	 * Require removal from the socket map before testing fallback. */
 	for (int retry = 0; ; retry++) {
 		uint64_t cookie;
@@ -1192,16 +1189,14 @@ int kwdirect_checks(int jit)
 	return 0;
 }
 
-int kwhooks_checks(int jit, int native)
+int kwhooks_checks(int jit)
 {
 	use_jit = jit;
-	if (jit && !native)
+	if (jit)
 		CHECK(!write_text("/proc/sys/net/core/bpf_jit_enable", "1"));
-	if (native)
-		CHECK(!mount("none", "/tmp", "tmpfs", 0, NULL));
 	CHECK(!loopback());
 	CHECK(!rejected() && !lifecycle());
-	CHECK(!maps(native));
+	CHECK(!maps());
 	CHECK(!filters(0) && !filters(1));
 	CHECK(!cgroups());
 	int status;

@@ -306,8 +306,6 @@ int vm_prepare_syscalls(uk_vm_t *vm, uk_config_t *cfg, const uk_syscall_table_t 
             s->exports[i] = item;
         }
         s->file.exports = s->exports;
-        if (s->native)
-            cfg->flags |= UK_CFG_FLAG_NATIVE_STAGE;
     }
     return 0;
 

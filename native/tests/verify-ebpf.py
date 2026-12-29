@@ -21,13 +21,13 @@ def require(text, token, count=1):
         raise ValueError(f"{token!r}: expected {count}, found {text.count(token)}")
 
 
-def check(base, tutorial, cpus, jit, proxy):
+def check(base, tutorial, cpus, jit):
     require(base, f"M01 LRU per-CPU={cpus} ")
     for marker, count in (
         ("M02 IPv", 2), ("M03 outer=", 2), ("M04 type=", 2), ("M05 Bloom", 1),
         ("M06 type=", 2), ("M07 XDP", 1), ("M08 stage=", 3), ("D01 Array", 1),
         ("D06 storage type=", 3), ("RB-01 socket", 2), ("RB-02 wrap", 1),
-        ("RB-03 poll", 1), ("RB-04 mapping", 1), ("RB-05 native", int(proxy)),
+        ("RB-03 poll", 1), ("RB-04 mapping", 1),
     ):
         require(base, marker, count)
     stats = re.findall(r"M08 stage=(\d+) count=(\d+) time=(\d+)", base)
@@ -88,22 +88,6 @@ def cases(root):
         for log in (base, tutorial):
             require(log, "RESULT 0")
         yield "ios", "guest", cpu, False, base, tutorial
-    for arch in ("x64", "arm64"):
-        log = read(root / f"{arch}-proxy.log")
-        tests = read(root / f"{arch}-tutorial.log")
-        for kernel in (("vmlinux", "vmlinux-hybrid") if arch == "x64" else ("vmlinux",)):
-            for cpu in ("up", "smp"):
-                for jit in (False, True):
-                    mode = "jit" if jit else "interp"
-                    end = f"PASS native BPF {kernel} cpus={1 if cpu == 'up' else 2} {mode}"
-                    require(log, end)
-                    base = log.split(end)[0].split("PASS native BPF vmlinux")[-1]
-                    case = f"TestNativeTutorial/{kernel}{'-smp' if cpu == 'smp' else ''}-{mode}"
-                    require(tests, f"--- PASS: {case} ")
-                    start = f"=== RUN   {case}\n"
-                    require(tests, start)
-                    tutorial = tests.split(start)[1].split("=== RUN   ")[0]
-                    yield arch, kernel, cpu, jit, base, tutorial
 
 
 def main(root):
@@ -111,7 +95,7 @@ def main(root):
     for host, path, cpu, jit, base, tutorial in cases(root):
         label = (host, path, cpu, "jit" if jit else "interp")
         try:
-            result = check(base, tutorial, 1 if cpu == "up" else 2, jit, path != "guest")
+            result = check(base, tutorial, 1 if cpu == "up" else 2, jit)
         except ValueError as error:
             raise ValueError(f"{label}: {error}") from error
         rows.append((*label, *result))

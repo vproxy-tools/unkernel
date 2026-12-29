@@ -285,7 +285,7 @@ void check_boot(const char *kernel, const char *initrd, unsigned mib, const char
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- smp";
     if (tutorial) {
         ops.device_call = xdp_device;
-        cfg.cmdline = "console=hvc0 kwumem=16M rdinit=/tutorial/check -- guest";
+        cfg.cmdline = "console=hvc0 kwumem=16M rdinit=/tutorial/check";
     } else if (xsk) {
         ops.device_call = xdp_device;
         cfg.cmdline = "console=hvc0 rdinit=/usr/bin/kwtest -- xsk";

@@ -5095,17 +5095,17 @@ int main(int argc, char **argv)
 		goto done;
 	}
 	if (argc > 1 && (!strcmp(argv[1], "xsk") || !strcmp(argv[1], "xsk-jit"))) {
-		extern int kwxsk_checks(int jit, int native);
+		extern int kwxsk_checks(int jit);
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xsk mount proc");
-		CHECK(!kwxsk_checks(!strcmp(argv[1], "xsk-jit"), 0), "AF_XDP");
+		CHECK(!kwxsk_checks(!strcmp(argv[1], "xsk-jit")), "AF_XDP");
 		goto done;
 	}
 	if (argc > 1 && (!strcmp(argv[1], "xdp") || !strcmp(argv[1], "xdp-jit") ||
 			 !strcmp(argv[1], "xdp-nat") || !strcmp(argv[1], "xdp-wt") ||
 			 !strcmp(argv[1], "xdp-control") || !strcmp(argv[1], "xdp-net"))) {
 		extern int kwxdp_checks(int net, int jit);
-		extern int kwhooks_checks(int jit, int native);
+		extern int kwhooks_checks(int jit);
 		int jit = !strcmp(argv[1], "xdp-jit");
 		int net = !strcmp(argv[1], "xdp-nat") ? 4 : !strcmp(argv[1], "xdp-wt") ? 5 :
 			  !strcmp(argv[1], "xdp-control") ? 2 : !strcmp(argv[1], "xdp-net");
@@ -5113,7 +5113,7 @@ int main(int argc, char **argv)
 		mkdir("/proc", 0555);
 		CHECK(!mount("proc", "/proc", "proc", 0, NULL), "xdp mount proc");
 		if (!net)
-			CHECK(!kwhooks_checks(jit, 0), "BPF hooks");
+			CHECK(!kwhooks_checks(jit), "BPF hooks");
 		CHECK(!kwxdp_checks(net, jit), "kwnet XDP");
 		goto done;
 	}

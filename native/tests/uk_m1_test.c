@@ -179,8 +179,8 @@ int main(int argc, char **argv)
         cfg.cmdline = "console=hvc0 kw.bpf_pool_test=1 rdinit=/usr/bin/kwtest -- ebpf-denied";
     if (tutorial) {
         ops.device_call = xdp_device;
-        cfg.cmdline = tutorial_jit ? "console=hvc0 kwumem=16M rdinit=/tutorial/check -- guest jit" :
-                                     "console=hvc0 kwumem=16M rdinit=/tutorial/check -- guest";
+        cfg.cmdline = tutorial_jit ? "console=hvc0 kwumem=16M rdinit=/tutorial/check -- jit" :
+                                     "console=hvc0 kwumem=16M rdinit=/tutorial/check";
     } else if (xsk) {
         ops.device_call = xdp_device;
         cfg.cmdline = xsk_jit ? "console=hvc0 rdinit=/usr/bin/kwtest -- xsk-jit" :

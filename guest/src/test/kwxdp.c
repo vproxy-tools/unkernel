@@ -739,21 +739,6 @@ int kwxdp_checks(int net, int jit)
 		return arp_checks(net == 5);
 	if (net == 2)
 		return benchmark(1);
-	if (net == 3) {
-		CHECK(!inject(1, 64, 0, 1) && !receive(rx, 1, 0, 64));
-		CHECK(!inject(1, 64, 0, 2) && !receive(rx, 2, 0, 64));
-		int pass = action(XDP_PASS);
-		CHECK(pass >= 0 && !execution_mode(pass, BPF_PROG_TYPE_XDP, jit));
-		CHECK(!modes(pass) && !protocol_checks(1));
-		CHECK(!changed(index0, action(XDP_TX)));
-		CHECK(!inject(1, 64, 0, 7) && !drained(13) && !receive(rx, 0, 0, 0));
-		CHECK(!attach(index0, -1, DRV, 0));
-		close(pass);
-		close(rx);
-		close(control);
-		puts("PASS native XDP chain");
-		return 0;
-	}
 	if (net) {
 		/* Parallel Node VMs hold their first map across the RX barrier. */
 		union bpf_attr a = { .map_id = 1 };

@@ -150,7 +150,7 @@ enum uk_yield_kind {
 
 struct uk_native_mmap_arg {
     uint64_t task, id, token;
-    uint32_t slot, generation, flags, ring_size; /* UKN_MMAP_F_RING uses token as position GPA */
+    uint32_t slot, generation, flags, reserved;
 };
 UK_STATIC_ASSERT(sizeof(struct uk_native_mmap_arg) == 40, "native mmap arg ABI");
 

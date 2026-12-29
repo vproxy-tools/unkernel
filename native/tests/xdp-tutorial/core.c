@@ -186,8 +186,6 @@ static int tasks(struct kwcore *s, int jit)
 	CHECK(!bpf_map_lookup_elem(map, &self, &v) && v == 56);
 	close(barrier[1]);
 	CHECK(waitpid(pid, &status, 0) == pid && !status);
-	/* Native waitpid observes host exit. Wait for the guest to finish
-	 * processing UKN_EXIT and unhash its task before checking storage. */
 	struct pollfd p = { .fd = child };
 	CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLHUP));
 	CHECK(bpf_map_lookup_elem(map, &child, &v) < 0 && (errno == ESRCH || errno == ENOENT));
