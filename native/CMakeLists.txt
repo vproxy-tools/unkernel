@@ -10,6 +10,7 @@ endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+option(UK_DPDK "Build Linux DPDK support and software PMD tests" OFF)
 
 if(NOT WIN32)
     if(NOT CMAKE_BUILD_TYPE)
@@ -152,6 +153,41 @@ set_target_properties(libunkernel PROPERTIES
     OUTPUT_NAME "libunkernel"
     PREFIX ""
 )
+
+if(UK_DPDK)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "UK_DPDK requires a Linux host")
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk=26.11.0)
+    # libdpdk.pc does not link PMDs in shared mode. Use the matching prefix.
+    find_library(UK_RING_PMD rte_net_ring PATHS ${DPDK_LIBRARY_DIRS} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES ${UK_RING_PMD} PkgConfig::DPDK)
+    unset(UK_HAVE_RING CACHE)
+    check_c_source_compiles("
+        #include <rte_eth_ring.h>
+        #include <rte_lcore.h>
+        int main(void) {
+            return rte_thread_register() || rte_eth_from_rings(\"uk\", 0, 0, 0, 0, 0);
+        }" UK_HAVE_RING)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT UK_HAVE_RING)
+        message(FATAL_ERROR "DPDK ring PMD or external lcore registration unavailable")
+    endif()
+    add_library(uk_dpdk STATIC dpdk/eal.c dpdk/port.c
+        dpdk/map.c dpdk/rx.c dpdk/tx.c)
+    target_compile_definitions(uk_dpdk PRIVATE UK_DPDK)
+    target_include_directories(uk_dpdk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+    set_target_properties(uk_dpdk PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+    target_include_directories(uk_dpdk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(uk_dpdk PUBLIC ${UK_RING_PMD} PkgConfig::DPDK Threads::Threads)
+    add_executable(uk_dpdk_test tests/dpdk/prototype.c)
+    target_link_libraries(uk_dpdk_test PRIVATE uk_dpdk)
+    add_executable(uk_dpdk_tx_test tests/dpdk/tx.c)
+    target_include_directories(uk_dpdk_tx_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+    target_link_libraries(uk_dpdk_tx_test PRIVATE uk_dpdk)
+endif()
 
 add_subdirectory(../hosts/syscall syscall)
 
