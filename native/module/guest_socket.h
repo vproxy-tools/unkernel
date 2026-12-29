@@ -3,13 +3,16 @@
 #ifndef UKN_GUEST_SOCKET_H
 #define UKN_GUEST_SOCKET_H
 
-/* These commands use only inline members of the LP64 ifreq union.
- * Never follow ifr_data or issue an ioctl against a host interface.
+#include <linux/ethtool.h>
+
+/* Only GSTATS has a nested buffer. Marshal it separately and never
+ * issue an ioctl against a host interface.
  */
 static bool ifreq_command(u32 cmd)
 {
 	switch (cmd) {
 	case SIOCGIFINDEX:
+	case SIOCETHTOOL:
 	case SIOCGIFNAME:
 	case SIOCGIFFLAGS:
 	case SIOCSIFFLAGS:
@@ -34,13 +37,28 @@ static long guest_ifreq(struct binding *b, struct ukn_slot *slot,
 {
 	void __user *arg = (void __user *)args[2];
 	u32 cmd = (u32)args[1];
+	u32 input = sizeof(struct ifreq), capacity = input;
 	struct ukn_response resp;
 	int err;
 
 	BUILD_BUG_ON(sizeof(struct ifreq) != 40);
 	if (copy_from_user(slot->data, arg, sizeof(struct ifreq)))
 		return -EFAULT;
-	err = exchange_pull(b, UKN_SYSCALL, __NR_ioctl, 0, sizeof(struct ifreq), &resp);
+	if (cmd == SIOCETHTOOL) {
+		struct ifreq *ifr = (void *)slot->data;
+		struct ethtool_stats *stats = (void *)(ifr + 1);
+
+		arg = ifr->ifr_data;
+		ifr->ifr_data = NULL;
+		if (copy_from_user(stats, arg, sizeof(*stats)))
+			return -EFAULT;
+		if (stats->cmd != ETHTOOL_GSTATS || !stats->n_stats ||
+		    stats->n_stats > (UKN_DATA_SIZE - sizeof(*stats)) / sizeof(u64))
+			return -EOPNOTSUPP;
+		input += sizeof(*stats);
+		capacity = sizeof(*stats) + stats->n_stats * sizeof(u64);
+	}
+	err = exchange_pull(b, UKN_SYSCALL, __NR_ioctl, 0, input, &resp);
 	if (err)
 		return err;
 	if (resp.action != UKN_RETURN || resp.result > 0)
@@ -48,9 +66,10 @@ static long guest_ifreq(struct binding *b, struct ukn_slot *slot,
 	if (resp.result < 0 || cmd == SIOCSIFFLAGS || cmd == SIOCSIFADDR ||
 	    cmd == SIOCSIFNETMASK)
 		return resp.len ? -EPROTO : resp.result;
-	if (resp.arg != 2 || resp.len != sizeof(struct ifreq))
+	if (resp.arg != 2 || resp.len > capacity ||
+	    (cmd != SIOCETHTOOL && resp.len != sizeof(struct ifreq)))
 		return -EPROTO;
-	return copy_to_user(arg, slot->data, sizeof(struct ifreq)) ? -EFAULT : 0;
+	return copy_to_user(arg, slot->data, resp.len) ? -EFAULT : 0;
 }
 
 static long guest_rtentry(struct binding *b, struct ukn_slot *slot,
