@@ -65,6 +65,7 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
                          const char *cmdline,
                          uintptr_t vm_id,
                          uint32_t flags,
+                         const uk_dpdk_config_t *dpdk,
                          char *err_buf,
                          uint64_t err_cap);
 void      uk_unix_request_stop(const uk_unix_lib_t *lib, uintptr_t vm);

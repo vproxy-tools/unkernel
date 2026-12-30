@@ -69,6 +69,7 @@ type HostOps struct {
 
 // CreateParams holds Go-friendly parameters for uk_create.
 type CreateParams struct {
+	DPDK        *DPDKConfig
 	Syscalls    Syscalls
 	NrCPUs      uint32
 	MemoryBytes uint64
@@ -81,7 +82,18 @@ type CreateParams struct {
 	Flags       uint32
 }
 
-// Config mirrors uk_config_t (88 bytes).
+// DPDKConfig mirrors uk_dpdk_config_t. It contains no Go pointers.
+type DPDKConfig struct {
+	Workers     uint64
+	HostCPU     [16]uint16
+	Ports       uint32
+	DMA         uint32
+	PortWorkers [2]uint64
+	RXWorkers   [2]uint64
+	TXWorkers   [2]uint64
+}
+
+// Config mirrors uk_config_t (96 bytes).
 type Config struct {
 	ABIVersion  uint32
 	NrCPUs      uint32
@@ -96,6 +108,7 @@ type Config struct {
 	Reserved    uint32
 	BootSpec    *byte
 	BootSpecLen uint64
+	DPDK        *DPDKConfig
 }
 
 // Memory and config flag constants from include/unkernel.h.
@@ -107,6 +120,10 @@ const (
 	CfgFlagNativeOnly      uint32 = 1 << 3
 	CfgFlagNativeStage     uint32 = 1 << 4
 	CfgFlagBPFJIT          uint32 = 1 << 5
+	CfgFlagHuge2M          uint32 = 1 << 7
+	CfgFlagHuge512M        uint32 = 1 << 8
+	CfgFlagHuge1G          uint32 = 1 << 9
+	CfgFlagTHP             uint32 = 1 << 10
 )
 
 // Linux negative errno values returned across the device/host ABI.

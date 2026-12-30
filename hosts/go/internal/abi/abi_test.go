@@ -36,8 +36,14 @@ func TestABILayout(t *testing.T) {
 		t.Fatalf("offsetof(HostOps.DeviceCall) = %d, want 72", got)
 	}
 
-	if got := unsafe.Sizeof(Config{}); got != 88 {
-		t.Fatalf("sizeof(Config) = %d, want 88", got)
+	if got := unsafe.Sizeof(Config{}); got != 96 {
+		t.Fatalf("sizeof(Config) = %d, want 96", got)
+	}
+	if unsafe.Offsetof(Config{}.DPDK) != 88 || unsafe.Sizeof(DPDKConfig{}) != 96 ||
+		unsafe.Offsetof(DPDKConfig{}.RXWorkers) != 64 || unsafe.Offsetof(DPDKConfig{}.TXWorkers) != 80 ||
+		unsafe.Offsetof(DPDKConfig{}.PortWorkers) != 48 ||
+		unsafe.Offsetof(DPDKConfig{}.Ports) != 40 || unsafe.Offsetof(DPDKConfig{}.DMA) != 44 {
+		t.Fatal("DPDK config layout mismatch")
 	}
 	if got := unsafe.Offsetof(Config{}.Ops); got != 56 {
 		t.Fatalf("offsetof(Config.Ops) = %d, want 56", got)

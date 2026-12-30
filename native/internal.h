@@ -17,7 +17,12 @@
 
 UK_STATIC_ASSERT(sizeof(uk_exit_t) == 16, "uk_exit_t must be 16 bytes");
 UK_STATIC_ASSERT(sizeof(uk_host_ops_t) == 80, "uk_host_ops_t must be 80 bytes");
-UK_STATIC_ASSERT(sizeof(uk_config_t) == 88, "uk_config_t must be 88 bytes");
+UK_STATIC_ASSERT(sizeof(uk_config_t) == 96, "uk_config_t must be 96 bytes");
+UK_STATIC_ASSERT(offsetof(uk_config_t, dpdk) == 88, "uk_config_t.dpdk offset");
+UK_STATIC_ASSERT(sizeof(uk_dpdk_config_t) == 96, "DPDK config size");
+UK_STATIC_ASSERT(offsetof(uk_dpdk_config_t, port_workers) == 48, "DPDK port mask offset");
+UK_STATIC_ASSERT(offsetof(uk_dpdk_config_t, rx_workers) == 64, "DPDK RX masks");
+UK_STATIC_ASSERT(offsetof(uk_dpdk_config_t, tx_workers) == 80, "DPDK TX masks");
 
 /* Platform lock and atomic primitives */
 #ifdef _WIN32

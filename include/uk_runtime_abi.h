@@ -12,7 +12,7 @@
 #include "uk_device_req.h"
 #include "uk_syscall_types.h"
 
-#define UK_RUNTIME_ABI_VERSION 6U
+#define UK_RUNTIME_ABI_VERSION 13U
 #define UK_ELF_NOTE_NAME       "UNKERNEL"
 #define UK_ELF_NOTE_TYPE_INFO  0x4B570001U
 
@@ -32,6 +32,7 @@
 #define UK_IMG_FLAG_NO_EMU         (1U << 14)
 #define UK_IMG_FLAG_NATIVE_LIB     (1U << 16) /* accepts UKN_OPEN_LIBRARY */
 #define UK_IMG_FLAG_KWBOX          (1U << 15) /* can start the embedded AArch64 launcher */
+#define UK_IMG_FLAG_DPDK           (1U << 17) /* SMP worker isolation and DPDK boot fields */
 
 #define UK_BOOT_FLAG_PAGE_REPORTING (1U << 0)
 #define UK_BOOT_FLAG_HOST_SOCKET    (1U << 1)
@@ -146,7 +147,55 @@ enum uk_yield_kind {
     UK_YIELD_NATIVE_PID_MAX = 32, /* returns host /proc/sys/kernel/pid_max */
     UK_YIELD_NATIVE_STAGE_MMAP = 33, /* a0: uk_native_mmap_arg GPA -> 0 or -errno */
     UK_YIELD_BPF_CODE = 34, /* a0: uk_bpf_code_op, a1: VA, a2: bytes */
+    UK_YIELD_DPDK = 35, /* a0: uk_dpdk_op, a1: port, a2: batch GPA or generation */
 };
+
+enum uk_dpdk_op {
+    UK_DPDK_UP = 1, UK_DPDK_DOWN, UK_DPDK_POLL, UK_DPDK_POOL,
+    UK_DPDK_CHANNELS, UK_DPDK_RESET, UK_DPDK_TX
+};
+
+#define UK_DPDK_BURST 32U
+#define UK_DPDK_FRAME 1536U
+#define UK_DPDK_PAGES 256U
+#define UK_DPDK_PAGE 4096U
+#define UK_DPDK_HEAD 256U
+
+struct uk_dpdk_packet {
+    uint64_t gpa;
+    uint32_t len;
+    uint32_t flags;
+};
+
+#define UK_DPDK_POOL_ONLY 1 /* UK_DPDK_UP result for a restricted domain */
+#define UK_DPDK_TX_DEPTH 512U
+#define UK_DPDK_TX_SEGS 8U
+
+enum uk_dpdk_tx_reason {
+    UK_DPDK_TX_SHARED, UK_DPDK_TX_BASELINE, UK_DPDK_TX_UNMAPPED,
+    UK_DPDK_TX_LIMIT, UK_DPDK_TX_FRAG_LIST, UK_DPDK_TX_REASONS
+};
+
+struct uk_dpdk_tx {
+    uint64_t token;
+    uint32_t count, reason;
+    struct uk_dpdk_packet seg[UK_DPDK_TX_SEGS];
+};
+
+struct uk_dpdk_batch {
+    uint32_t generation, queue;
+    uint32_t rx_budget, tx_count;
+    uint32_t received, sent;
+    uint64_t pool_gpa;
+    uint32_t recycle_count, reserved;
+    uint32_t recycle[UK_DPDK_BURST]; /* generation + 8-bit page index */
+    struct uk_dpdk_packet rx[UK_DPDK_BURST];
+    struct uk_dpdk_tx tx[UK_DPDK_BURST];
+    uint32_t completion_count, reserved_tx;
+    uint64_t completed[UK_DPDK_BURST];
+};
+
+UK_STATIC_ASSERT(sizeof(struct uk_dpdk_batch) == 5552, "DPDK burst ABI");
 
 struct uk_native_mmap_arg {
     uint64_t task, id, token;
@@ -212,6 +261,13 @@ struct uk_boot_info {
     uint64_t yield_entry;         /* uk_yield_fn_t (SysV x64 / AAPCS64 callable) */
     uint64_t boot_spec_gpa;       /* NUL-delimited key=val boot spec GPA (0 if none) */
     uint64_t boot_spec_size;
+    uint32_t dpdk_workers;       /* Union of isolated guest vCPUs */
+    uint16_t dpdk_tx_workers[2];
+    uint32_t dpdk_ports;         /* zero when disabled */
+    uint16_t dpdk_rx_workers[2]; /* Nonempty for each port, ascending queue order */
 };
 
-UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 96, "uk_boot_info must be 96 bytes");
+UK_STATIC_ASSERT(offsetof(struct uk_boot_info, dpdk_workers) == 96, "DPDK boot offset");
+UK_STATIC_ASSERT(offsetof(struct uk_boot_info, dpdk_tx_workers) == 100, "DPDK TX masks");
+UK_STATIC_ASSERT(offsetof(struct uk_boot_info, dpdk_rx_workers) == 108, "DPDK port masks");
+UK_STATIC_ASSERT(sizeof(struct uk_boot_info) == 112, "uk_boot_info must be 112 bytes");

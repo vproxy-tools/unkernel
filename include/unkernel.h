@@ -24,7 +24,7 @@ extern "C" {
 #  define UK_API __attribute__((visibility("default")))
 #endif
 
-#define UK_PUBLIC_ABI_VERSION 4U
+#define UK_PUBLIC_ABI_VERSION 8U
 
 typedef struct uk_vm uk_vm_t;
 typedef struct uk_syscall_table uk_syscall_table_t;
@@ -66,6 +66,17 @@ typedef struct uk_host_ops {
 
 #define UK_MAX_MEMORY_BYTES   (64ULL * 1024ULL * 1024ULL * 1024ULL) /* 64 GiB per-VM cap */
 
+/* Linux SMP only. Ring ports are numbered in creation order. */
+typedef struct uk_dpdk_config {
+    uint64_t workers;         /* union of port masks or zero to infer it, CPU 0 reserved */
+    uint16_t host_cpu[16];    /* indexed by Guest vCPU */
+    uint32_t ports;
+    uint32_t dma;             /* 0 auto, 1 pool, 2 full */
+    uint64_t port_workers[2]; /* ascending vCPU order per port, zero inherits workers */
+    uint64_t rx_workers[2];   /* zero inherits port_workers, then workers */
+    uint64_t tx_workers[2];
+} uk_dpdk_config_t;
+
 typedef struct uk_config {
     uint32_t             abi_version;
     uint32_t             nr_cpus;       /* >= 1 (M0-M4: UP only; M5: SMP) */
@@ -80,6 +91,7 @@ typedef struct uk_config {
     uint32_t             _reserved;
     const uint8_t       *boot_spec;     /* Optional NUL-terminated key=value records */
     uint64_t             boot_spec_len; /* At most 64 KiB, independent of initrd */
+    const uk_dpdk_config_t *dpdk;       /* Optional, copied at creation */
 } uk_config_t;
 
 /* Config flags */
@@ -90,6 +102,14 @@ typedef struct uk_config {
 #define UK_CFG_FLAG_NATIVE_STAGE      (1U << 4) /* Allow native staging from guest files */
 #define UK_CFG_FLAG_BPF_JIT           (1U << 5) /* Permit a per-VM code pool on desktop hosts */
 #define UK_CFG_FLAG_BPF_FAR_TEST      (1U << 6) /* Test only: place the pool beyond arm64 BL range */
+/* Linux guest RAM after the ELF image. Select at most one. Fixed sizes
+ * require HugeTLB pages, THP only requests transparent huge pages. */
+#define UK_CFG_FLAG_HUGE_2M           (1U << 7)
+#define UK_CFG_FLAG_HUGE_512M         (1U << 8)
+#define UK_CFG_FLAG_HUGE_1G           (1U << 9)
+#define UK_CFG_FLAG_THP               (1U << 10)
+#define UK_CFG_HUGEPAGE_MASK          (UK_CFG_FLAG_HUGE_2M | UK_CFG_FLAG_HUGE_512M | \
+                                       UK_CFG_FLAG_HUGE_1G | UK_CFG_FLAG_THP)
 
 UK_API uk_vm_t *uk_create(const uk_config_t *cfg, char *err_buf, uint64_t err_cap);
 UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall_table_t *table,

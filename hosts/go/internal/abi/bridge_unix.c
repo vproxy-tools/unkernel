@@ -157,6 +157,7 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
                          const char *cmdline,
                          uintptr_t vm_id,
                          uint32_t flags,
+                         const uk_dpdk_config_t *dpdk,
                          char *err_buf,
                          uint64_t err_cap)
 {
@@ -184,6 +185,7 @@ uintptr_t uk_unix_create(const uk_unix_lib_t *lib,
     cfg.cmdline      = cmdline;
     cfg.ops          = &ops;
     cfg.flags        = flags;
+    cfg.dpdk         = dpdk;
 
     if (network || count) {
         uk_syscall_table_t table;

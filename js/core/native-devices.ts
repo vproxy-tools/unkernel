@@ -4,7 +4,7 @@
 
 import type { Kernel } from "./kernel.ts";
 
-export const UK_RUNTIME_ABI_VERSION = 6;
+export const UK_RUNTIME_ABI_VERSION = 13;
 
 type ImportFn = (...args: never[]) => unknown;
 

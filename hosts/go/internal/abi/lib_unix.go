@@ -155,6 +155,7 @@ func UnregisterHandler(id uintptr) {
 }
 
 func lookupHandler(id uintptr) Handlers {
+	traceCallback()
 	vmTableMu.RLock()
 	h := vmTable[id]
 	vmTableMu.RUnlock()
@@ -348,6 +349,7 @@ func (l *Library) Create(p CreateParams) (uintptr, error) {
 		cCmdline,
 		C.uintptr_t(p.Ops.UserData),
 		C.uint32_t(p.Flags),
+		(*C.uk_dpdk_config_t)(unsafe.Pointer(p.DPDK)),
 		&errBuf[0],
 		C.uint64_t(len(errBuf)),
 	)
