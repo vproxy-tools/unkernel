@@ -3,7 +3,7 @@
 
 # IPVS 固定连接表
 
-unkernel 的 `kw_defconfig` 选用 21 位固定连接表。其他 Linux 配置默认保留动态扩缩容。每个网络命名空间在添加第一个 IPVS 服务时分配自己的桶数组。分配失败时创建服务返回 ENOMEM。运行期间固定模式禁用连接表扩缩容任务，写入 `net.ipv4.vs.conn_lfactor` 也不会重建表。服务表、每条连接的 SLUB 分配及 RCU 回收沿用 Linux 原有逻辑。
+unkernel 的 `kw_defconfig` 选用 21 位固定连接表。其他 Linux 配置默认保留动态扩缩容。每个网络命名空间在添加第一个 IPVS 服务时分配自己的桶数组。分配失败时创建服务返回 ENOMEM。运行期间固定模式禁用连接表扩缩容任务，写入 `net.ipv4.vs.conn_lfactor` 也不会重建表。服务表与 RCU 回收沿用 Linux 原有逻辑。连接对象默认按需从 SLUB 分配，也可以启用[固定容量对象池](pool.md)。本页容量对照使用按需分配。
 
 ## 启动参数
 

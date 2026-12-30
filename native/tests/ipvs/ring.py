@@ -79,6 +79,9 @@ params=/sys/module/ip_vs/parameters
 if test -r "$params/conn_tab_fixed"; then
     echo TABLE fixed=$(cat "$params/conn_tab_fixed") bits=$(cat "$params/conn_tab_bits")
 fi
+if test -r "$params/conn_pool_size"; then
+    echo POOL configured=$(cat "$params/conn_pool_size")
+fi
 head -n1 /proc/net/ip_vs
 echo 1 >/m/go
 until test -f /m/done; do sleep 0.1; done
@@ -93,6 +96,9 @@ if test -e /proc/sys/net/netfilter/nf_conntrack_count; then
 fi
 /u/ring-guest done {lanes} {path}
 {drain}
+if test -r "$params/conn_pool_size"; then
+    sed -n 's/^Conn pool:[[:space:]]*/RESERVE /p' /proc/net/ip_vs_status
+fi
 ip link set dpdk0 down
 ip link set dpdk1 down
 echo DONE
@@ -228,7 +234,21 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
         assert int(start) == 256 and int(end) <= 1 << int(table[2])
     if closing:
         assert drain[0]['buckets'] == (int(start) if fixed else 256)
-    return dict(cps=c['cps'], connections=n, frames=frames, direct=direct, ring=ring,
+    configured = fields('POOL configured=')
+    size = configured[0]['configured'] if configured else None
+    counters = fields('RESERVE size=')
+    pool = dict.fromkeys(('free', 'pending', 'gets', 'puts', 'refills', 'steals', 'misses'), '')
+    if size:
+        stats, = counters
+        assert stats.pop('size') == size and stats.keys() == pool.keys()
+        assert not stats['misses'] and not stats['pending'] and stats['gets'] == n
+        assert stats['puts'] == (n if closing else 0)
+        assert stats['free'] == size - n + stats['puts']
+        pool.update(stats)
+    else:
+        assert not counters
+    return dict(pool_size=size, **{'pool_' + k: v for k, v in pool.items()},
+                cps=c['cps'], connections=n, frames=frames, direct=direct, ring=ring,
                 rx_exhausted=sum(s['exhausted'] for s in rx),
                 free_kib=int(re.search(r'MemFree:\s+(\d+)', text)[1]),
                 object_bytes=objects[0]['bytes'] if objects else '',
@@ -289,7 +309,7 @@ def timed_guest(cmd, env, case, timeout=90):
     return '/'.join(f'{100*(b-a)/elapsed:.2f}' for a, b in zip(before, after))
 
 
-def run(args, path, lanes, layout, page, bits):
+def run(args, path, lanes, layout, page, bits, size):
     cpus, workers, rx0, tx0, rx1, tx1 = LAYOUT[layout]
     base = args.out.resolve()
     case = Path(tempfile.mkdtemp(prefix=f'{path}-{lanes}-{layout}-{page}-', dir=base))
@@ -297,6 +317,8 @@ def run(args, path, lanes, layout, page, bits):
     kernel = args.off_kernel if off else args.noct_kernel if path == 'noct' else args.kernel
     mode = {'noct': 'fnat', 'off': 'nat'}.get(path, path.removesuffix('-off'))
     params = f' ip_vs.conn_tab_bits={bits}' if bits is not None else ''
+    if size is not None:
+        params += f' ip_vs.conn_pool_size={size}'
     if args.table_mode != 'default':
         params += f' ip_vs.conn_tab_fixed={int(args.table_mode == "fixed")}'
     cmd = [os.getenv('UK_IPVS_HOST', 'native/build/unkernel'),
@@ -318,6 +340,8 @@ def run(args, path, lanes, layout, page, bits):
     text = log.read_text(errors='replace')
     row = verify(text, args.count, mode, lanes, layout, page, args.duplicate_syn, args.servers,
                  args.workload, args.passes)
+    if size is not None:
+        assert row['pool_size'] == size
     if args.table_mode != 'default':
         assert row['table_fixed'] == (args.table_mode == 'fixed')
     if bits is not None and row['table_fixed'] is not None:
@@ -343,6 +367,8 @@ def main():
     parser.add_argument('--noct-kernel')
     parser.add_argument('--off-kernel')
     parser.add_argument('--servers', type=int, default=2, choices=[1, 2])
+    parser.add_argument('--pool-size', nargs='+', type=int, default=[None],
+                        help='compare ip_vs.conn_pool_size values (0 for on-demand SLUB)')
     parser.add_argument('--table-bits', nargs='+', type=int, default=[None],
                         help='ip_vs.conn_tab_bits values to sweep (default: kernel setting)')
     parser.add_argument('--table-mode', choices=['default', 'fixed', 'dynamic'], default='default')
@@ -358,6 +384,8 @@ def main():
     parser.add_argument('--duplicate-syn', action='store_true',
                         help='submit each SYN to two RX queues and require identical translations')
     args = parser.parse_args()
+    if any(s is not None and s != 0 and not args.count <= s <= 0xffffffff for s in args.pool_size):
+        parser.error('--pool-size must be zero or provide at least --count objects')
     if any(b is not None and not 8 <= b <= 27 for b in args.table_bits):
         parser.error('--table-bits must be between 8 and 27')
     if args.workload != 'open':
@@ -382,8 +410,8 @@ def main():
         parser.error('count must be divisible by 4 and in [10000, 1000000], window in [1, 128], rounds positive')
     kernel = 'vmlinux-hybrid-smp.elf' if platform.machine() == 'x86_64' else 'vmlinux-smp.elf'
     args.kernel = os.getenv('UK_IPVS_KERNEL', 'native/build/'+kernel)
-    cases = [(p, l, t, h, b) for l in args.lanes for t in args.layouts
-             for h in args.pages for b in args.table_bits for p in args.paths]
+    cases = [(p, l, t, h, b, s) for l in args.lanes for t in args.layouts
+             for h in args.pages for b in args.table_bits for p in args.paths for s in args.pool_size]
     values = {key: [] for key in cases}
     with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', dir=args.out, delete=False) as out:
         print('Results', out.name, flush=True)

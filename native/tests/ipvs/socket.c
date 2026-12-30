@@ -79,18 +79,19 @@ static void expiry(int c, int server)
     puts("PASS UDP renewal, expiry and late reply");
 }
 
-static void fill_pool(int server, struct sockaddr_in vip, uint32_t first)
+/* Keep the original 16-port test independent of the 65-object test. */
+static void fill_pool(int server, struct sockaddr_in vip, uint32_t first, int objects)
 {
-    unsigned used = 0;
-    int clients[16];
-    struct sockaddr_in peers[16];
-    for (unsigned i = 0; i <= 16; i++) {
+    unsigned count = objects ? 65 : 16;
+    int clients[65];
+    struct sockaddr_in peers[65];
+    for (unsigned i = 0; i <= count; i++) {
         int c = socket(AF_INET, SOCK_DGRAM, 0);
         CHECK(c >= 0);
         CHECK(connect(c, (void *)&vip, sizeof(vip)) == 0);
         CHECK(send(c, &i, sizeof(i), 0) == sizeof(i));
         struct pollfd p = {.fd = server, .events = POLLIN};
-        if (i == 16) {
+        if (i == count) {
             CHECK(!poll(&p, 1, 100));
             break;
         }
@@ -102,25 +103,26 @@ static void fill_pool(int server, struct sockaddr_in vip, uint32_t first)
         CHECK(rx == i);
         unsigned slot = ntohl(peer.sin_addr.s_addr) - first;
         unsigned port = ntohs(peer.sin_port) - 16384;
-        CHECK(slot < 2 && port < 8);
-        unsigned bit = 1U << (slot * 8 + port);
-        CHECK(!(used & bit));
-        used |= bit;
+        CHECK(slot < 2 && port < (objects ? 16384U : 8U));
+        for (unsigned j = 0; j < i; j++)
+            CHECK(peer.sin_addr.s_addr != peers[j].sin_addr.s_addr ||
+                  peer.sin_port != peers[j].sin_port);
         CHECK(sendto(server, &rx, sizeof(rx), 0, (void *)&peer, len) == sizeof(rx));
         expect(c, &i, sizeof(i));
         clients[i] = c;
         peers[i] = peer;
     }
-    CHECK(used == 65535);
-    for (unsigned i = 0; i < 16; i++) {
+    for (unsigned i = 0; i < count; i++) {
         unsigned data = 100 + i;
+        CHECK(send(clients[i], &data, sizeof(data), 0) == sizeof(data));
+        expect(server, &data, sizeof(data));
         CHECK(sendto(server, &data, sizeof(data), 0, (void *)&peers[i], sizeof(peers[i])) == sizeof(data));
         struct pollfd p = {.fd = clients[i], .events = POLLIN};
         CHECK(poll(&p, 1, 500) == 1);
         expect(clients[i], &data, sizeof(data));
         close(clients[i]);
     }
-    puts("PASS pool 16 unique mappings survive one rejected");
+    printf("PASS pool %u unique mappings survive one rejected\n", count);
 }
 
 int main(int argc, char **argv)
@@ -136,7 +138,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 8) {
-        fprintf(stderr, "socket CLIENT_PID SERVER_PID tcp|udp|hold|rst|multi|zero|frag|icmp|mtu|drop|fill VIP RIP LIP_MIN LIP_MAX\n");
+        fprintf(stderr, "socket CLIENT_PID SERVER_PID tcp|udp|hold|rst|multi|zero|frag|icmp|mtu|drop|fill|objects VIP RIP LIP_MIN LIP_MAX\n");
         return 2;
     }
     int hold = !strcmp(argv[3], "hold");
@@ -171,8 +173,8 @@ int main(int argc, char **argv)
         CHECK(!setsockopt(c, SOL_SOCKET, SO_NO_CHECK, &one, sizeof(one)));
         CHECK(!setsockopt(server, SOL_SOCKET, SO_NO_CHECK, &one, sizeof(one)));
     }
-    if (!strcmp(argv[3], "fill")) {
-        fill_pool(server, vip, first);
+    if (!strcmp(argv[3], "fill") || !strcmp(argv[3], "objects")) {
+        fill_pool(server, vip, first, !strcmp(argv[3], "objects"));
         return 0;
     }
     int mtu = !strcmp(argv[3], "mtu");

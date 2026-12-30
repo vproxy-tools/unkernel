@@ -248,6 +248,58 @@ case "$1" in
         probe udp "$back" "$back"
         echo PASS auto-fallback-after-drain
         ;;
+    pool)
+        # One partial batch. The LIP port range is deliberately much larger.
+        status=/proc/net/ip_vs_status
+        test "$(cat /sys/module/ip_vs/parameters/conn_pool_size)" = 65
+        wait_pool() {
+            attempt=0
+            until grep -E "^Conn pool:.*size=65 free=$1 pending=0 gets=$2 puts=$3 .* misses=$4$" "$status"; do
+                attempt=$((attempt+1))
+                test "$attempt" -lt 100 || { cat "$status"; exit 1; }
+                sleep .1
+            done
+        }
+        wait_pool 65 0 0 0
+        # A failed FNAT bind must give the unpublished object back immediately.
+        $c addr back "$a" 201
+        $c addr back "$b" 201
+        refresh
+        probe drop "$a" "$b"
+        grep 'unavailable=1 ' "$pool"
+        wait_pool 65 1 1 0
+        $c addr back "$a" 200
+        $c addr back "$b" 200
+        refresh
+        $c udp-timeout 2
+        for round in 1 2 3; do
+            probe objects "$a" "$b"
+            got=$((1+round*65))
+            wait_pool 0 "$got" "$((got-65))" "$round"
+            grep -E '^Conns:[[:space:]]+65$' "$status"
+            grep '^exhausted=0 ' "$pool"
+            wait_pool 65 "$got" "$got" "$round"
+            grep -E '^Conns:[[:space:]]+0$' "$status"
+            echo "PASS connection-pool reuse round=$round"
+        done
+        # Exiting a namespace with active connections must return its objects.
+        unshare -n sh /u/guest.sh dispose
+        wait_pool 65 198 198 3
+        echo PASS connection-pool-netns
+        # ONE_PACKET returns the object synchronously for each datagram.
+        addr=10.0.0.102
+        echo 1 >/proc/sys/net/ipv4/conf/back/accept_local
+        srv ip link set lo up
+        srv ip route add 10.0.0.0/24 via "$back"
+        srv ip addr add "$addr/32" dev lo
+        ip addr add "$addr/32" dev lo
+        $c service udp "$addr" 9000
+        $c onepacket udp "$addr" 9000
+        $c dest udp "$addr" 9000 "$rs" 9000 dr
+        /u/socket "$client" "$server" dr "$addr" "$rs" 10.0.0.2 10.0.0.2
+        wait_pool 65 318 318 3
+        echo PASS connection-pool-onepacket
+        ;;
     table)
         # This suite deliberately boots with no IPVS command-line overrides.
         params=/sys/module/ip_vs/parameters

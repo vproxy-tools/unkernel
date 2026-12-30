@@ -11,6 +11,8 @@
 
 unkernel 的 `kw_defconfig` 默认启用 `CONFIG_IP_VS_TAB_FIXED=y` 和 `CONFIG_IP_VS_TAB_BITS=21`。每个网络命名空间首次创建 IPVS 服务时分配 2,097,152 个桶（16 MiB，内存较小的 Guest 可能下调）。可在 Guest 内核命令行追加 `ip_vs.conn_tab_bits=19` 节省内存，或通过 `ip_vs.conn_tab_fixed=0` 恢复自动扩缩容。见[容量、内存限制与 WSL2 基准](tables.md)。
 
+连接对象默认按需分配。在 Guest 内核命令行追加 `ip_vs.conn_pool_size=1250000`，可为整个实例预留 125 万个连接对象。用 `bash native/tests/ipvs/run.sh pool` 测试耗尽和回收，见[对象池配置和 WSL2 对比](pool.md)。
+
 ## 运行
 
 使用带 `CONFIG_IP_VS_FULLNAT=y` 的本地 unkernel-linux 7.3.4 和匹配的 UAPI 头文件。按 [Native 构建说明](../../README.md) 和 [DPDK 环境](../../../DPDK_PLAN.md) 第 5 节准备 LLVM、Zig、Go、CMake、libdpdk 和 ring PMD，确认 `pkg-config --modversion libdpdk` 正常。从主仓库根目录执行。
