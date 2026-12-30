@@ -197,6 +197,9 @@ typedef struct uk_arena {
     uint64_t         rw_start;
     uint64_t         alignment;
     size_t           code_prefix;
+#ifdef UK_DPDK
+    int              dpdk;
+#endif
 #ifdef UK_IOS
     uk_mutex_t       report_lock;
     struct uk_view  *views;
@@ -242,6 +245,9 @@ int64_t uk_bpf_code(struct uk_bpf_pool *pool, uint64_t op, uint64_t address, uin
 #endif
 
 struct uk_vm {
+#ifdef UK_DPDK
+    struct uk_dpdk_vm *dpdk;
+#endif
     uk_arena_t      *arena;
     struct uk_bpf_pool *bpf_pool;
 #ifdef __linux__

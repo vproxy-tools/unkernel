@@ -9,6 +9,7 @@
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
 //   CONFIG=Release|Debug CMake build configuration (default: Release)
+//   UK_DPDK=ON           Enable Linux DPDK support (default: OFF)
 //   WSL_DISTRO=...       Override the auto-detected WSL2 distro on Windows
 //   KSRC=...             Linux kernel tree path in Linux/WSL2 (optional; kernel/build.sh defaults to ~/.cache/unkernel)
 //   LINUX_REPO=...       Optional unkernel-linux mirror accessible from Linux/WSL2
@@ -226,7 +227,7 @@ function buildDll() {
 		process.exit(1);
 	}
 	const buildDir = path.join(nativeDir, "build", isWin ? "win64" : "unix");
-	const configureArgs = ["-S", nativeDir, "-B", buildDir];
+	const configureArgs = ["-S", nativeDir, "-B", buildDir, `-DUK_DPDK=${process.env.UK_DPDK || "OFF"}`];
 	if (isWin) {
 		configureArgs.push("-A", "x64");
 	} else {

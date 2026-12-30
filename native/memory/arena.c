@@ -9,6 +9,7 @@
 
 #include "internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -305,7 +306,14 @@ void uk_arena_unref(uk_arena_t *arena)
 #ifdef _WIN32
             VirtualFree(arena->base - arena->code_prefix, 0, MEM_RELEASE);
 #else
-            munmap(arena->base - arena->code_prefix, (size_t)arena->size + arena->code_prefix);
+            int status = munmap(arena->base - arena->code_prefix,
+                                (size_t)arena->size + arena->code_prefix);
+#ifdef UK_DPDK
+            if (arena->dpdk)
+                fprintf(stderr, "DPDK final arena_refs=0 munmap=%d\n", status);
+#else
+            (void)status;
+#endif
 #endif
         }
 #endif

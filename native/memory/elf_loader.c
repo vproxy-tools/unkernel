@@ -372,6 +372,10 @@ int uk_elf_load(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t *ou
         goto cleanup;
     }
 
+    if (cfg->dpdk && !(img_info.flags & UK_IMG_FLAG_DPDK)) {
+        uk_set_err(err, err_cap, "kernel lacks CONFIG_KW_DPDK");
+        goto cleanup;
+    }
     int force_high = (cfg->flags & UK_CFG_FLAG_FORCE_HIGH_ARENA) != 0;
     arena = uk_arena_alloc(cfg->memory_bytes, img_info.thread_size, force_high,
                            cfg->flags, err, err_cap);
@@ -707,6 +711,14 @@ int uk_boot_layout(const uk_config_t *cfg, uk_vcpu_ctx_t *cpu0, uk_elf_loaded_t 
     struct uk_boot_info *bi = (struct uk_boot_info *)(arena->base + boot_info_gpa);
     memset(bi, 0, sizeof(*bi));
     bi->runtime_abi_version = UK_RUNTIME_ABI_VERSION;
+    if (cfg->dpdk) {
+        bi->dpdk_workers = (uint32_t)cfg->dpdk->workers;
+        bi->dpdk_ports = cfg->dpdk->ports;
+        for (unsigned i = 0; i < bi->dpdk_ports; i++) {
+            bi->dpdk_rx_workers[i] = (uint16_t)cfg->dpdk->rx_workers[i];
+            bi->dpdk_tx_workers[i] = (uint16_t)cfg->dpdk->tx_workers[i];
+        }
+    }
     bi->struct_size         = sizeof(*bi);
     bi->nr_cpus             = cfg->nr_cpus ? cfg->nr_cpus : 1U;
     if (native_only)

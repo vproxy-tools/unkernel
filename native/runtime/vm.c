@@ -17,6 +17,9 @@
 #endif
 
 #include "internal.h"
+#ifdef UK_DPDK
+#include "dpdk/vm.h"
+#endif
 #ifdef __linux__
 #include "uk_native.h"
 #endif
@@ -42,6 +45,16 @@ struct vm_notification {
 static _Thread_local struct vm_notification *notifying;
 static _Thread_local uk_vcpu_t *secondary;
 
+#ifdef UK_DPDK
+/* Single writer. Collect only on the vCPU thread and print after its
+ * last exit, so tracing never introduces a callback or lock per burst. */
+struct worker_trace {
+    uint64_t yields, polls, clocks, devices, deferred, callbacks, ring_wakes;
+    uint64_t waits, wakes, to_cpu0, woken_cpu0, max_poll_ns;
+};
+static _Thread_local struct worker_trace *trace;
+#endif
+
 static int notifying_here(uk_vm_t *vm)
 {
     for (struct vm_notification *n = notifying; n; n = n->prev)
@@ -52,12 +65,31 @@ static int notifying_here(uk_vm_t *vm)
 
 static void vm_notify(uk_vm_t *vm)
 {
+#ifdef UK_DPDK
+    /* Worker log and halt records are consumed by CPU 0. Wake its C
+     * waiters, including the native ring, without entering Go. */
+    if (secondary && secondary->vm == vm && uk_dpdk_is_worker(secondary)) {
+        if (trace)
+            trace->deferred++;
+        struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
+        if (rc && uk_a_load_acq_u32(&rc->vcpu_sleeping)) {
+            if (trace)
+                trace->ring_wakes++;
+            ioctl(vm->native_ring_fd, UKN_WAKE_VCPU);
+        }
+        return;
+    }
+#endif
     if (vm->ops.notify && !notifying_here(vm)) {
         int tracked = vm->syscalls != NULL;
         if (tracked && !vm_begin_notify(vm))
             return;
         struct vm_notification frame = { vm, notifying };
         notifying = &frame;
+#ifdef UK_DPDK
+        if (trace)
+            trace->callbacks++;
+#endif
         vm->ops.notify(vm->ops.user_data);
         notifying = frame.prev;
         if (tracked)
@@ -196,7 +228,19 @@ static void uk_futex_wait_inf(void *addr, uint32_t expected)
 #else
 static void uk_futex_wake_all(void *addr)
 {
-    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    long n = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+#ifdef UK_DPDK
+    if (trace) {
+        uk_vm_t *vm = secondary->vm;
+        trace->wakes++;
+        if (addr == vm->arena->base + uk_irq_word_offset(vm)) {
+            trace->to_cpu0++;
+            trace->woken_cpu0 += n > 0;
+        }
+    }
+#else
+    (void)n;
+#endif
 }
 
 static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
@@ -204,6 +248,10 @@ static void uk_futex_wait_ns(void *addr, uint32_t expected, uint64_t timeout_ns)
     struct timespec ts;
     ts.tv_sec  = (time_t)(timeout_ns / 1000000000ULL);
     ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+#ifdef UK_DPDK
+    if (trace)
+        trace->waits++;
+#endif
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
 }
 
@@ -487,8 +535,13 @@ static int64_t vm_handle_futex_wake(uk_vm_t *vm, const struct uk_yield_req *req)
 #ifdef __linux__
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         struct ukn_ring_ctrl *rc = uk_a_load_ptr((void * volatile *)&vm->native_ring_ctrl);
-        if (rc && uk_a_load_acq_u32(&rc->vcpu_sleeping) != 0)
+        if (rc && uk_a_load_acq_u32(&rc->vcpu_sleeping) != 0) {
+#ifdef UK_DPDK
+            if (trace)
+                trace->ring_wakes++;
+#endif
             ioctl(vm->native_ring_fd, UKN_WAKE_VCPU);
+        }
 #endif
         if (!(vm->cfg_flags & UK_CFG_FLAG_C_IDLE_WAIT))
             vm_notify(vm);
@@ -524,6 +577,15 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
     uk_arena_t *a = vm->arena;
 
     secondary = vc;
+#ifdef UK_DPDK
+    struct worker_trace stats = {0};
+    if (uk_dpdk_is_worker(vc))
+        trace = &stats;
+    if (vm->dpdk && uk_dpdk_enter(vc)) {
+        sec_signal_halt(vm, 253, 0);
+        goto done;
+    }
+#endif
     for (;;) {
         if (uk_a_load_i32(&vm->stop_requested) != 0)
             break;
@@ -538,7 +600,25 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
 
         struct uk_yield_req *req = (struct uk_yield_req *)(uintptr_t)vc->ctx.active_req;
 
+#ifdef UK_DPDK
+        if (trace) {
+            stats.yields++;
+            stats.devices += req->kind == UK_YIELD_DEVICE;
+            stats.clocks += req->kind == UK_YIELD_CLOCK_MONO;
+        }
+#endif
         switch (req->kind) {
+#ifdef UK_DPDK
+        case UK_YIELD_DPDK: {
+            uint64_t start = native_clock_monotonic_ns();
+            req->basic.ret = vc->ctx.yield_ret = uk_dpdk_call(vc, req);
+            uint64_t elapsed = native_clock_monotonic_ns() - start;
+            if (elapsed > stats.max_poll_ns)
+                stats.max_poll_ns = elapsed;
+            stats.polls++;
+            continue;
+        }
+#endif
 #ifdef __linux__
         case UK_YIELD_NATIVE_EXEC:
         case UK_YIELD_NATIVE_SIGNAL:
@@ -653,6 +733,19 @@ static void secondary_cpu_run(uk_vcpu_t *vc)
     }
 
 done:
+#ifdef UK_DPDK
+    if (trace) {
+        trace = NULL;
+        fprintf(stderr, "DPDK worker=%u yields=%lu polls=%lu clocks=%lu devices=%lu "
+                "deferred=%lu callbacks=%lu ring_wakes=%lu waits=%lu wakes=%lu "
+                "to_cpu0=%lu woken_cpu0=%lu max_poll_ns=%lu\n",
+                vc->cpu_id, stats.yields, stats.polls, stats.clocks, stats.devices,
+                stats.deferred, stats.callbacks, stats.ring_wakes, stats.waits, stats.wakes,
+                stats.to_cpu0, stats.woken_cpu0, stats.max_poll_ns);
+    }
+    if (vm->dpdk)
+        uk_dpdk_leave(vc);
+#endif
     uk_a_xchg_i32(&vc->running, 0);
     if (vc->release_on_exit)
         vm_release(vm);
@@ -739,6 +832,10 @@ static void vm_finalize_free(uk_vm_t *vm)
     vm_close_notifications(vm);
     vm_stop_syscalls(vm);
     vm_stop_secondaries(vm);
+#ifdef UK_DPDK
+    vm->arena->dpdk = vm->dpdk != NULL;
+    uk_dpdk_free(vm);
+#endif
     vm_detach_syscalls(vm);
 #ifndef UK_IOS
     uk_bpf_pool_destroy(vm->bpf_pool);
@@ -826,6 +923,15 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
     uk_mutex_init(&vm->sec_io_lock);
     vm->nr_cpus = nr_cpus;
     uk_config_t effective = *cfg;
+    if (cfg->dpdk) {
+#ifdef UK_DPDK
+        if (uk_dpdk_prepare(vm, &effective, err_buf, err_cap))
+            goto fail;
+#else
+        uk_set_err(err_buf, err_cap, "DPDK requires a Linux build with UK_DPDK=ON");
+        goto fail;
+#endif
+    }
     if (table && vm_prepare_syscalls(vm, &effective, table, err_buf, err_cap) != 0)
         goto fail;
     vm->cfg_flags = effective.flags;
@@ -866,6 +972,9 @@ UK_API uk_vm_t *uk_create_with_syscalls(const uk_config_t *cfg, const uk_syscall
     return vm;
 
 fail:
+#ifdef UK_DPDK
+    uk_dpdk_free(vm);
+#endif
     vm_free_syscalls(vm);
     uk_mutex_destroy(&vm->sec_io_lock);
     free(vm->vcpus);
@@ -1135,6 +1244,17 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
     uk_vcpu_t *cpu0 = &vm->vcpus[0];
     int halted = 0;
     int cpu0_halted = 0;
+#ifdef UK_DPDK
+    cpu_set_t original;
+    int pinned = 0;
+    if (vm->dpdk) {
+        if (uk_dpdk_pin_control(vm, &original)) {
+            halted = 1;
+            goto leave;
+        }
+        pinned = 1;
+    }
+#endif
 
     vm_flush_sec_io(vm);
 
@@ -1348,6 +1468,11 @@ UK_API uk_exit_t uk_resume(uk_vm_t *vm)
             continue;
         }
 
+#ifdef UK_DPDK
+        case UK_YIELD_DPDK:
+            req->basic.ret = cpu0->ctx.yield_ret = uk_dpdk_call(cpu0, req);
+            continue;
+#endif
         case UK_YIELD_CPU_START: {
             int64_t r = vm_handle_cpu_start(vm, req);
             req->basic.ret = r;
@@ -1571,6 +1696,10 @@ leave:
             }
         }
     }
+#ifdef UK_DPDK
+    if (pinned && sched_setaffinity(0, sizeof(original), &original))
+        out.kind = UK_EXIT_ERROR;
+#endif
     if (uk_a_cas_i32(&vm->state, UK_STATE_RUNNING,
                      halted ? UK_STATE_HALTED : UK_STATE_IDLE) == UK_STATE_DESTROYING)
         vm_release(vm);
