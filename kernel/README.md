@@ -36,9 +36,10 @@ to `~/unkernel-linux` or reusing an existing checkout. You can edit it
 directly and point `KSRC` at it. The build uses local edits and leaves
 the branch and files alone. Keep both copies of `kw_emu.h` in sync.
 
-Commit in `unkernel-linux` as needed. You can wait until the feature is
-stable to push. Once the commit is available on the upstream branch, set
-`LINUX_COMMIT` to its full ID and build without `KSRC`.
+Both repositories support local development, commits and history cleanup
+without pushing. To test a local `LINUX_COMMIT`, point `LINUX_REPO` at a
+checkout containing that revision on the configured branch. When publishing,
+verify a fresh build can fetch the pin without either override.
 
 ## Build
 

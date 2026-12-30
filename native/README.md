@@ -248,9 +248,9 @@ Run `export KSRC="$HOME/unkernel-linux"` to build with your local changes.
 1. If you edit `native/tools/gen_device_abi.mjs`, run `node native/build.mjs abi`
    and copy `native/generated/native_devices.c` into `$KSRC/arch/wasm/kernel/native_devices.c`.
 2. Rebuild with `node native/build.mjs kernel` or `kernel/build.sh native` in WSL2.
-3. Commit in `unkernel-linux` as needed. Pushes can wait until the feature
-   is stable. Once the commit is available on the upstream `linux-7.3.4`
-   branch, update `LINUX_COMMIT` in `kernel/build.sh` and rebuild with `KSRC` unset.
+3. Commit and reorganize changes locally in either repository as needed.
+   See the [kernel workflow](../.agents/kernel.md) for testing local pins
+   and verifying `LINUX_COMMIT` when publishing.
 
 ### Environment variables (`native/build.mjs`)
 

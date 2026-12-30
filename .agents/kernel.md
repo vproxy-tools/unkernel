@@ -30,14 +30,17 @@ git clone --branch linux-7.3.4 https://github.com/vproxy-tools/unkernel-linux.gi
 KSRC="$HOME/unkernel-linux" KW_BUILD="$HOME/unkernel-out" kernel/build.sh kernel
 ```
 
-- Commit kernel changes in `unkernel-linux` as needed with a kernel-style subject.
-  You can keep commits local until the feature is stable.
+- Both repositories are maintained together. Edit and commit in either
+  checkout as needed, using kernel-style subjects in `unkernel-linux`.
+  You can reorganize your local commits and test without pushing.
   Keep the original author and attribution trailers when reworking commits.
   `arch/wasm` grew from Joel Severin's linux-wasm port. Preserve his
   `Co-developed-by` trailer and the authorship of the virtio-gpu backports,
   Greg Bell's BPF arena change and minchenlee's FUSE readdir change.
-- Once the commit is available on the upstream branch, update `LINUX_COMMIT` in
-  `kernel/build.sh` to its full ID. Test without `KSRC` to verify the pin.
+- For local work, use `KSRC` or set `LINUX_COMMIT` in `kernel/build.sh` to a
+  local commit's full ID and use a matching `LINUX_REPO`. Refresh local pins
+  after rewriting commits. For publication, verify that a fresh checkout
+  can build from the configured remote without `KSRC` or a local mirror.
   Change `LINUX_BRANCH` when moving to a new Linux version.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,

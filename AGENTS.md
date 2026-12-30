@@ -68,9 +68,10 @@ These cut across areas; each area file lists its own invariants.
 
 - **Kernel** You may edit the upstream `unkernel-linux` repository directly.
   Prefer cloning or reusing `~/unkernel-linux` on `linux-7.3.4` and test with
-  `KSRC="$HOME/unkernel-linux"`. Commit there as needed. Pushes can wait
-  until the feature is stable. Update `LINUX_COMMIT` in `kernel/build.sh`
-  only once the commit is available on the upstream branch (kernel.md).
+  `KSRC="$HOME/unkernel-linux"`. Both repositories belong to the project.
+  Edit, commit and reorganize local changes in either as needed. Development
+  and testing can stay local, including changes to `LINUX_COMMIT`. Check
+  that a fresh build can fetch the selected revision when publishing (kernel.md).
 - **wasm-ld**: commit in `vendor/src/llvm22`, run `kernel/build.sh
   toolchain`, and re-export (toolchain.md).
 - **Guest image**: `kernel/build.sh base` (the base initramfs and the
