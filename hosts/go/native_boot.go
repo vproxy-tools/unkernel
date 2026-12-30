@@ -102,9 +102,12 @@ func buildBootSpec(cfg Config, direct []MountConfig, p9Mounts []bootMount, dataD
 	// A plain system boot may use an arbitrary rdinit without kwbox.
 	// Request a handshake exactly when the launcher has work to do.
 	var status *bootStatus
-	if cfg.PID1Mode != "system" || len(direct) != 0 || len(p9Mounts) != 0 || cfg.SyscallNetNS != "" || cfg.Hostname != "" {
+	if cfg.PID1Mode != "system" || len(direct) != 0 || len(p9Mounts) != 0 || cfg.SyscallNetNS != "" || cfg.Hostname != "" || cfg.DPDK != nil {
 		status = &bootStatus{result: make(chan error, 1)}
 		appendBootKV(&buf, "notify", "1")
+	}
+	if cfg.DPDK != nil {
+		appendBootKV(&buf, "app_cpus", cfg.appCPUs)
 	}
 	if cfg.HostNet != "" {
 		appendBootKV(&buf, "host_net", cfg.HostNet)

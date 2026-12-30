@@ -21,6 +21,7 @@ struct mount_item {
 struct boot_cfg {
 	char *mode;       /* "direct", "idle" or "system" */
 	char *hostname;
+	char *app_cpus;
 	char *workdir;
 	char *user;
 	char *stdio_mode; /* "console", "pipes", "pty" */

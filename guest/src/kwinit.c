@@ -76,6 +76,34 @@ static void write_file_str(const char *path, const char *s)
 	close(fd);
 }
 
+static int cgroup_write(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	ssize_t n = write(fd, value, strlen(value));
+	int error = n < 0 ? errno : EIO;
+	close(fd);
+	if (n == (ssize_t)strlen(value))
+		return 0;
+	errno = error;
+	return -1;
+}
+
+/* Restrict PID 1 before it can fork. A process changing its affinity
+ * still cannot use a worker CPU outside the inherited cpuset. */
+static int restrict_apps(const char *cpus)
+{
+	const char *dir = "/sys/fs/cgroup/uk-apps";
+
+	if (cgroup_write("/sys/fs/cgroup/cgroup.subtree_control", "+cpuset") ||
+	    mkdir(dir, 0755) ||
+	    cgroup_write("/sys/fs/cgroup/uk-apps/cpuset.cpus", cpus) ||
+	    cgroup_write("/sys/fs/cgroup/uk-apps/cgroup.procs", "0"))
+		return kw_boot_error(125, errno, "cpuset", dir);
+	return 0;
+}
+
 static void setup_network(const struct boot_cfg *cfg)
 {
 	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -192,6 +220,8 @@ int kwinit_main(int argc, char **argv)
 
 	/* 2. Mount remaining pseudofilesystems and /dev symlinks. */
 	try_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	if (cfg.app_cpus && restrict_apps(cfg.app_cpus))
+		return 125;
 	(void)mkdir("/dev/pts", 0755);
 	try_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "gid=5,mode=620,ptmxmode=0666");
 	(void)mkdir("/dev/shm", 01777);

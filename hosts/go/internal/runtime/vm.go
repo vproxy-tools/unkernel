@@ -91,6 +91,7 @@ type Options struct {
 	Cmdline              string
 	MemoryBytes          uint64
 	CPUs                 uint32
+	DPDK                 *abi.DPDKConfig
 	ForceHighArena       bool
 	AllowBPFJIT          bool
 	DisablePageReporting bool
@@ -234,6 +235,7 @@ func Start(parentCtx context.Context, opts Options) (*VM, error) {
 	handle, err := lib.Create(abi.CreateParams{
 		Syscalls:    opts.Syscalls,
 		NrCPUs:      opts.CPUs,
+		DPDK:        opts.DPDK,
 		MemoryBytes: opts.MemoryBytes,
 		KernelPath:  opts.KernelPath,
 		InitrdPath:  opts.InitrdPath,

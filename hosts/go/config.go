@@ -146,6 +146,10 @@ type Config struct {
 	MemoryMiB uint64
 	// CPUs sets guest vCPU count (default 1; > 1 selects an SMP image).
 	CPUs uint32
+	// DPDK reserves Linux SMP worker vCPUs. The embedding process must
+	// start on management CPUs only. The CLI sets this up automatically.
+	DPDK    *DPDKConfig
+	appCPUs string
 	// ForceHighArena requires the guest RAM arena to be mapped above 4 GiB.
 	ForceHighArena bool
 	// AllowBPFJIT permits a desktop guest to enable its BPF JIT via sysctl.

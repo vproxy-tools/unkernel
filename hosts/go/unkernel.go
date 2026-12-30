@@ -176,6 +176,19 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 	if cpus == 0 {
 		cpus = 1
 	}
+	dpdk, err := cfg.DPDK.boot(cpus, &cfg.Cmdline)
+	if err != nil {
+		return nil, err
+	}
+	if dpdk != nil {
+		var apps []string
+		for i := range cpus {
+			if dpdk.Workers&(1<<i) == 0 {
+				apps = append(apps, fmt.Sprint(i))
+			}
+		}
+		cfg.appCPUs = strings.Join(apps, ",")
+	}
 	kernelPath := cfg.KernelPath
 	if kernelPath == "" {
 		name := runtime.KernelName(int(cpus), nativeOnly)
@@ -305,6 +318,7 @@ func Start(ctx context.Context, cfg Config) (*VM, error) {
 		Cmdline:              cfg.Cmdline,
 		MemoryBytes:          cfg.MemoryMiB * 1024 * 1024,
 		CPUs:                 cpus,
+		DPDK:                 dpdk,
 		ForceHighArena:       cfg.ForceHighArena,
 		AllowBPFJIT:          cfg.AllowBPFJIT,
 		DisablePageReporting: cfg.DisablePageReporting,

@@ -147,6 +147,11 @@ func run(args []string) int {
 		dataDisk              = fs.String("data", "", "persistent ext4 data disk image path")
 		dataTemplate          = fs.String("data-template", "", "optional kwsparse.gz template for new data disk")
 		cpus                  = fs.Uint("cpus", 1, "number of guest vCPUs")
+		dpdkWorkers           = fs.String("dpdk-workers", "", "default guest vCPUs for DPDK ports, must match their union")
+		dpdkCPUMap            = fs.String("dpdk-cpu-map", "", "host CPU list in vCPU order")
+		goCPUs                = fs.String("go-cpus", "", "host CPUs for Go (default all management CPUs)")
+		dpdkDMA               = fs.String("dpdk-dma", "", "DPDK DMA policy: auto, pool or full")
+		dpdkPorts             multiFlag
 		memoryMiB             = fs.Uint64("memory", 512, "guest RAM in MiB (max 65536)")
 		cmdline               = fs.String("cmdline", "", "override kernel command line")
 		nativeOnly            = fs.Bool("native-only", false, "run all userspace natively without kwemu or base.cpio")
@@ -185,6 +190,7 @@ func run(args []string) int {
 	fs.Var(&envs, "env", "program environment variable KEY=VALUE (repeatable)")
 	fs.Var(&envs, "e", "shorthand for --env")
 	fs.Var(&disks, "disk", "attach disk image FILE or FILE:ro (repeatable)")
+	fs.Var(&dpdkPorts, "dpdk-port", "DPDK ring:pair0 then optionally ring:pair1, optionally append ,workers=2,4-5 or ,rx-workers=2-3,tx-workers=4-5")
 	fs.Var(&ports, "port", "forward host TCP port to guest: [HOST:]HOSTPORT:GUESTPORT (repeatable)")
 	fs.Func("syscall-netns", "publish host TCP/UDP as /run/netns/NAME", func(name string) error {
 		if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\x00") {
@@ -202,6 +208,19 @@ func run(args []string) int {
 			return 0
 		}
 		return 2
+	}
+
+	var dpdk *unkernel.DPDKConfig
+	if *dpdkWorkers != "" || *goCPUs != "" || *dpdkCPUMap != "" || *dpdkDMA != "" || len(dpdkPorts) > 0 {
+		dpdk = &unkernel.DPDKConfig{Workers: *dpdkWorkers, CPUMap: *dpdkCPUMap, DMA: *dpdkDMA, Ports: dpdkPorts}
+		if *cpus > 16 {
+			fmt.Fprintln(os.Stderr, "DPDK supports at most 16 vCPUs")
+			return 2
+		}
+		if err := dpdk.LaunchDPDK(uint32(*cpus), *goCPUs); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
 	}
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -353,6 +372,7 @@ func run(args []string) int {
 		Cmdline:       *cmdline,
 		MemoryMiB:     *memoryMiB,
 		CPUs:          uint32(*cpus),
+		DPDK:          dpdk,
 		ConsoleOut:    conOut,
 		ConsoleRows:   rows,
 		ConsoleCols:   cols,

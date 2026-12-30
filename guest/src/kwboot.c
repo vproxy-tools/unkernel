@@ -74,6 +74,8 @@ static void parse_boot_spec(struct boot_cfg *cfg, char *buf, size_t len)
 			cfg->mode = val;
 		} else if (!strcmp(key, "hostname")) {
 			cfg->hostname = val;
+		} else if (!strcmp(key, "app_cpus")) {
+			cfg->app_cpus = val;
 		} else if (!strcmp(key, "workdir")) {
 			cfg->workdir = val;
 		} else if (!strcmp(key, "user")) {
