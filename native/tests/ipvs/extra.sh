@@ -248,6 +248,26 @@ case "$1" in
         probe udp "$back" "$back"
         echo PASS auto-fallback-after-drain
         ;;
+    table)
+        # This suite deliberately boots with no IPVS command-line overrides.
+        params=/sys/module/ip_vs/parameters
+        test "$(cat "$params/conn_tab_fixed")" = Y
+        test "$(cat "$params/conn_tab_bits")" = 21
+        check_table() {
+            grep -F '(size=2097152)' /proc/net/ip_vs
+            grep -F '21 bits, lfactor -4)' /proc/net/ip_vs_status
+        }
+        check_table
+        $c udp-timeout 2
+        probe udp "$a" "$b"
+        echo -8 >/proc/sys/net/ipv4/vs/conn_lfactor
+        test "$(cat /proc/sys/net/ipv4/vs/conn_lfactor)" = -8
+        sleep 4
+        grep -E '^Conns:[[:space:]]+0$' /proc/net/ip_vs_status
+        check_table
+        probe udp "$a" "$b"
+        echo PASS fixed-table-survives-lfactor-and-idle
+        ;;
     evict)
         # Start well below the normal SYN_RECV timeout and watch IPVS
         # retire a random subset. Only the server-facing link drops SYNs.

@@ -27,7 +27,7 @@ cp native/tests/ipvs/{guest,extra}.sh "$out/probe/"
 net=(--no-net)
 arg=${1:-}
 case "${1:-}" in
-    ""|pressure|lifecycle|routes|compat|wire|churn|diagnostic|timers|modes|cleanup|off|evict) ;;
+    ""|pressure|lifecycle|routes|compat|wire|churn|diagnostic|timers|modes|cleanup|off|evict|table) ;;
     coexist)
         # BusyBox configures IPIP via the tunl0 fallback device.
         net=(--allow-host-loopback --cmdline "console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0")
@@ -41,7 +41,7 @@ case "${1:-}" in
         done
         arg+=" $(cat "$http/port-$pid")"
         ;;
-    *) echo "usage: $0 [pressure|lifecycle|coexist|compat|routes|wire|churn|diagnostic|timers|modes|cleanup|off|evict]" >&2; exit 2 ;;
+    *) echo "usage: $0 [pressure|lifecycle|coexist|compat|routes|wire|churn|diagnostic|timers|modes|cleanup|off|evict|table]" >&2; exit 2 ;;
 esac
 timeout -k 5 230 "$UK_IPVS_HOST" --dll "$UK_IPVS_DLL" --kernel "${UK_IPVS_KERNEL:-$kernel}" \
     --initrd "$UK_IPVS_INITRD" --distro none --cpus "$UK_IPVS_CPUS" "${net[@]}" \

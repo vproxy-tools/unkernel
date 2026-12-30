@@ -3,7 +3,7 @@
 
 # IPVS 原生 Full NAT 实施计划
 
-**状态**　方案 C 已在本地 unkernel-linux 7.3.4 实现，默认构建的 Linux 固定版本未变。2026-12-30，WSL2 和 OrbStack 的软件功能与回退验证通过，性能目标部分达成。双 VIP 普通 TUN 空表回归仍需关注。参见[接口和启动](native/tests/ipvs/README.md)、[验收结果与限制](native/tests/ipvs/acceptance.md)和[逐轮数据](native/tests/ipvs/acceptance-2026-12-30.csv)。以下保留设计和验收标准。
+**状态**　方案 C 已在本地 unkernel-linux 7.3.4 实现，默认构建的 Linux 固定版本未变。2026-12-30，WSL2 和 OrbStack 的软件功能与回退验证通过，性能目标部分达成。双 VIP 普通 TUN 的空表回归集中在动态扩容阶段。unkernel 默认采用[固定连接表](native/tests/ipvs/tables.md)。参见[接口和启动](native/tests/ipvs/README.md)、[验收结果与限制](native/tests/ipvs/acceptance.md)和[逐轮数据](native/tests/ipvs/acceptance-2026-12-30.csv)。以下保留设计和验收标准。
 
 **目标**　由 Guest Linux IPVS 在一条连接中保存双向映射。路由决定到真实服务器的出口和默认源地址，IPVS 从该出口带指定 `IFA_PROTO` 标记的本地地址中分配 LIP 和端口。多个 VIP 共享出口池。数据流无需依赖 nf_conntrack、nf_nat 或 POSTROUTING SNAT 规则。保留管理网的连接跟踪及普通 NAT。
 
@@ -227,7 +227,7 @@ WSL2 x86-64 Hybrid，4 vCPU，1 GiB Guest，worker 2、3，CPU 1 运行内存对
 
 ### 9.2 复测方法
 
-1. 固定内核、编译选项、CPU 亲和性、Guest 内存、PMD、队列、后端 RR、客户端和端口分布。IPVS `conn_tab_bits=19`，记录实际起始和结束桶数。conntrack 对照使用 524,288 桶、上限 1,572,864，POSTROUTING 每出口 128 个地址。原生池按出口打标，确认地址容量足够。记录地址绑定位置和端口范围差异。
+1. 固定内核、编译选项、CPU 亲和性、Guest 内存、PMD、队列、后端 RR、客户端和端口分布。IPVS `conn_tab_bits=19`，动态扩容对照显式传入 `ip_vs.conn_tab_fixed=0`，记录实际起始和结束桶数。conntrack 对照使用 524,288 桶、上限 1,572,864，POSTROUTING 每出口 128 个地址。原生池按出口打标，确认地址容量足够。记录地址绑定位置和端口范围差异。
 2. 同机交错跑普通 NAT、conntrack 开启但规则未命中、POSTROUTING SNAT、原生 FNAT 早期 NOTRACK。补测保留前置跟踪开销及无 conntrack 构建。各测普通页/2 MiB、单/双 VIP、本核/跨核。每组至少 3 次独立启动，换序并输出中位数、最小/最大值、逐轮数据及相对当批基线的比例。
 3. 记录 1 万、10 万、50 万、100 万连接时的累计与区间 CPS。每轮预期正好 100 万次握手、300 万个已校验转发报文，核对两个方向的 IP、端口、TCP 标志、序号、校验和、IPVS ActiveConn、LIP 分配和 per-CPU 统计。FNAT 不得命中 POSTROUTING SNAT。仅在端口耗尽等专门负例中允许预期失败。
 4. 记录对端 CPU、供包和入队重试、worker 忙碌情况、内存水位、Slab、对象大小、端口冲突及丢包。调整窗口、对端并行度或使用独立收发核验证发包能力。若对端饱和或重试限制吞吐，将结果标为端到端下界，不能据此宣布内核上限。

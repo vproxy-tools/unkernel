@@ -119,7 +119,7 @@ case "${1:-}" in
         exit 0
         ;;
     dispose) probe udp "$a" "$b"; probe tcp "$a" "$b"; exit 0 ;;
-    coexist|routes|compat|wire|diagnostic|timers|modes|evict) . /u/extra.sh; echo PASS-IPVS-FNAT; exit 0 ;;
+    coexist|routes|compat|wire|diagnostic|timers|modes|evict|table) . /u/extra.sh; echo PASS-IPVS-FNAT; exit 0 ;;
 esac
 if [ "${1:-}" = lifecycle ]; then
     # Exercise fallback, port conflicts, and an empty strict pool in a fresh netns.

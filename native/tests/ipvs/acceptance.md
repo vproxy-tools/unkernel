@@ -3,7 +3,7 @@
 
 # IPVS Full NAT 验收与复现
 
-2026-12-30，unkernel-linux 7.3.4，WSL2 x86-64 Hybrid 和 OrbStack Linux AArch64，DPDK 26.11 软件 ring。范围为[方案 C](../../../IPVS_FULLNAT_PLAN.md) 的远端 IPv4 TCP/UDP。常规功能、故障回滚和两平台软件转发通过。**性能目标部分达成**。WSL2 本核新建未达到绝对目标，普通 TUN 双 VIP 空表性能仍有回归风险。本地验收使用 `KSRC`，默认远端内核版本未包含这些改动。
+2026-12-30，unkernel-linux 7.3.4，WSL2 x86-64 Hybrid 和 OrbStack Linux AArch64，DPDK 26.11 软件 ring。范围为[方案 C](../../../IPVS_FULLNAT_PLAN.md) 的远端 IPv4 TCP/UDP。常规功能、故障回滚和两平台软件转发通过。**性能目标部分达成**。WSL2 本核新建未达到绝对目标，普通 TUN 双 VIP 动态扩容时有空表性能回归风险。固定表容量的测量见[固定连接表](tables.md)。本地验收使用 `KSRC`，默认远端内核版本未包含这些改动。
 
 [逐轮 CSV](acceptance-2026-12-30.csv) 保存 323 轮 WSL2 和 53 轮 OrbStack 的样本，含对照、诊断和小规模功能测试。[分组 CSV](summary-2026-12-30.csv) 给出 130 组的最小值、中位数、最大值及同组基线倍数。两份 CSV 前两行为许可证注释。全量样本共 1,020,400,000 个转发帧，逐轮按日志重新核对。普通性能对比只取 `series=matrix`。其余批次单列。前期独立的窗口与拓扑测试见[基础验证记录](README.md)。
 
@@ -64,9 +64,9 @@ WSL2 2 MiB 本核，默认 FNAT，无额外规则。先为 100 万流建表，�
 - **对端与队列**　2 MiB 本核 NOTRACK 单 VIP 对端 CPU 98.88%～99.10%，无重试。双 VIP 为 96.01%～99.08%，每轮 880544～1718743 次供包重试。两个 worker 在测量窗口接近 100%。`worker_cpu_pct` 采样 `/proc/PID/task/TID/schedstat`，起止文件轮询误差可使短测略高于 100%。每轮重试数均等于共享 RX 缓冲临时耗尽次数，重试成功后才算发出。窗口 48 的独立对照见 README。**这些数据是端到端吞吐下界**，无法由忙轮询 CPU 占用推出内核上限。
 - **临时跟踪分配**　`cost` 仅用于归因。诊断镜像对 conntrack 的计数增加点插桩。单、双 VIP 的 tracked 每轮均进入 400 万次，notrack 均为 0，但四轮结束的 conntrack 存量均为 0。FNAT 对照的 POSTROUTING SNAT 零命中。`matrix` 的软件 ring 在独立地址段按接口、地址和协议隔离。当前脚本进一步限定 VIP 端口 9000、RS 源端口 9001、LIP 端口 16384～32767，`strict` 复测单/双各 100 万握手，未与原批次混算。生产还需按实际 RS、LIP 列表收窄地址，另行配置相关 ICMP 策略。
 - **路由与校验和**　每百万握手 400 万次输出选路，累计 433～465 ms。首包预选和按源地址复查后沿用验证过的路由，后续包重新查路由，避免按 RS 缓存时忽略策略。300 万次改写含校验和累计 240～250 ms，100 万次端口预留 138～156 ms，100 万次首包二次查找 89～111 ms。单 VIP 首包锁首次尝试失败 0 次，双 VIP 1144 / 752 次，端口分配锁均 0 次。`release` 组 10 万条连接释放 10 万次，累计 8.30 ms。实际等待还受状态超时和端口隔离期影响。`close-cost` 仅采到排空前的值。计时包含插桩开销，各核并行和异步工作耗时不能相加当作墙钟时间。
-- **哈希表**　`cost` 每轮两次调整，异步累计 359～460 ms。`fixed-tcp` 仅在临时镜像把初始表固定到 524,288 桶，双 VIP 普通页本核 NAT、NOTRACK、SNAT 中位数为 597009、491660、305112 CPS。该结果不能代替默认空表测试。
+- **哈希表**　`cost` 每轮两次调整，异步累计 359～460 ms。`fixed-tcp` 仅在临时镜像把初始表固定到 524,288 桶，双 VIP 普通页本核 NAT、NOTRACK、SNAT 中位数为 597009、491660、305112 CPS。该结果不能代替动态扩容空表测试。
 - **普通 NAT**　对最初下降超过 5% 的组加跑 5 次，按 8 次合并中位数比较，普通页本核单/双分别为 −2.25%、+1.78%，2 MiB 双跨核 −4.05%。2 MiB 双本核同批 +3.85%。
-- **DR 与 TUN**　用单向 UDP 新流测 director 的入口至后端，核验 MAC、内层元组和校验和，IPIP 另验外层。回程由 `coexist` 验证。普通页本核各 5 轮，DR 单/双 +3.48% / −4.40%，TUN 单/双 +6.49% / −6.94%。双 TUN 反序追加 8 轮后合计 13 轮，开/关中位数 746742 / 862893 流每秒，**下降 13.46%，默认配置仍超出回归线**。部分样本 10～50 万区间仅约 45～60 万流每秒，后半程恢复至约 130～145 万。`fixed-tun` 同样开关各 7 轮，1515507 / 1580185，差距缩至 4.09%。扩容时机有显著影响，仍无法把默认配置差异全部归因于扩容。没有修改 Linux 通用哈希表或默认容量。
+- **DR 与 TUN**　用单向 UDP 新流测 director 的入口至后端，核验 MAC、内层元组和校验和，IPIP 另验外层。回程由 `coexist` 验证。普通页本核各 5 轮，DR 单/双 +3.48% / −4.40%，TUN 单/双 +6.49% / −6.94%。双 TUN 反序追加 8 轮后合计 13 轮，开/关中位数 746742 / 862893 流每秒，**下降 13.46%，动态配置仍超出回归线**。部分样本 10～50 万区间仅约 45～60 万流每秒，后半程恢复至约 130～145 万。`fixed-tun` 同样开关各 7 轮，1515507 / 1580185，差距缩至 4.09%。扩容时机有显著影响，仍无法把动态配置差异全部归因于扩容。该批测试的动态表起始为 256 桶，上限为 524,288 桶。
 
 ### 证据边界
 
@@ -99,22 +99,21 @@ variant() {
     local cfg=("$KSRC/scripts/config" --file "$out/.config")
     local makecmd=(make -C "$KSRC" O="$out" ARCH=wasm LLVM=1 HOSTCC=gcc
         KW_NATIVE=x86_64 KW_INCLUDE="$PWD/include" KWEMU="$K/lib/libkwemu.a" -j4)
-    local opts=() flags=()
+    local flags=()
     case "$name" in
-        off|fixedoff) "${cfg[@]}" -d IP_VS_FULLNAT ;;
+        off) "${cfg[@]}" -d IP_VS_FULLNAT ;;
         noct) "${cfg[@]}" -d NF_CONNTRACK -d NF_NAT -d IP_VS_NFCT -d IP_VS_FTP -d IP_VS_PE_SIP ;;
     esac
     "${makecmd[@]}" olddefconfig
     case "$name" in
-        diag|fixed|fixedoff)
-            if [[ $name != diag ]]; then opts+=(--fixed-table); fi
-            python3 "$t/diagnostic.py" "$KSRC" "$out/test" "${opts[@]}" >"$out/flags"
+        diag)
+            python3 "$t/diagnostic.py" "$KSRC" "$out/test" >"$out/flags"
             mapfile -t flags <"$out/flags" ;;
     esac
     "${makecmd[@]}" "${flags[@]}" vmlinux
     llvm-objcopy --strip-debug "$out/vmlinux" "$art/$name.elf"
 }
-for name in off noct diag fixed fixedoff; do variant "$name"; done
+for name in off noct diag; do variant "$name"; done
 ! grep -Eq '^CONFIG_(NF_CONNTRACK|NF_NAT|IP_VS_NFCT)=y' "$art/noct/.config" || exit 1
 grep -qx CONFIG_IP_VS_FULLNAT=y "$art/noct/.config"
 UK_IPVS_KERNEL="$art/off.elf" bash "$t/run.sh" off
@@ -124,10 +123,12 @@ for test in '' wire pressure; do
 done
 ```
 
-大页预留及权限按 [DPDK 计划](../../../DPDK_PLAN.md) 准备，结束恢复宿主原值。空表基线用同一对端和用户态，未加 FNAT 的内核只跑 `nat miss snat`。以下内核覆盖仅对相应命令生效。诊断镜像不用于正式性能比较。固定表镜像仅用于空表对照。
+大页预留及权限按 [DPDK 计划](../../../DPDK_PLAN.md) 准备，结束恢复宿主原值。空表基线用同一对端和用户态，未加 FNAT 的内核只跑 `nat miss snat`。以下内核覆盖仅对相应命令生效。诊断镜像不用于正式性能比较。普通组显式使用动态表。固定桶数对照可在同一份内核上通过启动参数复测。
 
 ```sh
-ring_test() { python3 "$t/ring.py" "$UK_IPVS_OUT" --count 1000000 "$@"; }
+ring_test() {
+    python3 "$t/ring.py" "$UK_IPVS_OUT" --count 1000000 --table-bits 19 --table-mode "${mode:-dynamic}" "$@"
+}
 ring_test --paths nat miss snat notrack tracked noct off --pages off 2M --rounds 3 \
     --off-kernel "$art/off.elf" --noct-kernel "$art/noct.elf"
 ring_test --paths nat off --off-kernel "$art/off.elf" --lanes 2 --pages 2M --rounds 5
@@ -140,9 +141,9 @@ done
 ring_test --workload close --pages 2M --layouts local --lanes 1 --window 4 --rounds 3
 UK_IPVS_KERNEL="$art/diag.elf" ring_test --layouts local --pages 2M --paths notrack tracked
 UK_IPVS_KERNEL="$art/diag.elf" ring_test --layouts local --lanes 1 --workload close --count 100000
-UK_IPVS_KERNEL="$art/fixed.elf" ring_test --off-kernel "$art/fixedoff.elf" \
+mode=fixed ring_test --off-kernel "$art/off.elf" \
     --layouts local --lanes 2 --paths tun tun-off --rounds 7
-UK_IPVS_KERNEL="$art/fixed.elf" ring_test --layouts local --lanes 2 --paths nat notrack snat --rounds 3
+mode=fixed ring_test --layouts local --lanes 2 --paths nat notrack snat --rounds 3
 # OrbStack，使用本机编译的 AArch64 产物和独立输出目录
 ring_test --paths nat snat notrack --rounds 3
 ring_test --layouts local cross partial split

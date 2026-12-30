@@ -45,7 +45,7 @@ static unsigned cks(const uint8_t *p)
 // Closed software-ring peer. The only endpoints are the two in-process PMDs.
 static int lanes, error, translate, native, duplicate;
 static unsigned udp, closing, passes, pass, prefill_frames;
-static int direct_route, tunnel;
+static int direct_route, tunnel, one_way;
 static uint64_t steady_start;
 static uint32_t used[2][128][512];
 static unsigned window, limit, complete, wire, retry, hits[4], issued[2], finished[2];
@@ -140,36 +140,64 @@ static int putmsg(struct uk_dpdk_fabric *f, unsigned q, unsigned id, unsigned st
     c->stage = stage;
     return 1;
 }
-/* Direct routing and IPIP bypass the director on the way back. Count one
- * validated server-side UDP delivery per new flow, including the outer IP
- * checksum and next hop on tunnel transmissions. */
+/* With DR and IPIP the reply bypasses IPVS. After the server receives
+ * a SYN, model a direct SYN-ACK and inject the client's final ACK. */
 static int check_direct(unsigned port, const uint8_t *p, unsigned len)
 {
     unsigned q = 1 - port, base = q << 17;
-    if (!p || q >= (unsigned)lanes || len < (tunnel ? 74U : 54U) ||
+    unsigned iplen = pass && !udp ? 48 : 40;
+    if (!p || q >= (unsigned)lanes || len < 14 + iplen + (tunnel ? 20 : 0) ||
         g16(p) != 0x233 || g16(p + 6) != 0x255 || g16(p + 12) != 0x800)
         return 0;
     unsigned rs = p[5];
     if (rs != 2 && rs != 3)
         return 0;
     if (tunnel) {
-        if (p[23] != 4 || g16(p + 16) != 60 || cks(p + 14) ||
+        if (p[23] != 4 || g16(p + 16) != 20 + iplen || cks(p + 14) ||
             g32(p + 26) != RS + base + 1 || g32(p + 30) != RS + base + rs)
             return 0;
         p += 20;
     }
-    unsigned id = g32(p + 42);
-    if (p[23] != 17 || g16(p + 16) != 40 || cks(p + 14) || l4ck(p) ||
-        id >= issued[q] || state[q][id].stage != 1 ||
-        g32(p + 26) != CLIENT + base + id / 50000U || g32(p + 30) != VIP + base ||
-        g16(p + 34) != 10000 + id % 50000 || g16(p + 36) != 9000)
+    unsigned id = udp ? g32(p + 42) : pass ? g32(p + 54) :
+                  g32(p + 38) - 123456 - (p[47] != 2);
+    if (p[23] != (udp ? 17 : 6) || g16(p + 16) != iplen || cks(p + 14) || l4ck(p) ||
+        id >= issued[q] || g32(p + 26) != CLIENT + base + id / 50000U ||
+        g32(p + 30) != VIP + base || g16(p + 34) != 10000 + id % 50000 ||
+        g16(p + 36) != 9000)
         return 0;
-    state[q][id].stage = 0;
-    hits[rs]++;
+    struct state *c = &state[q][id];
+    unsigned stage = c->stage;
+    if (udp) {
+        if (stage != (pass ? 4 : 1) || g16(p + 38) != 20 || !g16(p + 40) ||
+            g32(p + 46) != pass || g32(p + 50) != stage)
+            return 0;
+    } else if (pass) {
+        if (stage != 4 || p[47] != 24 || g32(p + 58) != pass ||
+            g32(p + 38) != 123457 + id + 8 * (pass - 1) ||
+            g32(p + 42) != 345679 + id + 8 * (pass - 1))
+            return 0;
+    } else if ((stage != 1 && stage != 3) || p[47] != (stage == 1 ? 2 : 16) ||
+               g32(p + 42) != (stage == 1 ? 0 : 345679 + id)) {
+        return 0;
+    }
+    if (stage == 1) {
+        c->rs = rs;
+        hits[rs]++;
+    } else if (c->rs != rs) {
+        return 0;
+    }
+    wire++;
+    c->stage = 0;
+    if (!udp && stage == 1) {
+        if (wr - rd >= 512)
+            abort();
+        next[wr++ % 512] = (struct work){id, q, 3};
+        return 1;
+    }
+    if (!pass)
+        verified++;
     complete++;
     finished[q]++;
-    verified++;
-    wire++;
     return 1;
 }
 
@@ -246,7 +274,9 @@ static int checkmsg(unsigned port, const uint8_t *p, unsigned len)
     if (udp) {
         if (g16(p + 38) != 20 || !g16(p + 40) || g32(p + 46) != pass || g32(p + 50) != stage)
             return 0;
-        if (stage == 2)
+        if (one_way && stage != (pass ? 4 : 1))
+            return 0;
+        if (stage == 2 || (one_way && !pass))
             verified++;
     } else if (pass) {
         unsigned seq = 123457 + id + 8 * (pass - 1);
@@ -271,7 +301,7 @@ static int checkmsg(unsigned port, const uint8_t *p, unsigned len)
     if (stage == 1 && ++c->syns == 1 && duplicate)
         return 1;
     c->stage = 0;
-    if ((stage == 3 && !closing) || (udp && stage == 2) || stage == 5 ||
+    if (one_way || (stage == 3 && !closing) || (udp && stage == 2) || stage == 5 ||
         (stage == 6 && !(id & 1)) || stage == 7) {
         complete++;
         finished[q]++;
@@ -297,7 +327,9 @@ static void *peer_loop(void *arg)
     tunnel = !strcmp(getenv("VSPATH"), "tun");
     direct_route = tunnel || !strcmp(getenv("VSPATH"), "dr");
     closing = workload && !strcmp(workload, "close");
-    udp = direct_route || (workload && !strcmp(workload, "udp"));
+    one_way = direct_route || (workload && !strcmp(workload, "forward"));
+    udp = (direct_route && (!workload || strcmp(workload, "tcp"))) ||
+          (workload && (!strcmp(workload, "udp") || !strcmp(workload, "forward")));
     passes = getenv("VSPASSES") ? atoi(getenv("VSPASSES")) : 0;
     lanes = !strcmp(mode, "tcp") ? 1 : 2;
     pool = atoi(getenv("VSPOOL"));

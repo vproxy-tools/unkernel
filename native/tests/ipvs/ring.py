@@ -26,7 +26,7 @@ LAYOUT = {
 def guest(path, lanes, servers=2, workload='open'):
     native = path in ('fnat', 'notrack', 'tracked')
     direct = path in ('dr', 'tun')
-    proto = 'udp' if workload == 'udp' or direct else 'tcp'
+    proto = 'udp' if workload in ('udp', 'forward') or (direct and workload != 'tcp') else 'tcp'
     method = path if direct else 'pool-only' if native else 'nat'
     s = """set -eu
 echo 1 >/proc/sys/net/ipv6/conf/all/disable_ipv6
@@ -75,6 +75,10 @@ echo DRAIN seconds=$i buckets=$(awk '/^Conn buckets:/ {print $3}' /proc/net/ip_v
 grep '^COST ' /proc/net/ip_vs_fnat | sed 's/^COST /AFTER /' || true
 """
     return s + f"""/u/ring-guest init {lanes} {path}
+params=/sys/module/ip_vs/parameters
+if test -r "$params/conn_tab_fixed"; then
+    echo TABLE fixed=$(cat "$params/conn_tab_fixed") bits=$(cat "$params/conn_tab_bits")
+fi
 head -n1 /proc/net/ip_vs
 echo 1 >/m/go
 until test -f /m/done; do sleep 0.1; done
@@ -99,9 +103,12 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
     closing, udp = workload == 'close', workload == 'udp'
     outgoing = n + (n//2 if closing else 0)
     base = n * (2 if udp else 4 if duplicate else 3) + (3*n//2 if closing else 0)
-    if path in ('dr', 'tun'):
-        base, outgoing, udp = n, 0, True
-    frames = base + 2*n*passes
+    one_way = path in ('dr', 'tun') or workload == 'forward'
+    if one_way:
+        udp = workload != 'tcp'
+        base, outgoing = (n if udp else 2*n), 0
+    replies = 0 if one_way else n*passes
+    frames = base + n*passes + replies
 
     def fields(prefix):
         return [{k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', row)}
@@ -116,7 +123,7 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
     assert f['verified'] == c['count'] == n and c['frames'] == base and not c['bad']
     steady = fields('STEADY frames=')
     if passes:
-        assert len(steady) == 1 and steady[0]['frames'] == 2*n*passes and not steady[0]['bad']
+        assert len(steady) == 1 and steady[0]['frames'] == frames - base and not steady[0]['bad']
     assert c['lane0'] == n // lanes and c['lane1'] == n - n // lanes
     assert c['rs2'] + c['rs3'] == n
     if servers == 1:
@@ -193,8 +200,8 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
     assert len(per_cpu) == LAYOUT[layout][0]
     data_bytes = (40 if udp else 48) * n * passes
     assert [sum(v) for v in zip(*per_cpu)] == [
-        n, base-outgoing+n*passes, outgoing+n*passes,
-        40*(base-outgoing)+data_bytes, 40*outgoing+data_bytes]
+        n, base-outgoing+n*passes, outgoing+replies,
+        40*(base-outgoing)+data_bytes, 40*outgoing+(0 if one_way else data_bytes)]
     start, end = re.findall(r'IP Virtual Server version .*?\(size=(\d+)\)', text)
     intervals = {}
     prev_count = prev_ns = 0
@@ -213,8 +220,14 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
             assert totals['ct'] >= n
         if closing:
             assert totals['release'] == n
+    table = re.search(r'^TABLE fixed=([YN]) bits=(\d+)$', text, re.M)
+    fixed = table[1] == 'Y' if table else None
+    if fixed:
+        assert int(start) == int(end) == 1 << int(table[2])
+    elif fixed is False:
+        assert int(start) == 256 and int(end) <= 1 << int(table[2])
     if closing:
-        assert drain[0]['buckets'] == 256
+        assert drain[0]['buckets'] == (int(start) if fixed else 256)
     return dict(cps=c['cps'], connections=n, frames=frames, direct=direct, ring=ring,
                 rx_exhausted=sum(s['exhausted'] for s in rx),
                 free_kib=int(re.search(r'MemFree:\s+(\d+)', text)[1]),
@@ -224,7 +237,8 @@ def verify(text, n, path, lanes, layout, page, duplicate, servers=2, workload='o
                 drain_seconds=drain[0]['seconds'] if drain else '',
                 drained_buckets=drain[0]['buckets'] if drain else '',
                 conflicts=sum(s['conflicts'] for s in fields('lip=') if 'active' in s),
-                buckets_start=start, buckets_end=end,
+                buckets_start=start, buckets_end=end, table_fixed=fixed,
+                table_bits=int(table[2]) if table else None,
                 cpu_connections='/'.join(str(row[0]) for row in per_cpu),
                 worker_polls='/'.join(str(row['polls']) for row in fields('DPDK worker=')),
                 remapped=f['remapped'], ips0=f['ips0'], ips1=f['ips1'],
@@ -246,10 +260,16 @@ def timed_guest(cmd, env, case, timeout=90):
                 if time.monotonic() > deadline:
                     raise TimeoutError(log)
                 time.sleep(.005)
+            if not (case/name).exists():
+                raise RuntimeError(f'Guest exited before {name}, see {log}')
 
         def clocks(tids):
-            return [int(Path(f'/proc/{p.pid}/task/{tid}/schedstat').read_text().split()[0])
-                    for tid in tids]
+            try:
+                return [int(Path(f'/proc/{p.pid}/task/{tid}/schedstat').read_text().split()[0])
+                        for tid in tids]
+            except FileNotFoundError:
+                # A short test may finish between the readiness check and sampling.
+                return []
 
         deadline = time.monotonic() + timeout
         try:
@@ -269,13 +289,16 @@ def timed_guest(cmd, env, case, timeout=90):
     return '/'.join(f'{100*(b-a)/elapsed:.2f}' for a, b in zip(before, after))
 
 
-def run(args, path, lanes, layout, page):
+def run(args, path, lanes, layout, page, bits):
     cpus, workers, rx0, tx0, rx1, tx1 = LAYOUT[layout]
     base = args.out.resolve()
     case = Path(tempfile.mkdtemp(prefix=f'{path}-{lanes}-{layout}-{page}-', dir=base))
     off = path.endswith('off')
     kernel = args.off_kernel if off else args.noct_kernel if path == 'noct' else args.kernel
     mode = {'noct': 'fnat', 'off': 'nat'}.get(path, path.removesuffix('-off'))
+    params = f' ip_vs.conn_tab_bits={bits}' if bits is not None else ''
+    if args.table_mode != 'default':
+        params += f' ip_vs.conn_tab_fixed={int(args.table_mode == "fixed")}'
     cmd = [os.getenv('UK_IPVS_HOST', 'native/build/unkernel'),
            '--dll', str(base/'ring-build/Release/libunkernel.so'),
            '--kernel', kernel, '--initrd', os.getenv('UK_IPVS_INITRD', 'native/build/base.cpio'),
@@ -284,7 +307,7 @@ def run(args, path, lanes, layout, page):
            '--dpdk-port', f'ring:pair0,rx-workers={rx0},tx-workers={tx0}',
            '--dpdk-port', f'ring:pair1,rx-workers={rx1},tx-workers={tx1}',
            '--cmdline', 'console=hvc0 rdinit=/init bonding.max_bonds=0 ifb.numifbs=0 fb_tunnels=none '
-                        'ip_vs.conn_tab_bits=19 nf_conntrack.hashsize=524288',
+                        'nf_conntrack.hashsize=524288' + params,
            '--mount', f'{base}/probe:/u:ro', '--mount', f'{case}:/m', '--exec',
            guest(mode, lanes, args.servers, args.workload)]
     env = dict(os.environ, VSDIR=str(case), VSWIN=str(args.window), VSPOOL='128',
@@ -295,6 +318,10 @@ def run(args, path, lanes, layout, page):
     text = log.read_text(errors='replace')
     row = verify(text, args.count, mode, lanes, layout, page, args.duplicate_syn, args.servers,
                  args.workload, args.passes)
+    if args.table_mode != 'default':
+        assert row['table_fixed'] == (args.table_mode == 'fixed')
+    if bits is not None and row['table_fixed'] is not None:
+        assert row['table_bits'] == bits, 'Guest clamped conn_tab_bits, check RAM size'
     if path == 'noct':
         assert row['ct_count'] == 'off'
     if off:
@@ -316,8 +343,12 @@ def main():
     parser.add_argument('--noct-kernel')
     parser.add_argument('--off-kernel')
     parser.add_argument('--servers', type=int, default=2, choices=[1, 2])
-    parser.add_argument('--workload', choices=['open', 'tcp', 'udp', 'close'], default='open')
-    parser.add_argument('--passes', type=int, default=2, help='data round trips per established flow')
+    parser.add_argument('--table-bits', nargs='+', type=int, default=[None],
+                        help='ip_vs.conn_tab_bits values to sweep (default: kernel setting)')
+    parser.add_argument('--table-mode', choices=['default', 'fixed', 'dynamic'], default='default')
+    parser.add_argument('--workload', choices=['open', 'tcp', 'udp', 'forward', 'close'], default='open',
+                        help='forward: one-way UDP, udp: round trips, tcp: handshake and data')
+    parser.add_argument('--passes', type=int, default=2, help='data passes per flow (direct returns bypass the director)')
     parser.add_argument('--layouts', nargs='+', choices=LAYOUT, default=['local', 'cross'])
     parser.add_argument('--lanes', type=int, nargs='+', choices=[1, 2], default=[1, 2])
     parser.add_argument('--pages', nargs='+', choices=['off', '2M'], default=['off'])
@@ -327,8 +358,16 @@ def main():
     parser.add_argument('--duplicate-syn', action='store_true',
                         help='submit each SYN to two RX queues and require identical translations')
     args = parser.parse_args()
-    if args.workload != 'open' and (args.duplicate_syn or set(args.paths) - {'fnat', 'noct'}):
-        parser.error('streaming and close workloads require fnat or noct without duplicate SYNs')
+    if any(b is not None and not 8 <= b <= 27 for b in args.table_bits):
+        parser.error('--table-bits must be between 8 and 27')
+    if args.workload != 'open':
+        allowed = {'fnat', 'noct'}
+        if args.workload != 'close':
+            allowed.update(('nat', 'off'))
+        if args.workload in ('forward', 'tcp'):
+            allowed.update(('dr', 'tun', 'dr-off', 'tun-off'))
+        if args.duplicate_syn or set(args.paths) - allowed:
+            parser.error(f'{args.workload} requires paths from {sorted(allowed)} without duplicate SYNs')
     if args.workload in ('open', 'close'):
         args.passes = 0
     elif not 1 <= args.passes <= 1000:
@@ -343,8 +382,8 @@ def main():
         parser.error('count must be divisible by 4 and in [10000, 1000000], window in [1, 128], rounds positive')
     kernel = 'vmlinux-hybrid-smp.elf' if platform.machine() == 'x86_64' else 'vmlinux-smp.elf'
     args.kernel = os.getenv('UK_IPVS_KERNEL', 'native/build/'+kernel)
-    cases = [(p, l, t, h) for l in args.lanes for t in args.layouts
-             for h in args.pages for p in args.paths]
+    cases = [(p, l, t, h, b) for l in args.lanes for t in args.layouts
+             for h in args.pages for b in args.table_bits for p in args.paths]
     values = {key: [] for key in cases}
     with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', dir=args.out, delete=False) as out:
         print('Results', out.name, flush=True)
@@ -352,15 +391,19 @@ def main():
         for r in range(args.rounds):
             for case in cases[::(-1 if r % 2 else 1)]:
                 row = run(args, *case)
-                values[case].append(row['steady_pps'] or row['cps'])
+                values[case].append(row)
                 if writer is None:
                     writer = csv.DictWriter(out, fieldnames=list(row))
                     writer.writeheader()
                 writer.writerow(row)
                 out.flush()
-    for key, rates in values.items():
-        metric = 'pps' if args.passes else 'flows/s' if key[0].startswith(('tun', 'dr')) else 'cps'
-        print(*key, metric, 'median', statistics.median(rates), 'min', min(rates), 'max', max(rates))
+    for key, rows in values.items():
+        udp = args.workload in ('forward', 'udp') or (
+            key[0].startswith(('tun', 'dr')) and args.workload != 'tcp')
+        for column, metric in [('cps', 'flows/s' if udp else 'cps'), ('steady_pps', 'pps')]:
+            rates = [r[column] for r in rows if r[column] != '']
+            if rates:
+                print(*key, metric, 'median', statistics.median(rates), 'min', min(rates), 'max', max(rates))
 
 
 if __name__ == '__main__':

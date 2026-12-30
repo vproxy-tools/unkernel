@@ -7,6 +7,10 @@
 
 [完整验收与复现](acceptance.md) 汇总两平台的 376 轮样本、普通服务回归、故障注入、资源释放和回退验证。下文保留独立的基础测试和窗口对照。默认 Linux 固定版本未包含本地 FNAT 实现，运行时请指定匹配的源码和镜像。
 
+## 连接表容量
+
+unkernel 的 `kw_defconfig` 默认启用 `CONFIG_IP_VS_TAB_FIXED=y` 和 `CONFIG_IP_VS_TAB_BITS=21`。每个网络命名空间首次创建 IPVS 服务时分配 2,097,152 个桶（16 MiB，内存较小的 Guest 可能下调）。可在 Guest 内核命令行追加 `ip_vs.conn_tab_bits=19` 节省内存，或通过 `ip_vs.conn_tab_fixed=0` 恢复自动扩缩容。见[容量、内存限制与 WSL2 基准](tables.md)。
+
 ## 运行
 
 使用带 `CONFIG_IP_VS_FULLNAT=y` 的本地 unkernel-linux 7.3.4 和匹配的 UAPI 头文件。按 [Native 构建说明](../../README.md) 和 [DPDK 环境](../../../DPDK_PLAN.md) 第 5 节准备 LLVM、Zig、Go、CMake、libdpdk 和 ring PMD，确认 `pkg-config --modversion libdpdk` 正常。从主仓库根目录执行。
@@ -21,6 +25,7 @@ UK_DPDK=ON node native/build.mjs dll
 node native/build.mjs go
 export UK_IPVS_OUT="$(mktemp -d)"
 bash native/tests/ipvs/run.sh
+bash native/tests/ipvs/run.sh table
 bash native/tests/ipvs/run.sh lifecycle
 bash native/tests/ipvs/run.sh pressure
 bash native/tests/ipvs/ring.sh --layouts local cross --count 100000
@@ -78,22 +83,22 @@ WSL2 4 vCPU、1 GiB Guest、2 MiB HugeTLB、两个轮询 worker、CPU 1 为软�
 
 每轮后端收齐，双 VIP 的软件对端有 11.9 万～196.8 万次发送前重试，逐轮等于共享 RX 缓冲池暂时耗尽的次数。将窗口减至 48 后，6 轮均无重试，本核和跨核中位数分别为 419,032 和 362,253 CPS。对端使用忙轮询，窗口变化还会影响并发和批量。这些数字仅反映端到端吞吐。双 VIP 本核未达到计划的 47 万 CPS 和 1.7 倍 SNAT 目标。
 
-复测前按 [DPDK 计划](../../../DPDK_PLAN.md) 准备大页和使用权限，确认 1 GiB Guest 有足够的可用页。脚本不修改宿主配置。本次环境第一次只分配到 130 个大页，Guest 启动失败，整理可回收缓存和内存后预留 512 个再跑，结束时恢复原值 0。
+复测前按 [DPDK 计划](../../../DPDK_PLAN.md) 准备大页和使用权限，确认 1 GiB Guest 有足够的可用页。脚本不修改宿主配置。此节的测量采用动态连接表，下列命令显式选用该模式。本次环境第一次只分配到 130 个大页，Guest 启动失败，整理可回收缓存和内存后预留 512 个再跑，结束时恢复原值 0。
 
 ```sh
-python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --layouts cross local --pages 2M \
+python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --table-mode dynamic --table-bits 19 --layouts cross local --pages 2M \
   --paths nat notrack snat --count 1000000 --rounds 3
-python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --lanes 2 --pages 2M \
+python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --table-mode dynamic --table-bits 19 --lanes 2 --pages 2M \
   --paths notrack --window 48 --count 1000000 --rounds 3
 # OrbStack 需要至少 6 个可用 CPU
-python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --layouts local cross partial split --count 1000000
-python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --layouts shared split --duplicate-syn
+python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --table-mode dynamic --table-bits 19 --layouts local cross partial split --count 1000000
+python3 native/tests/ipvs/ring.py "$UK_IPVS_OUT" --table-mode dynamic --table-bits 19 --layouts shared split --duplicate-syn
 ```
 
 [逐轮 CSV](samples-2026-12-30.csv) 前两行为许可证注释。`wsl2-2m` 对应性能表，`wsl2-window48` 为缩小窗口，`wsl2-off` 和 `wsl2-noct` 分别关闭 FULLNAT 和 conntrack。`wsl2-controls` 为普通页单次对照，`miss` 开启跟踪但不命中 SNAT，`tracked` 让 FNAT 经过前置跟踪，`fnat` 使用默认无规则环境。`orbstack` 为普通页单轮队列验证，8 组各 100 万握手。`duplicate` 表示双队列重复 SYN。`wsl2-preliminary` 为开发过程中的 24 轮本核对照，单独保留，未混入表中。`cps_*` 是累计值，`interval_*` 是两个采样点间的值。`directory` 为临时日志目录名。
 
 ## 内核改动范围
 
-本轮内核通用部分仅涉及两个 IPVS 头文件和 `net/netfilter/ipvs/`，共 11 个文件。两个新文件增加 948 行，原有 9 个文件增加 336 行、删除 15 行。另有 `kw_defconfig` 一行。TCP/UDP 协议模块、路由、Netfilter 核心、conntrack、skb 和网卡驱动保持原样。
+FNAT 本身的内核通用部分仅涉及两个 IPVS 头文件和 `net/netfilter/ipvs/`，共 11 个文件。两个新文件增加 948 行，原有 9 个文件增加 336 行、删除 15 行。另有 `kw_defconfig` 一行。TCP/UDP 协议模块、路由、Netfilter 核心、conntrack、skb 和网卡驱动保持原样。
 
-内核变更集中在 IPVS 的 Kconfig、Makefile、两个头文件、ip_vs_ctl.c、ip_vs_conn.c、ip_vs_core.c、ip_vs_xmit.c、ip_vs_sync.c 和新增的 ip_vs_laddr.c、ip_vs_fnat.c。故障注入、同步负例、计时和固定桶数对照由测试目录中的 Clang 覆盖实现。当前限制及未验证项见[验收边界](acceptance.md#证据边界)。
+内核变更集中在 IPVS 的 Kconfig、Makefile、两个头文件、ip_vs_ctl.c、ip_vs_conn.c、ip_vs_core.c、ip_vs_xmit.c、ip_vs_sync.c 和新增的 ip_vs_laddr.c、ip_vs_fnat.c。故障注入、同步负例和计时由测试目录中的 Clang 覆盖实现。固定桶数由 IPVS 启动参数控制。当前限制及未验证项见[验收边界](acceptance.md#证据边界)。

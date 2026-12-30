@@ -10,8 +10,8 @@ import json
 from pathlib import Path
 import sys
 
-if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != '--fixed-table'):
-    sys.exit("usage: diagnostic.py KSRC OUT [--fixed-table]")
+if len(sys.argv) != 3:
+    sys.exit("usage: diagnostic.py KSRC OUT")
 
 src = Path(sys.argv[1]).resolve() / 'net/netfilter'
 out = Path(sys.argv[2]).resolve()
@@ -60,14 +60,6 @@ def emit():
 
 
 inc = '#include <net/ip_vs.h>'
-if len(sys.argv) == 4:
-    # Isolate empty-table growth without timing hooks or fault injection.
-    edit('ipvs/ip_vs_conn.c', [
-        (inc, inc + '\n#undef IP_VS_CONN_TAB_MIN_BITS\n#define IP_VS_CONN_TAB_MIN_BITS 19')
-    ])
-    emit()
-    sys.exit(0)
-
 edit('ipvs/ip_vs_sync.c', [(inc, inc + header)], '#define TEST_SYNC\n' + tests)
 edit('nf_conntrack_core.c', [
     ('#include <net/netfilter/nf_conntrack.h>',
