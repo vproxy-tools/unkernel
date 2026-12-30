@@ -97,7 +97,7 @@ fi
 /u/ring-guest done {lanes} {path}
 {drain}
 if test -r "$params/conn_pool_size"; then
-    sed -n 's/^Conn pool:[[:space:]]*/RESERVE /p' /proc/net/ip_vs_status
+    sed -n -e '/^WALK /p' -e 's/^Conn pool:[[:space:]]*/RESERVE /p' /proc/net/ip_vs_status
 fi
 ip link set dpdk0 down
 ip link set dpdk1 down
@@ -319,6 +319,9 @@ def run(args, path, lanes, layout, page, bits, size):
     params = f' ip_vs.conn_tab_bits={bits}' if bits is not None else ''
     if size is not None:
         params += f' ip_vs.conn_pool_size={size}'
+    if getattr(args, 'lookup_stats', False):
+        initial = 1 if args.workload == 'forward' else 2 if mode in ('dr', 'tun') else 3
+        params += f' walk_prefill={initial * args.count // 2}'
     if args.table_mode != 'default':
         params += f' ip_vs.conn_tab_fixed={int(args.table_mode == "fixed")}'
     cmd = [os.getenv('UK_IPVS_HOST', 'native/build/unkernel'),
@@ -340,6 +343,21 @@ def run(args, path, lanes, layout, page, bits, size):
     text = log.read_text(errors='replace')
     row = verify(text, args.count, mode, lanes, layout, page, args.duplicate_syn, args.servers,
                  args.workload, args.passes)
+    diagnostic = getattr(args, 'lookup_stats', False)
+    walks = re.findall(r'^WALK (.*)$', text, re.M)
+    assert bool(walks) == diagnostic, 'use --lookup-stats only with a lookup.py image'
+    if diagnostic:
+        samples = [dict((k, int(v)) for k, v in re.findall(r'(\w+)=(\d+)', w)) for w in walks]
+        assert len(samples) == 4
+        for phase, prefix, frames in ((0, 'new', initial * args.count),
+                                      (1, 'data', row['frames'] - initial * args.count)):
+            active = [s for s in samples if s['data'] == phase]
+            assert {s['cpu'] for s in active} == {2, 3}
+            assert all(s['frames'] == frames // 2 for s in active)
+            for key in ('frames', 'small', 'medium', 'large', 'full',
+                        'in_calls', 'in_nodes', 'in_hits', 'out_calls', 'out_nodes', 'out_hits'):
+                row[f'{prefix}_{key}'] = sum(s[key] for s in active)
+        assert row['data_in_hits'] + row['data_out_hits'] == row['data_frames']
     if size is not None:
         assert row['pool_size'] == size
     if args.table_mode != 'default':
@@ -369,6 +387,8 @@ def main():
     parser.add_argument('--servers', type=int, default=2, choices=[1, 2])
     parser.add_argument('--pool-size', nargs='+', type=int, default=[None],
                         help='compare ip_vs.conn_pool_size values (0 for on-demand SLUB)')
+    parser.add_argument('--lookup-stats', action='store_true',
+                        help='collect per-phase counters from an instrumented lookup.py kernel')
     parser.add_argument('--table-bits', nargs='+', type=int, default=[None],
                         help='ip_vs.conn_tab_bits values to sweep (default: kernel setting)')
     parser.add_argument('--table-mode', choices=['default', 'fixed', 'dynamic'], default='default')
@@ -384,6 +404,10 @@ def main():
     parser.add_argument('--duplicate-syn', action='store_true',
                         help='submit each SYN to two RX queues and require identical translations')
     args = parser.parse_args()
+    if args.lookup_stats and (args.layouts != ['local'] or args.lanes != [2] or
+                              args.workload not in ('tcp', 'forward') or
+                              set(args.paths) - {'nat', 'dr', 'tun', 'fnat'}):
+        parser.error('--lookup-stats requires two local lanes and TCP or one-way UDP')
     if any(s is not None and s != 0 and not args.count <= s <= 0xffffffff for s in args.pool_size):
         parser.error('--pool-size must be zero or provide at least --count objects')
     if any(b is not None and not 8 <= b <= 27 for b in args.table_bits):

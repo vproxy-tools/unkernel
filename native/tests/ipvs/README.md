@@ -13,6 +13,8 @@ unkernel 的 `kw_defconfig` 默认启用 `CONFIG_IP_VS_TAB_FIXED=y` 和 `CONFIG_
 
 连接对象默认按需分配。在 Guest 内核命令行追加 `ip_vs.conn_pool_size=1250000`，可为整个实例预留 125 万个连接对象。用 `bash native/tests/ipvs/run.sh pool` 测试耗尽和回收，见[对象池配置和 WSL2 对比](pool.md)。
 
+[百万连接查找与转发对照](stages.md)记录查找遍历次数、缓存布局、候选连接预取和正向桶预取的分阶段测试。
+
 ## 运行
 
 使用带 `CONFIG_IP_VS_FULLNAT=y` 的本地 unkernel-linux 7.3.4 和匹配的 UAPI 头文件。按 [Native 构建说明](../../README.md) 和 [DPDK 环境](../../../DPDK_PLAN.md) 第 5 节准备 LLVM、Zig、Go、CMake、libdpdk 和 ring PMD，确认 `pkg-config --modversion libdpdk` 正常。从主仓库根目录执行。
