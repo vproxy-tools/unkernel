@@ -43,6 +43,9 @@ static void flush_ring(struct rte_ring *ring)
         rte_pktmbuf_free(obj);
 }
 
+#ifdef UK_IPVS_RING_TEST
+#include "../tests/ipvs/ring-peer.h"
+#else
 /* The software wire loops one port back or connects the two endpoints.
  * This management thread is the only TX consumer and RX producer. */
 static unsigned transfer(struct uk_dpdk_fabric *f, unsigned port, unsigned q)
@@ -103,6 +106,8 @@ static void *peer_loop(void *arg)
     pthread_mutex_unlock(&f->lock);
     return NULL;
 }
+
+#endif
 
 int uk_dpdk_stop_ports(struct uk_dpdk_fabric *f)
 {
