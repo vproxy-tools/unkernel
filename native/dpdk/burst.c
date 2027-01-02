@@ -2,7 +2,9 @@
 // Copyright (C) 2026 unkernel contributors
 
 #define _GNU_SOURCE
-#include "vm.h"
+#include "plugin.h"
+#include <rte_eal.h>
+#include <rte_lcore.h>
 #include "dpdk.h"
 #include "rx.h"
 #include "tx.h"
@@ -109,7 +111,7 @@ static void *peer_loop(void *arg)
 
 #endif
 
-int uk_dpdk_stop_ports(struct uk_dpdk_fabric *f)
+static int uk_dpdk_stop_ports(struct uk_dpdk_fabric *f)
 {
     if (!f)
         return 0;
@@ -157,8 +159,8 @@ int uk_dpdk_stop_ports(struct uk_dpdk_fabric *f)
     return 0;
 }
 
-int uk_dpdk_start_ports(struct uk_dpdk_fabric **out, const uk_dpdk_config_t *config,
-                        const cpu_set_t *management, const uk_arena_t *arena)
+static int uk_dpdk_start_ports(struct uk_dpdk_fabric **out, const uk_dpdk_config_t *config,
+                               const cpu_set_t *management, uint8_t *base, uint64_t rw, uint64_t size)
 {
     struct uk_dpdk_fabric *f = aligned_alloc(64, sizeof(*f));
     if (!f)
@@ -166,9 +168,9 @@ int uk_dpdk_start_ports(struct uk_dpdk_fabric **out, const uk_dpdk_config_t *con
     memset(f, 0, sizeof(*f));
     pthread_mutex_init(&f->lock, NULL);
     pthread_cond_init(&f->changed, NULL);
-    f->map.base = (uintptr_t)arena->base;
-    f->map.rw = arena->rw_start;
-    f->map.size = arena->size;
+    f->map.base = (uintptr_t)base;
+    f->map.rw = rw;
+    f->map.size = size;
     f->map.mask = f->map.quota = UINT64_MAX;
     int ret = uk_map_begin(&f->map, config->dma, config->ports);
     fprintf(stderr, "DPDK dma=software/no-dma model=%s mapped=%lu fallback=%d status=%d\n",
@@ -284,7 +286,12 @@ static uint16_t send_burst(void *opaque, struct rte_mbuf **frames, uint16_t coun
     return rte_eth_tx_burst(target->id, target->q, frames, count);
 }
 
-static unsigned receive(struct uk_dpdk_port *p, struct uk_rx *r, unsigned q, uk_arena_t *a,
+static bool valid_range(const struct uk_map *map, uint64_t gpa, uint64_t len)
+{
+    return gpa >= map->rw && gpa <= map->size && len <= map->size - gpa;
+}
+
+static unsigned receive(struct uk_dpdk_port *p, struct uk_rx *r, unsigned q, const struct uk_map *map,
                         struct uk_dpdk_batch *b, unsigned budget)
 {
     struct rte_mbuf *frames[UK_DPDK_BURST];
@@ -302,8 +309,8 @@ static unsigned receive(struct uk_dpdk_port *p, struct uk_rx *r, unsigned q, uk_
         uint32_t len = m->pkt_len;
         b->rx[k].len = 0;
         if (m->nb_segs == 1 && len == m->data_len && len <= UK_DPDK_FRAME &&
-            validate_rw_range(a, gpa, len)) {
-            memcpy(a->base + gpa, rte_pktmbuf_mtod(m, void *), len);
+            valid_range(map, gpa, len)) {
+            memcpy((uint8_t *)map->base + gpa, rte_pktmbuf_mtod(m, void *), len);
             b->rx[k].len = len;
         }
         rte_pktmbuf_free(m);
@@ -311,28 +318,27 @@ static unsigned receive(struct uk_dpdk_port *p, struct uk_rx *r, unsigned q, uk_
     return n;
 }
 
-int64_t uk_dpdk_exchange(struct uk_dpdk_fabric *f, uk_vcpu_t *vc,
-                         const struct uk_yield_req *req)
+static int64_t uk_dpdk_exchange(struct uk_dpdk_fabric *f, unsigned cpu,
+                                uint64_t op, uint64_t i, uint64_t arg)
 {
-    uint64_t op = req->basic.a0, i = req->basic.a1, arg = req->basic.a2;
     if (i >= f->count)
         return -ENODEV;
     if (op == UK_DPDK_CHANNELS || op == UK_DPDK_RESET)
         return reconfigure(f, i, op, arg);
     if ((op == UK_DPDK_UP || op == UK_DPDK_DOWN) && arg <= UINT32_MAX)
         return link_change(f, i, op == UK_DPDK_UP, arg);
-    uk_arena_t *a = vc->vm->arena;
+    uint8_t *base = (uint8_t *)f->map.base;
     if ((op != UK_DPDK_POLL && op != UK_DPDK_POOL && op != UK_DPDK_TX) || (arg & 7) ||
-        !validate_rw_range(a, arg, sizeof(struct uk_dpdk_batch)))
+        !valid_range(&f->map, arg, sizeof(struct uk_dpdk_batch)))
         return -EINVAL;
-    struct uk_dpdk_batch *b = (void *)(a->base + arg);
+    struct uk_dpdk_batch *b = (void *)(base + arg);
     unsigned q = b->queue, count = b->tx_count, budget = b->rx_budget;
     if (q >= (op == UK_DPDK_TX ? f->ntx[i] : f->nrx[i]))
         return -EINVAL;
     struct uk_rx *r = &f->rx[i][q];
     if (op == UK_DPDK_POOL) {
         uint64_t gpa = b->pool_gpa;
-        if (atomic_load(&f->generation[i]) || !validate_rw_range(a, gpa, UK_RX_BYTES))
+        if (atomic_load(&f->generation[i]) || !valid_range(&f->map, gpa, UK_RX_BYTES))
             return -EINVAL;
         for (unsigned j = 0; j < f->count; ++j)
             for (unsigned k = 0; k < f->port[j].nrx; ++k) {
@@ -341,18 +347,18 @@ int64_t uk_dpdk_exchange(struct uk_dpdk_fabric *f, uk_vcpu_t *vc,
                     other->gpa < gpa + UK_RX_BYTES)
                     return -EEXIST;
             }
-        return uk_rx_open(r, &f->map, a->base, gpa, i, q);
+        return uk_rx_open(r, &f->map, base, gpa, i, q);
     }
     uint32_t generation = atomic_load_explicit(&f->generation[i], memory_order_acquire);
     if (!generation || generation != b->generation)
         return -ESTALE;
     struct traffic *c = &f->counters[i][q];
     if (op == UK_DPDK_TX) {
-        if (f->tx_owner[i][q] != vc->cpu_id || count > UK_DPDK_BURST || budget)
+        if (f->tx_owner[i][q] != cpu || count > UK_DPDK_BURST || budget)
             return -EINVAL;
         struct tx_target dst = { f->port[i].id, q };
         struct uk_tx *tx = &f->tx[i][q];
-        unsigned sent = count ? uk_tx_submit(tx, f->port[i].pool, a->base, &f->map,
+        unsigned sent = count ? uk_tx_submit(tx, f->port[i].pool, base, &f->map,
                                              b, count, send_burst, &dst) : 0;
         uk_tx_reap(tx, b);
         c->tx_polls++;
@@ -361,13 +367,32 @@ int64_t uk_dpdk_exchange(struct uk_dpdk_fabric *f, uk_vcpu_t *vc,
         b->sent = sent;
         return 0;
     }
-    if (f->rx_owner[i][q] != vc->cpu_id || budget > UK_DPDK_BURST || count)
+    if (f->rx_owner[i][q] != cpu || budget > UK_DPDK_BURST || count)
         return -EINVAL;
     if (r->gpa != b->pool_gpa || uk_rx_recycle(r, b))
         return -ESTALE;
-    unsigned received = budget ? receive(&f->port[i], r, q, a, b, budget) : 0;
+    unsigned received = budget ? receive(&f->port[i], r, q, &f->map, b, budget) : 0;
     c->polls++;
     c->rx += received;
     b->received = received;
     return 0;
+}
+
+const struct uk_dpdk_ops *uk_dpdk_plugin_init(void)
+{
+    static const struct uk_dpdk_ops ops = {
+        .version = UK_DPDK_PLUGIN_ABI,
+        .size = sizeof(ops),
+        .public_abi = UK_PUBLIC_ABI_VERSION,
+        .runtime_abi = UK_RUNTIME_ABI_VERSION,
+        .main_start = uk_dpdk_main_start,
+        .worker_start = uk_dpdk_worker_start,
+        .lcore_id = rte_lcore_id,
+        .worker_stop = rte_thread_unregister,
+        .cleanup = rte_eal_cleanup,
+        .start_ports = uk_dpdk_start_ports,
+        .stop_ports = uk_dpdk_stop_ports,
+        .exchange = uk_dpdk_exchange,
+    };
+    return &ops;
 }

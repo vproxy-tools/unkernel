@@ -10,7 +10,7 @@ endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-option(UK_DPDK "Build Linux DPDK support and software PMD tests" OFF)
+option(UK_DPDK "Build the optional Linux DPDK plugin and software PMD tests" OFF)
 
 if(NOT WIN32)
     if(NOT CMAKE_BUILD_TYPE)
@@ -154,6 +154,13 @@ set_target_properties(libunkernel PROPERTIES
     PREFIX ""
 )
 
+# Every Linux runtime can load the optional sibling plugin. Keep DPDK
+# headers, compiler flags and ELF dependencies out of the runtime.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(libunkernel PRIVATE dpdk/vm.c)
+    target_link_libraries(libunkernel PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 if(UK_DPDK)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "UK_DPDK requires a Linux host")
@@ -175,15 +182,16 @@ if(UK_DPDK)
     if(NOT UK_HAVE_RING)
         message(FATAL_ERROR "DPDK ring PMD or external lcore registration unavailable")
     endif()
-    add_library(uk_dpdk STATIC dpdk/eal.c dpdk/port.c dpdk/vm.c dpdk/burst.c
-        dpdk/map.c dpdk/rx.c dpdk/tx.c)
-    target_compile_definitions(libunkernel PRIVATE UK_DPDK)
-    target_compile_definitions(uk_dpdk PRIVATE UK_DPDK)
-    target_include_directories(uk_dpdk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
-    target_link_libraries(libunkernel PRIVATE "$<LINK_ONLY:uk_dpdk>")
+    add_library(uk_dpdk STATIC dpdk/eal.c dpdk/port.c dpdk/map.c dpdk/rx.c dpdk/tx.c)
+    target_include_directories(uk_dpdk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../include")
     set_target_properties(uk_dpdk PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
     target_include_directories(uk_dpdk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(uk_dpdk PUBLIC ${UK_RING_PMD} PkgConfig::DPDK Threads::Threads)
+    add_library(unkernel_dpdk MODULE dpdk/burst.c)
+    target_link_libraries(unkernel_dpdk PRIVATE uk_dpdk)
+    target_link_options(unkernel_dpdk PRIVATE -Wl,-z,defs)
+    set_target_properties(unkernel_dpdk PROPERTIES C_VISIBILITY_PRESET hidden SKIP_BUILD_RPATH TRUE)
+    add_dependencies(libunkernel unkernel_dpdk)
     add_executable(uk_dpdk_test tests/dpdk/prototype.c)
     target_link_libraries(uk_dpdk_test PRIVATE uk_dpdk)
     add_executable(uk_dpdk_tx_test tests/dpdk/tx.c)

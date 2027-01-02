@@ -297,7 +297,7 @@ Guest eth0 → kwnet → Go NAT → 宿主 loopback 临时 HTTP 服务
 
 ### 5.3 仓库内测试入口
 
-加载第 5.1 节的 Linux 环境后，从仓库根目录运行。CMake 默认关闭 DPDK。显式指定 `-DUK_DPDK=ON` 或 `UK_DPDK=ON node native/build.mjs dll` 时检查 libdpdk 26.11.0 和 ring PMD。原型脚本自行开启选项，使用独立构建目录，输出日志与 JSON 结果路径。缺失 PMD 用例会故意请求不存在的 `net_uk_missing`。
+加载第 5.1 节的 Linux 环境后，从仓库根目录运行。Linux 的 `libunkernel.so` 默认支持按需加载插件，本身不依赖 DPDK。指定 `-DUK_DPDK=ON` 或 `UK_DPDK=ON node native/build.mjs dll` 时检查 libdpdk 26.11.0 和 ring PMD，额外构建 `libunkernel_dpdk.so`。将插件放在主库的实际文件旁，使用系统动态库路径或第 5.1 节的 `LD_LIBRARY_PATH` 提供 DPDK 运行库及其间接依赖，并保留匹配的 PMD 目录。普通启动无需安装插件或 DPDK。只有指定有效 DPDK 配置时才加载插件，缺少依赖或 ABI 不匹配时启动失败。原型脚本自行开启选项，使用独立构建目录，输出日志与 JSON 结果路径。缺失 PMD 用例会故意请求不存在的 `net_uk_missing`。
 
 ```sh
 native/tests/dpdk/run.sh --suite prototype --cpus 2 --workers 1
@@ -311,6 +311,7 @@ export KSRC="$HOME/unkernel-linux" KW_NATIVE_HYBRID=1
 kernel/build.sh native-smp
 KW_BASE_OUT="$PWD/native/build/initramfs" KW_NATIVE_TESTS=1 KW_RELEASE=0 KW_VA=0 KW_VK=0 guest/build.sh base
 export UK_DP_BASE="$PWD/native/build/initramfs/base.cpio"
+native/tests/dpdk/run.sh --suite plugin --cpus 4 --workers 2-3
 native/tests/dpdk/run.sh --suite isolation --cpus 2 --workers 1
 native/tests/dpdk/run.sh --suite isolation --cpus 4 --workers 2
 native/tests/dpdk/run.sh --suite isolation --cpus 4 --workers 2-3

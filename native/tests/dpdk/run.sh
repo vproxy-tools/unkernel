@@ -15,8 +15,8 @@ while (($#)); do
     esac
     shift 2
 done
-[[ $suite =~ ^(prototype|isolation|smoke|coexist|polling|buffers|faults|xdp|lifecycle|perf)$ && $cpus =~ ^[1-9][0-9]*$ ]] || {
-    echo "usage: $0 --suite prototype|isolation|smoke|coexist|polling|buffers|faults|xdp|lifecycle|perf --cpus 2 --workers 1" >&2
+[[ $suite =~ ^(prototype|plugin|isolation|smoke|coexist|polling|buffers|faults|xdp|lifecycle|perf)$ && $cpus =~ ^[1-9][0-9]*$ ]] || {
+    echo "usage: $0 --suite prototype|plugin|isolation|smoke|coexist|polling|buffers|faults|xdp|lifecycle|perf --cpus 2 --workers 1" >&2
     exit 2
 }
 if [[ $workers =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]]; then
@@ -56,7 +56,10 @@ else
     mkdir "$UK_DP_PROBE"
     (cd hosts/go; go build -o "$out/unkernel" ./cmd/unkernel)
 fi
-if [[ $suite == isolation ]]; then
+if [[ $suite == plugin ]]; then
+    cmd=(240 python3 native/tests/dpdk/plugin.py "$out/unkernel" "$UK_DP_DLL"
+        "$(dirname "$UK_DP_DLL")/libunkernel_dpdk.so" "$UK_DP_KERNEL" "$UK_DP_BASE")
+elif [[ $suite == isolation ]]; then
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -s -O2 \
         native/tests/dpdk/affinity.c -o "$UK_DP_PROBE/affinity"
     (cd hosts/go; go test -c -tags uk_dpdk_trace -o "$out/isolate.test" .)

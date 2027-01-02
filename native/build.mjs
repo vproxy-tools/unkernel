@@ -9,7 +9,7 @@
 // Environment:
 //   CMAKE=...            Path to cmake executable (auto-detected from PATH or VS2022)
 //   CONFIG=Release|Debug CMake build configuration (default: Release)
-//   UK_DPDK=ON           Enable Linux DPDK support (default: OFF)
+//   UK_DPDK=ON           Build the optional Linux DPDK plugin (default: OFF)
 //   WSL_DISTRO=...       Override the auto-detected WSL2 distro on Windows
 //   KSRC=...             Linux kernel tree path in Linux/WSL2 (optional; kernel/build.sh defaults to ~/.cache/unkernel)
 //   LINUX_REPO=...       Optional unkernel-linux mirror accessible from Linux/WSL2
@@ -428,7 +428,7 @@ switch (cmd) {
 		if (process.platform !== "linux") throw new Error("Run test-dpdk inside Linux with libdpdk installed");
 		const suites = process.argv.slice(3);
 		if (!suites.length)
-			suites.push("prototype", "isolation", "smoke", "coexist", "buffers", "faults", "xdp", "lifecycle", "polling");
+			suites.push("prototype", "plugin", "isolation", "smoke", "coexist", "buffers", "faults", "xdp", "lifecycle", "polling");
 		for (const suite of suites)
 			run("bash", ["native/tests/dpdk/run.sh", "--suite", suite, "--cpus", "4", "--workers", "2-3"]);
 		break;

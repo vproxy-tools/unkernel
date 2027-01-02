@@ -198,7 +198,7 @@ typedef struct uk_arena {
     uint64_t         alignment;
     size_t           code_prefix;
     size_t           mapping_size; /* includes code prefix and any HugeTLB tail padding */
-#ifdef UK_DPDK
+#ifdef __linux__
     int              dpdk;
 #endif
 #ifdef UK_IOS
@@ -246,7 +246,7 @@ int64_t uk_bpf_code(struct uk_bpf_pool *pool, uint64_t op, uint64_t address, uin
 #endif
 
 struct uk_vm {
-#ifdef UK_DPDK
+#ifdef __linux__
     struct uk_dpdk_vm *dpdk;
 #endif
     uk_arena_t      *arena;

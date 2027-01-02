@@ -372,7 +372,7 @@ void uk_arena_unref(uk_arena_t *arena)
             VirtualFree(arena->base - arena->code_prefix, 0, MEM_RELEASE);
 #else
             int status = munmap(arena->base - arena->code_prefix, arena->mapping_size);
-#ifdef UK_DPDK
+#ifdef __linux__
             if (arena->dpdk)
                 fprintf(stderr, "DPDK final arena_refs=0 munmap=%d\n", status);
 #else
